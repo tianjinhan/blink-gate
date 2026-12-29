@@ -6,8 +6,8 @@
 //	401 → ask for human verification
 //	403 → refuse
 //
-// Responses carry X-Blink-Verdict / X-Blink-Rule so decisions can be traced in
-// access.log.
+// Responses carry X-Blink-Verdict / X-Blink-Rule / X-Blink-Policy so decisions
+// can be traced in access.log.
 package server
 
 import (
@@ -26,6 +26,10 @@ import (
 type Config struct {
 	Policy *policy.Policy
 	Log    *checklog.Logger
+	// TrustedProxies lists the peers whose X-Real-IP and X-Forwarded-For are
+	// believed. Anything outside the list is judged by its own address: a
+	// visitor cannot claim to be someone else by sending a header.
+	TrustedProxies []netip.Prefix
 	// Verbose also prints each decision to stderr, for local debugging.
 	Verbose bool
 }
@@ -47,8 +51,9 @@ func Handler(c Config) http.Handler {
 func handleCheck(c Config, w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 
+	client, peer := clientIP(r, c.TrustedProxies)
 	req := policy.Request{
-		IP:   clientIP(r),
+		IP:   client,
 		UA:   headerOr(r, "X-Original-UA", r.UserAgent()),
 		Path: pathOf(r),
 	}
@@ -58,7 +63,6 @@ func handleCheck(c Config, w http.ResponseWriter, r *http.Request) {
 	// Work out the status the verdict implies, then let the mode decide whether
 	// to actually return it.
 	status := statusOf(v.Action)
-	effective := v.Action
 	if c.Policy.Mode == policy.ModeShadow {
 		// shadow: always a 200, but tell nginx honestly what we would have done.
 		status = http.StatusOK
@@ -67,27 +71,37 @@ func handleCheck(c Config, w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Blink-Mode", string(c.Policy.Mode))
 	w.Header().Set("X-Blink-Verdict", string(v.Action))
 	w.Header().Set("X-Blink-Rule", v.Rule)
+	if h := c.Policy.ShortHash(); h != "" {
+		w.Header().Set("X-Blink-Policy", h)
+	}
 	w.WriteHeader(status)
 
 	if c.Log != nil {
 		entry := checklog.Entry{
 			Mode:      string(c.Policy.Mode),
-			IP:        req.IP.String(),
+			Host:      hostOf(r),
+			IP:        client.String(),
+			Peer:      peer.String(),
 			UA:        req.UA,
 			Path:      req.Path,
 			Verdict:   string(v.Action),
 			Rule:      v.Rule,
 			Note:      v.Note,
+			Policy:    c.Policy.ShortHash(),
 			LatencyUS: time.Since(start).Microseconds(),
 		}
 		if err := c.Log.Log(entry); err != nil {
-			log.Printf("writing decision log: %v", err)
+			// A dropped entry is already counted by the logger; do not print one
+			// line per request, that would be the same flood by another route.
+			if err != checklog.ErrQueueFull {
+				log.Printf("writing decision log: %v", err)
+			}
 		}
 	}
 
 	if c.Verbose {
-		log.Printf("%s %-9s mode=%s rule=%s ua=%q path=%q ip=%s",
-			req.IP, effective, c.Policy.Mode, v.Rule, cut(req.UA, 60), req.Path, req.IP)
+		log.Printf("%s %-9s mode=%s rule=%s peer=%s ua=%q path=%q",
+			client, v.Action, c.Policy.Mode, v.Rule, peer, cut(req.UA, 60), req.Path)
 	}
 }
 
@@ -104,28 +118,94 @@ func statusOf(a policy.Action) int {
 	}
 }
 
-// clientIP tries X-Real-IP, then the first entry of X-Forwarded-For, then the
-// connection address.
-func clientIP(r *http.Request) netip.Addr {
-	if s := strings.TrimSpace(r.Header.Get("X-Real-IP")); s != "" {
-		if a, err := netip.ParseAddr(s); err == nil {
-			return a.Unmap()
+// clientIP returns the address to judge and the address that actually opened the
+// connection. Forwarded headers are read only when the peer is trusted, so a
+// spoofed X-Real-IP from the internet cannot borrow an allowlisted address.
+//
+// X-Real-IP wins because nginx sets it to $remote_addr, a single value. When it
+// is absent, X-Forwarded-For is walked from the right, skipping trusted
+// proxies — the left-most entries are whatever the visitor chose to send.
+func clientIP(r *http.Request, trusted []netip.Prefix) (client, peer netip.Addr) {
+	peer = addrOf(r.RemoteAddr)
+	if !peer.IsValid() {
+		return peer, peer
+	}
+	if !isTrusted(peer, trusted) {
+		return peer, peer
+	}
+
+	if a, ok := parseAddr(r.Header.Get("X-Real-IP")); ok {
+		return a, peer
+	}
+	if a, ok := forwardedClient(r.Header.Get("X-Forwarded-For"), trusted); ok {
+		return a, peer
+	}
+	return peer, peer
+}
+
+func forwardedClient(header string, trusted []netip.Prefix) (netip.Addr, bool) {
+	parts := strings.Split(header, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		addr, ok := parseAddr(parts[i])
+		if !ok {
+			continue
+		}
+		if isTrusted(addr, trusted) {
+			continue
+		}
+		return addr, true
+	}
+	return netip.Addr{}, false
+}
+
+func isTrusted(addr netip.Addr, trusted []netip.Prefix) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	for _, p := range trusted {
+		if p.Contains(addr) {
+			return true
 		}
 	}
-	if s := r.Header.Get("X-Forwarded-For"); s != "" {
-		first := strings.TrimSpace(strings.Split(s, ",")[0])
-		if a, err := netip.ParseAddr(first); err == nil {
-			return a.Unmap()
-		}
+	return false
+}
+
+func addrOf(hostPort string) netip.Addr {
+	if a, ok := parseAddr(hostPort); ok {
+		return a
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	host, _, err := net.SplitHostPort(hostPort)
 	if err != nil {
-		host = r.RemoteAddr
+		return netip.Addr{}
 	}
-	if a, err := netip.ParseAddr(host); err == nil {
-		return a.Unmap()
+	if a, ok := parseAddr(host); ok {
+		return a
 	}
 	return netip.Addr{}
+}
+
+func parseAddr(s string) (netip.Addr, bool) {
+	s = strings.TrimSpace(s)
+	if i := strings.LastIndexByte(s, ':'); i >= 0 && strings.Count(s, ":") == 1 {
+		// "1.2.3.4:5678" — strip the port, but leave bare IPv6 alone.
+		if a, err := netip.ParseAddrPort(s); err == nil {
+			return a.Addr().Unmap(), true
+		}
+	}
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return a.Unmap(), true
+}
+
+// hostOf is the site the visitor asked for, so records from several vhosts can
+// be told apart.
+func hostOf(r *http.Request) string {
+	if h := strings.TrimSpace(r.Header.Get("X-Original-Host")); h != "" {
+		return h
+	}
+	return r.Host
 }
 
 // pathOf prefers the original URI nginx passed in, without the query string.

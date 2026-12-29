@@ -25,7 +25,22 @@ rules:
     action: allow
     note: site owner
 
-  # 1. Search engines are here to index the page, not to lift it.
+  # 1. Things every visitor must be able to read, crawlers included.
+  #    robots.txt is how you tell crawlers what you want, so putting it behind
+  #    a challenge or a deny defeats the point — and a search engine that gets
+  #    403 for robots.txt may drop the site. Sitemaps and feeds follow the same
+  #    logic: they exist to be fetched by machines.
+  - name: infrastructure
+    match:
+      path:
+        - "^/robots\\.txt$"
+        - "^/sitemap"
+        - "^/.well-known/"
+        - "^/(feed|rss|atom)"
+    action: allow
+    note: robots.txt, sitemaps, feeds
+
+  # 2. Search engines are here to index the page, not to lift it.
   - name: search-engines
     match:
       ua:
@@ -37,7 +52,7 @@ rules:
     action: allow
     note: search engines
 
-  # 2. Crawlers that feed training corpora: refused before the request reaches
+  # 3. Crawlers that feed training corpora: refused before the request reaches
   #    the site, so the page is never read.
   - name: ai-training-crawlers
     match:
@@ -51,7 +66,10 @@ rules:
     action: deny
     note: training crawlers
 
-  # 3. Content paths: unknown visitors prove they are human first.
+  # 4. Content paths: unknown visitors prove they are human first.
+  #    Note there is no rule for images or CSS here: assets are left out of the
+  #    check on purpose (see the nginx example), because a page pulls dozens of
+  #    them and each one would be another subrequest.
   - name: heavy-content
     match:
       path:

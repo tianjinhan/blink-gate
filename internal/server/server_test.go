@@ -1,10 +1,10 @@
 package server
 
 import (
-	"bufio"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,35 +39,98 @@ rules:
     action: deny
 `
 
-func newHandler(t *testing.T, yaml string, logPath string) http.Handler {
+// yamlSpoof lets an allowlisted address in, so a forged X-Real-IP has something
+// worth stealing.
+const yamlSpoof = `version: 1
+default: challenge
+mode: enforce
+rules:
+  - name: owner
+    match:
+      ip: ["203.0.113.10"]
+    action: allow
+  - name: ai-training-crawlers
+    match:
+      ua: ["GPTBot"]
+    action: deny
+`
+
+type fixture struct {
+	h    http.Handler
+	p    *policy.Policy
+	lg   *checklog.Logger
+	path string
+}
+
+func loopback() []netip.Prefix {
+	return []netip.Prefix{
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("::1/128"),
+	}
+}
+
+func newFixture(t *testing.T, yaml string, trusted []netip.Prefix) *fixture {
 	t.Helper()
 	p, err := policy.Parse([]byte(yaml))
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	lg, err := checklog.Open(logPath)
+	path := filepath.Join(t.TempDir(), "decisions.jsonl")
+	lg, err := checklog.Open(path)
 	if err != nil {
 		t.Fatalf("Open log: %v", err)
 	}
 	t.Cleanup(func() { _ = lg.Close() })
-	return Handler(Config{Policy: p, Log: lg})
+	return &fixture{
+		h:    Handler(Config{Policy: p, Log: lg, TrustedProxies: trusted}),
+		p:    p,
+		lg:   lg,
+		path: path,
+	}
 }
 
-// do mimics nginx's auth_request subrequest: hit /check, pass the real path in X-Original-URI.
-func do(h http.Handler, ua string, path string) *httptest.ResponseRecorder {
+// do mimics nginx's auth_request subrequest: hit /check, pass the real address,
+// path and UA as headers. nginx calls the gate from the same host, so the peer
+// is loopback.
+func (f *fixture) do(ua, path string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(http.MethodGet, "/check", nil)
+	r.RemoteAddr = "127.0.0.1:5000"
 	r.Header.Set("X-Real-IP", "20.1.2.3")
 	r.Header.Set("X-Original-URI", path)
+	r.Header.Set("X-Original-Host", "tianjinhan.com")
 	if ua != "" {
 		r.Header.Set("X-Original-UA", ua)
 	}
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
+	f.h.ServeHTTP(w, r)
 	return w
 }
 
+func (f *fixture) entries(t *testing.T) []checklog.Entry {
+	t.Helper()
+	if err := f.lg.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	raw, err := os.ReadFile(f.path)
+	if err != nil {
+		t.Fatalf("reading log: %v", err)
+	}
+	var out []checklog.Entry
+	for _, line := range strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		var e checklog.Entry
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatalf("log line is not valid JSON: %v (%q)", err, line)
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
 func TestEnforceMode(t *testing.T) {
-	h := newHandler(t, yamlEnforce, "-")
+	f := newFixture(t, yamlEnforce, loopback())
 
 	cases := []struct {
 		ua     string
@@ -79,7 +142,7 @@ func TestEnforceMode(t *testing.T) {
 		{"Mozilla/5.0", http.StatusUnauthorized, "default"},
 	}
 	for _, c := range cases {
-		w := do(h, c.ua, "/")
+		w := f.do(c.ua, "/")
 		if w.Code != c.status {
 			t.Fatalf("ua=%q got %d, want %d", c.ua, w.Code, c.status)
 		}
@@ -93,8 +156,8 @@ func TestEnforceMode(t *testing.T) {
 }
 
 func TestShadowModeAlwaysPassesButReportsVerdict(t *testing.T) {
-	h := newHandler(t, yamlShadow, "-")
-	w := do(h, "GPTBot/1.1", "/")
+	f := newFixture(t, yamlShadow, loopback())
+	w := f.do("GPTBot/1.1", "/")
 	if w.Code != http.StatusOK {
 		t.Fatalf("shadow mode should pass with 200, got %d", w.Code)
 	}
@@ -104,59 +167,157 @@ func TestShadowModeAlwaysPassesButReportsVerdict(t *testing.T) {
 }
 
 func TestHealthz(t *testing.T) {
-	h := newHandler(t, yamlEnforce, "-")
+	f := newFixture(t, yamlEnforce, loopback())
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	f.h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "ok") {
 		t.Fatalf("healthz failed: %d %q", w.Code, w.Body.String())
 	}
 }
 
 func TestDecisionLogIsJSONL(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "decisions.jsonl")
-	h := newHandler(t, yamlEnforce, path)
-	do(h, "GPTBot/1.1", "/novel/1")
+	f := newFixture(t, yamlEnforce, loopback())
+	f.do("GPTBot/1.1", "/novel/1")
 
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("reading log: %v", err)
+	entries := f.entries(t)
+	if len(entries) != 1 {
+		t.Fatalf("want 1 log line, got %d", len(entries))
 	}
-	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-	if len(lines) != 1 {
-		t.Fatalf("want 1 log line, got %d", len(lines))
-	}
-	var e checklog.Entry
-	if err := json.Unmarshal([]byte(lines[0]), &e); err != nil {
-		t.Fatalf("log line is not valid JSON: %v", err)
-	}
+	e := entries[0]
 	if e.Verdict != "deny" || e.Rule != "ai-training-crawlers" || e.IP != "20.1.2.3" {
 		t.Fatalf("unexpected log entry: %+v", e)
 	}
-	if e.Path != "/novel/1" {
-		t.Fatalf("unexpected path: %q", e.Path)
+	if e.Path != "/novel/1" || e.PathLen != len("/novel/1") {
+		t.Fatalf("unexpected path: %q / %d", e.Path, e.PathLen)
 	}
 	if e.Mode != "enforce" {
 		t.Fatalf("unexpected mode: %q", e.Mode)
 	}
+	if e.Host != "tianjinhan.com" {
+		t.Fatalf("unexpected host: %q", e.Host)
+	}
+	if e.Peer != "127.0.0.1" {
+		t.Fatalf("unexpected peer: %q", e.Peer)
+	}
+	if e.Policy != f.p.ShortHash() || e.Policy == "" {
+		t.Fatalf("log should carry the policy hash %q, got %q", f.p.ShortHash(), e.Policy)
+	}
+}
+
+func TestPolicyHeaderNamesThePolicy(t *testing.T) {
+	f := newFixture(t, yamlEnforce, loopback())
+	w := f.do("Mozilla/5.0", "/")
+	if got := w.Header().Get("X-Blink-Policy"); got != f.p.ShortHash() {
+		t.Fatalf("X-Blink-Policy is %q, want %q", got, f.p.ShortHash())
+	}
 }
 
 func TestQueryStringIsStrippedFromPath(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "d.jsonl")
-	h := newHandler(t, yamlEnforce, path)
-	do(h, "Mozilla/5.0", "/novel/1?utm=abc")
+	f := newFixture(t, yamlEnforce, loopback())
+	f.do("Mozilla/5.0", "/novel/1?utm=abc")
 
-	f, err := os.Open(path)
-	if err != nil {
-		t.Fatal(err)
+	entries := f.entries(t)
+	if entries[0].Path != "/novel/1" {
+		t.Fatalf("query string should be stripped, got %q", entries[0].Path)
 	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Scan()
-	var e checklog.Entry
-	if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
-		t.Fatal(err)
+}
+
+// A peer outside the trusted list must not be able to borrow an allowlisted
+// address, or the owner rule is a backdoor for anyone who can reach the port.
+func TestForgedForwardedHeadersFromUntrustedPeer(t *testing.T) {
+	f := newFixture(t, yamlSpoof, loopback())
+
+	r := httptest.NewRequest(http.MethodGet, "/check", nil)
+	r.RemoteAddr = "198.51.100.7:40000"
+	r.Header.Set("X-Real-IP", "203.0.113.10")
+	r.Header.Set("X-Forwarded-For", "203.0.113.10")
+	r.Header.Set("X-Original-UA", "GPTBot/1.1")
+	w := httptest.NewRecorder()
+	f.h.ServeHTTP(w, r)
+
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("forged X-Real-IP was believed: got %d, want 403", w.Code)
 	}
-	if e.Path != "/novel/1" {
-		t.Fatalf("query string should be stripped, got %q", e.Path)
+	if got := w.Header().Get("X-Blink-Rule"); got != "ai-training-crawlers" {
+		t.Fatalf("rule is %q, want ai-training-crawlers", got)
+	}
+	e := f.entries(t)[0]
+	if e.IP != "198.51.100.7" || e.Peer != "198.51.100.7" {
+		t.Fatalf("log should record the real peer as the client, got ip=%q peer=%q", e.IP, e.Peer)
+	}
+}
+
+// With no X-Real-IP, X-Forwarded-For is walked from the right: the left-most
+// value is whatever the visitor typed into the header.
+func TestForwardedChainWalksFromTheRight(t *testing.T) {
+	f := newFixture(t, yamlSpoof, loopback())
+
+	r := httptest.NewRequest(http.MethodGet, "/check", nil)
+	r.RemoteAddr = "127.0.0.1:5000"
+	r.Header.Set("X-Forwarded-For", "203.0.113.10, 198.51.100.7")
+	r.Header.Set("X-Original-UA", "Mozilla/5.0")
+	w := httptest.NewRecorder()
+	f.h.ServeHTTP(w, r)
+
+	if got := w.Header().Get("X-Blink-Rule"); got == "owner" {
+		t.Fatalf("left-most X-Forwarded-For entry was believed and matched owner")
+	}
+	e := f.entries(t)[0]
+	if e.IP != "198.51.100.7" {
+		t.Fatalf("client should be the right-most untrusted hop, got %q", e.IP)
+	}
+}
+
+func TestXRealIPWinsOverForwardedFor(t *testing.T) {
+	f := newFixture(t, yamlSpoof, loopback())
+
+	r := httptest.NewRequest(http.MethodGet, "/check", nil)
+	r.RemoteAddr = "127.0.0.1:5000"
+	r.Header.Set("X-Real-IP", "203.0.113.10")
+	r.Header.Set("X-Forwarded-For", "198.51.100.7")
+	r.Header.Set("X-Original-UA", "Mozilla/5.0")
+	w := httptest.NewRecorder()
+	f.h.ServeHTTP(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("X-Real-IP from a trusted peer should be used, got %d", w.Code)
+	}
+	if got := w.Header().Get("X-Blink-Rule"); got != "owner" {
+		t.Fatalf("rule is %q, want owner", got)
+	}
+}
+
+func TestTrustNoneIgnoresHeadersEvenFromLoopback(t *testing.T) {
+	f := newFixture(t, yamlSpoof, nil)
+
+	r := httptest.NewRequest(http.MethodGet, "/check", nil)
+	r.RemoteAddr = "127.0.0.1:5000"
+	r.Header.Set("X-Real-IP", "203.0.113.10")
+	r.Header.Set("X-Original-UA", "Mozilla/5.0")
+	w := httptest.NewRecorder()
+	f.h.ServeHTTP(w, r)
+
+	if got := w.Header().Get("X-Blink-Rule"); got == "owner" {
+		t.Fatalf("-trusted-proxies none should ignore X-Real-IP, but owner matched")
+	}
+}
+
+// A long User-Agent must not be copied into the log byte for byte: the request
+// stays fully judged, only the record is shortened.
+func TestLongUserAgentIsTruncatedInLogOnly(t *testing.T) {
+	f := newFixture(t, yamlSpoof, loopback())
+
+	long := strings.Repeat("Mozilla/5.0 ", 400) + "GPTBot" // 4803 bytes, the rule still matches on the tail
+	w := f.do(long, "/")
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("deny should still apply to a long UA, got %d", w.Code)
+	}
+
+	e := f.entries(t)[0]
+	if e.UALen != len(long) {
+		t.Fatalf("ua_len is %d, want %d", e.UALen, len(long))
+	}
+	if len(e.UA) != checklog.MaxUA {
+		t.Fatalf("ua should be cut to %d bytes, got %d", checklog.MaxUA, len(e.UA))
 	}
 }

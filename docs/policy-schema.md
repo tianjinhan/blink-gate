@@ -98,6 +98,7 @@ In `shadow` mode all three become a 200, and the real decision is reported throu
 X-Blink-Verdict: allow | challenge | deny
 X-Blink-Rule:    name of the rule that matched, or "default"
 X-Blink-Mode:    shadow | enforce
+X-Blink-Policy:  first 12 hex characters of the policy file's SHA-256
 ```
 
 ## 6. Validation
@@ -128,6 +129,12 @@ rules:
       ip: ["203.0.113.10"]
     action: allow
 
+  # Must sit above every deny: robots.txt is what tells crawlers your rules.
+  - name: infrastructure
+    match:
+      path: ["^/robots\\.txt$", "^/sitemap", "^/.well-known/", "^/(feed|rss|atom)"]
+    action: allow
+
   - name: search-engines
     match:
       ua: ["Googlebot", "Bingbot", "Baiduspider"]
@@ -149,12 +156,36 @@ rules:
 
   - name: heavy-content
     match:
-      path: ["^/novel/", "^/assets/"]
+      path: ["^/novel/", "^/essays/"]
     action: challenge
 ```
+
+Note the absence of an `assets` rule. Images, CSS and JS are normally left out of the check in nginx (see the nginx example), so a rule for them would only be reached if that wiring is wrong.
 
 ## 8. Versioning
 
 - `version: 1` is the only version today. If the semantics ever change, it becomes 2 and v1 files keep loading.
 - Adding fields (say `country` or `method`) is backward compatible and does not change the version.
 - `asn` going from "reserved" to "active" does not change the version either; existing files need no edits.
+
+## 9. What lands in the decision log
+
+One JSON object per request the gate judged.
+
+| Field | Meaning |
+|---|---|
+| `ts` | RFC 3339 time, stamped when the line is written |
+| `mode` | `shadow` or `enforce` |
+| `host` | `X-Original-Host`, else the Host header, so several vhosts stay apart |
+| `ip` | the address that was judged |
+| `peer` | the address that actually connected; the two differ when a forwarded header was trusted |
+| `ua`, `ua_len` | the first 512 bytes of the User-Agent, and its true length |
+| `path`, `path_len` | the path without query string, its first 1024 bytes, and its true length |
+| `verdict`, `rule`, `note` | what was decided, by which rule |
+| `policy` | the short hash of the policy document that answered |
+| `latency_us` | time spent deciding, in microseconds |
+
+Two properties matter during a shadow week:
+
+- **A record has a ceiling.** User-Agent, path and Host are cut at the limits above, so a visitor cannot fill the disk by sending an 8 KB header with every request. `ua_len` still tells you how big the original was.
+- **The log never slows the check.** Writes happen on a background goroutine; when the queue is full, records are dropped and counted, and `blink serve` prints a line when the drop counter moves.

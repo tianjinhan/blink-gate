@@ -8,6 +8,8 @@
 package policy
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/netip"
 	"os"
@@ -95,11 +97,26 @@ type Policy struct {
 	Mode     Mode
 	Rules    []*compiledRule
 	warnings []string
+	// hash is the SHA-256 of the policy file, so every decision can be tied to
+	// the exact document that produced it.
+	hash string
 }
 
 // Warnings returns the non-fatal problems found while loading (duplicates,
 // ignored fields and so on).
 func (p *Policy) Warnings() []string { return p.warnings }
+
+// Hash returns the full SHA-256 of the policy document, hex encoded.
+func (p *Policy) Hash() string { return p.hash }
+
+// ShortHash returns the first 12 hex characters of Hash, the form that goes
+// into the decision log and the X-Blink-Policy header.
+func (p *Policy) ShortHash() string {
+	if len(p.hash) <= 12 {
+		return p.hash
+	}
+	return p.hash[:12]
+}
 
 // Load reads a policy from a file.
 func Load(path string) (*Policy, error) {
@@ -128,7 +145,12 @@ func Parse(data []byte) (*Policy, error) {
 		return nil, fmt.Errorf("version must be 1, got %d", f.Version)
 	}
 
-	p := &Policy{Version: f.Version, Rules: make([]*compiledRule, 0, len(f.Rules))}
+	sum := sha256.Sum256(data)
+	p := &Policy{
+		Version: f.Version,
+		Rules:   make([]*compiledRule, 0, len(f.Rules)),
+		hash:    hex.EncodeToString(sum[:]),
+	}
 
 	switch {
 	case f.Default == "":
