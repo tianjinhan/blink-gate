@@ -1,0 +1,37 @@
+[Unit]
+Description=blink-gate crawler decision service
+Documentation=https://github.com/tianjinhan/blink-gate
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=blink
+Group=blink
+ExecStart=/usr/local/bin/blink serve -policy /etc/blink/policy.yaml -listen 127.0.0.1:9100 -log /var/log/blink/decisions.jsonl
+Restart=always
+RestartSec=2s
+# stdout/stderr go to the journal; the decision log is rotated by logrotate
+StandardOutput=journal
+StandardError=journal
+
+# --- hardening: this process reads one file and writes one log, nothing else ---
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/log/blink
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+MemoryMax=96M
+MemoryHigh=72M
+CPUQuota=25%
+
+[Install]
+WantedBy=multi-user.target

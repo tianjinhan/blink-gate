@@ -1,0 +1,61 @@
+# A minimal working policy.
+#
+# Rules are matched top-down and the first match wins, so order is priority.
+# Inside one rule, several fields must all match; inside one field, any value
+# is enough.
+#
+# Start with mode: shadow for a week — it decides and logs, but lets everything
+# through. Read the log, then switch to enforce.
+
+version: 1
+
+# default is the fallback for requests that match no rule.
+#   allow     — ordinary pages just load; only content paths get challenged
+#   challenge — everyone solves the challenge first (safest, slowest to read)
+default: allow
+mode: shadow            # shadow = decide and log; enforce = act on the decision
+
+rules:
+  # 0. Your own address, before anything else. If this rule sits below
+  #    heavy-content, your own visits to /novel/ get challenged too.
+  - name: owner
+    match:
+      ip:
+        - "203.0.113.10"
+    action: allow
+    note: site owner
+
+  # 1. Search engines are here to index the page, not to lift it.
+  - name: search-engines
+    match:
+      ua:
+        - "Googlebot"
+        - "Bingbot"
+        - "Baiduspider"
+        - "DuckDuckBot"
+        - "YandexBot"
+    action: allow
+    note: search engines
+
+  # 2. Crawlers that feed training corpora: refused before the request reaches
+  #    the site, so the page is never read.
+  - name: ai-training-crawlers
+    match:
+      ua:
+        - "GPTBot"
+        - "ClaudeBot"
+        - "CCBot"
+        - "Bytespider"
+        - "PerplexityBot"
+        - "meta-externalagent"
+    action: deny
+    note: training crawlers
+
+  # 3. Content paths: unknown visitors prove they are human first.
+  - name: heavy-content
+    match:
+      path:
+        - "^/novel/"
+        - "^/essays/"
+    action: challenge
+    note: long-form content
