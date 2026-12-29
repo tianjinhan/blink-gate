@@ -11,7 +11,9 @@ import (
 	"testing"
 
 	"github.com/tianjinhan/blink-gate/internal/checklog"
+	"github.com/tianjinhan/blink-gate/internal/metrics"
 	"github.com/tianjinhan/blink-gate/internal/policy"
+	"github.com/tianjinhan/blink-gate/internal/verify"
 )
 
 const yamlEnforce = `version: 1
@@ -39,6 +41,17 @@ rules:
     action: deny
 `
 
+const yamlRatioZero = `version: 1
+default: challenge
+mode: enforce
+enforce_ratio: 0
+rules:
+  - name: ai-training-crawlers
+    match:
+      ua: ["GPTBot"]
+    action: deny
+`
+
 // yamlSpoof lets an allowlisted address in, so a forged X-Real-IP has something
 // worth stealing.
 const yamlSpoof = `version: 1
@@ -56,10 +69,12 @@ rules:
 `
 
 type fixture struct {
-	h    http.Handler
-	p    *policy.Policy
-	lg   *checklog.Logger
-	path string
+	h     http.Handler
+	p     *policy.Policy
+	store *policy.Store
+	lg    *checklog.Logger
+	reg   *metrics.Registry
+	path  string
 }
 
 func loopback() []netip.Prefix {
@@ -81,11 +96,16 @@ func newFixture(t *testing.T, yaml string, trusted []netip.Prefix) *fixture {
 		t.Fatalf("Open log: %v", err)
 	}
 	t.Cleanup(func() { _ = lg.Close() })
+	store := policy.NewStore(p)
+	reg := metrics.New()
+	reg.SetPolicy(len(p.Rules), string(p.Mode))
 	return &fixture{
-		h:    Handler(Config{Policy: p, Log: lg, TrustedProxies: trusted}),
-		p:    p,
-		lg:   lg,
-		path: path,
+		h:     Handler(Config{Policy: store, Log: lg, TrustedProxies: trusted, Metrics: reg}),
+		p:     p,
+		store: store,
+		lg:    lg,
+		reg:   reg,
+		path:  path,
 	}
 }
 
@@ -319,5 +339,147 @@ func TestLongUserAgentIsTruncatedInLogOnly(t *testing.T) {
 	}
 	if len(e.UA) != checklog.MaxUA {
 		t.Fatalf("ua should be cut to %d bytes, got %d", checklog.MaxUA, len(e.UA))
+	}
+}
+
+func TestEnforceRatioZeroIsADryRun(t *testing.T) {
+	f := newFixture(t, yamlRatioZero, loopback())
+	w := f.do("GPTBot/1.1", "/")
+	if w.Code != http.StatusOK {
+		t.Fatalf("ratio 0 should not enforce, got %d", w.Code)
+	}
+	if got := w.Header().Get("X-Blink-Verdict"); got != "deny" {
+		t.Fatalf("the verdict is still computed, want deny, got %q", got)
+	}
+	if got := w.Header().Get("X-Blink-Enforced"); got != "false" {
+		t.Fatalf("X-Blink-Enforced is %q, want false", got)
+	}
+	e := f.entries(t)[0]
+	if e.Verdict != "deny" || e.Enforced {
+		t.Fatalf("log should keep verdict deny with enforced false, got %+v", e)
+	}
+}
+
+func TestEnforceIsReportedInHeaderAndLog(t *testing.T) {
+	f := newFixture(t, yamlEnforce, loopback())
+	w := f.do("GPTBot/1.1", "/")
+	if got := w.Header().Get("X-Blink-Enforced"); got != "true" {
+		t.Fatalf("X-Blink-Enforced is %q, want true", got)
+	}
+	if e := f.entries(t)[0]; !e.Enforced {
+		t.Fatalf("log should record enforced true, got %+v", e)
+	}
+}
+
+func TestReloadSwapsThePolicyInFlight(t *testing.T) {
+	f := newFixture(t, yamlEnforce, loopback())
+	if w := f.do("Mozilla/5.0", "/novel/1"); w.Code != http.StatusUnauthorized {
+		t.Fatalf("before reload: got %d, want 401", w.Code)
+	}
+
+	next, err := policy.Parse([]byte(yamlShadow))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.store.Set(next)
+
+	w := f.do("Mozilla/5.0", "/novel/1")
+	if w.Code != http.StatusOK {
+		t.Fatalf("after reload: shadow should pass with 200, got %d", w.Code)
+	}
+	if got := w.Header().Get("X-Blink-Mode"); got != "shadow" {
+		t.Fatalf("after reload mode header is %q", got)
+	}
+	if got := w.Header().Get("X-Blink-Policy"); got != next.ShortHash() {
+		t.Fatalf("after reload policy header is %q, want %q", got, next.ShortHash())
+	}
+}
+
+func TestMetricsEndpoint(t *testing.T) {
+	f := newFixture(t, yamlEnforce, loopback())
+	f.do("GPTBot/1.1", "/")
+	f.do("Mozilla/5.0", "/")
+
+	w := httptest.NewRecorder()
+	f.h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := w.Body.String()
+	for _, want := range []string{
+		`blink_decisions_total{enforced="true",rule="ai-training-crawlers",verdict="deny"} 1`,
+		`blink_decision_duration_seconds_count 2`,
+		`blink_policy_rules 2`,
+		`blink_policy_mode{mode="enforce"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics output is missing %q:\n%s", want, body)
+		}
+	}
+}
+
+// The point of `verified` is that the claim and the network are checked
+// separately: a Googlebot User-Agent from Google's own ranges is let in, the
+// same User-Agent from anywhere else is refused.
+func TestVerifiedThroughTheHandler(t *testing.T) {
+	set, err := verify.Parse([]byte(`{
+  "generated": "2026-12-29",
+  "providers": {"googlebot": {"source": "x", "fetched": "2026-12-29", "prefixes": ["66.249.64.0/19"]}}
+}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := policy.ParseWith([]byte(`version: 1
+default: challenge
+mode: enforce
+rules:
+  - name: googlebot-real
+    match:
+      ua: ["Googlebot"]
+      verified: ["googlebot"]
+    action: allow
+  - name: googlebot-fake
+    match:
+      ua: ["Googlebot"]
+    action: deny
+`), set)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(t.TempDir(), "decisions.jsonl")
+	lg, err := checklog.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := Handler(Config{Policy: policy.NewStore(p), Log: lg, TrustedProxies: loopback()})
+
+	get := func(clientIP string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/check", nil)
+		req.RemoteAddr = "127.0.0.1:40000"
+		req.Header.Set("X-Real-IP", clientIP)
+		req.Header.Set("X-Original-UA", "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)")
+		req.Header.Set("X-Original-URI", "/novel/1")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	real := get("66.249.66.1")
+	if real.Code != http.StatusOK || real.Header().Get("X-Blink-Rule") != "googlebot-real" {
+		t.Fatalf("a real Googlebot got %d from %q", real.Code, real.Header().Get("X-Blink-Rule"))
+	}
+	fake := get("20.171.1.2")
+	if fake.Code != http.StatusForbidden || fake.Header().Get("X-Blink-Rule") != "googlebot-fake" {
+		t.Fatalf("a claimed Googlebot got %d from %q", fake.Code, fake.Header().Get("X-Blink-Rule"))
+	}
+
+	if err := lg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lines := strings.Count(strings.TrimSpace(string(data)), "\n") + 1; lines != 2 {
+		t.Fatalf("want 2 log lines, got %d", lines)
 	}
 }

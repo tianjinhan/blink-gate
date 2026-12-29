@@ -9,14 +9,18 @@ package policy
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"net/netip"
 	"os"
 	"regexp"
 	"strings"
+	"sync/atomic"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/tianjinhan/blink-gate/internal/verify"
 )
 
 // Action is what should happen to a request.
@@ -53,10 +57,11 @@ func (m Mode) Valid() bool { return m == ModeShadow || m == ModeEnforce }
 
 // File is the raw shape of policy.yaml, used only while parsing.
 type File struct {
-	Version int    `yaml:"version"`
-	Default Action `yaml:"default"`
-	Mode    Mode   `yaml:"mode"`
-	Rules   []Rule `yaml:"rules"`
+	Version      int      `yaml:"version"`
+	Default      Action   `yaml:"default"`
+	Mode         Mode     `yaml:"mode"`
+	EnforceRatio *float64 `yaml:"enforce_ratio"`
+	Rules        []Rule   `yaml:"rules"`
 }
 
 // Rule is one policy rule.
@@ -70,20 +75,22 @@ type Rule struct {
 // Match describes which requests a rule applies to. An empty field means "no
 // restriction".
 type Match struct {
-	UA   []string `yaml:"ua"`
-	IP   []string `yaml:"ip"`
-	ASN  []int    `yaml:"asn"`
-	Path []string `yaml:"path"`
+	UA       []string `yaml:"ua"`
+	IP       []string `yaml:"ip"`
+	ASN      []int    `yaml:"asn"`
+	Path     []string `yaml:"path"`
+	Verified []string `yaml:"verified"`
 }
 
 type compiledRule struct {
-	name   string
-	action Action
-	note   string
-	uas    []*regexp.Regexp
-	paths  []*regexp.Regexp
-	ips    []netip.Prefix
-	asns   []int
+	name     string
+	action   Action
+	note     string
+	uas      []*regexp.Regexp
+	paths    []*regexp.Regexp
+	ips      []netip.Prefix
+	asns     []int
+	verified []string
 	// inactive means this rule can never match in the current version (for
 	// example it only has an asn condition and v0.1 does not load an ASN
 	// database). It is skipped and reported through Warnings.
@@ -92,15 +99,27 @@ type compiledRule struct {
 
 // Policy is a compiled policy, safe to read concurrently.
 type Policy struct {
-	Version  int
-	Default  Action
-	Mode     Mode
-	Rules    []*compiledRule
-	warnings []string
+	// verifiers holds the official range table used by `verified` conditions.
+	verifiers *verify.Set
+	Version   int
+	Default   Action
+	Mode      Mode
+	// EnforceRatio is the share of visitors whose verdict is actually applied
+	// in enforce mode. 1 means everyone; 0 means nobody (a second shadow).
+	EnforceRatio float64
+	Rules        []*compiledRule
+	warnings     []string
 	// hash is the SHA-256 of the policy file, so every decision can be tied to
 	// the exact document that produced it.
 	hash string
 }
+
+// UseVerifiers replaces the official range table used by `verified`
+// conditions, for deployments that refresh the data on their own schedule.
+func (p *Policy) UseVerifiers(s *verify.Set) { p.verifiers = s }
+
+// Verifiers returns the range table in force.
+func (p *Policy) Verifiers() *verify.Set { return p.verifiers }
 
 // Warnings returns the non-fatal problems found while loading (duplicates,
 // ignored fields and so on).
@@ -118,22 +137,80 @@ func (p *Policy) ShortHash() string {
 	return p.hash[:12]
 }
 
+// Samples reports whether this visitor falls inside the enforced fraction.
+//
+// The choice depends on the address alone, not on the request or on the policy
+// contents: one visitor is not challenged on one page and let through on the
+// next, and editing a rule does not reshuffle who is in the sample.
+func (p *Policy) Samples(addr netip.Addr) bool {
+	if p.EnforceRatio <= 0 {
+		return false
+	}
+	if p.EnforceRatio >= 1 {
+		return true
+	}
+	if !addr.IsValid() {
+		// An address we cannot see is never enforced: sampling is the cautious
+		// half of enforcement.
+		return false
+	}
+	sum := sha256.Sum256([]byte("blink.sample.v1/" + addr.String()))
+	h := binary.BigEndian.Uint64(sum[:8]) >> 11 // 53 bits, exact in a float64
+	return float64(h)/float64(uint64(1)<<53) < p.EnforceRatio
+}
+
+// Store holds the policy in force, so a reload can replace it while requests
+// are being served. The policy itself is immutable, so reads need no lock.
+type Store struct{ v atomic.Pointer[Policy] }
+
+// NewStore wraps a policy for swapping.
+func NewStore(p *Policy) *Store {
+	s := &Store{}
+	s.v.Store(p)
+	return s
+}
+
+// Get returns the policy currently in force.
+func (s *Store) Get() *Policy {
+	if s == nil {
+		return nil
+	}
+	return s.v.Load()
+}
+
+// Set replaces the policy in force. Requests already in flight keep the policy
+// they started with.
+func (s *Store) Set(p *Policy) { s.v.Store(p) }
+
 // Load reads a policy from a file.
 func Load(path string) (*Policy, error) {
+	return LoadWith(path, verify.Default())
+}
+
+// LoadWith compiles a policy against a specific range table, so a deployment
+// that brings its own table can use providers the bundled snapshot does not
+// carry.
+func LoadWith(path string, set *verify.Set) (*Policy, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("reading policy file %s: %w", path, err)
 	}
-	p, err := Parse(data)
+	p, err := ParseWith(data, set)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return p, nil
 }
 
-// Parse compiles policy content. Unknown fields are an error, so a misspelled
-// key cannot be ignored silently.
+// Parse compiles policy content against the bundled range table.
 func Parse(data []byte) (*Policy, error) {
+	return ParseWith(data, verify.Default())
+}
+
+// ParseWith compiles policy content. Unknown fields are an error, so a
+// misspelled key cannot be ignored silently; the same goes for a `verified`
+// provider that the range table does not carry.
+func ParseWith(data []byte, verifiers *verify.Set) (*Policy, error) {
 	var f File
 	dec := yaml.NewDecoder(strings.NewReader(string(data)))
 	dec.KnownFields(true)
@@ -147,9 +224,10 @@ func Parse(data []byte) (*Policy, error) {
 
 	sum := sha256.Sum256(data)
 	p := &Policy{
-		Version: f.Version,
-		Rules:   make([]*compiledRule, 0, len(f.Rules)),
-		hash:    hex.EncodeToString(sum[:]),
+		Version:   f.Version,
+		Rules:     make([]*compiledRule, 0, len(f.Rules)),
+		hash:      hex.EncodeToString(sum[:]),
+		verifiers: verifiers,
 	}
 
 	switch {
@@ -172,6 +250,21 @@ func Parse(data []byte) (*Policy, error) {
 		p.Mode = f.Mode
 	}
 
+	// enforce_ratio defaults to 1: when you say enforce, everyone is enforced.
+	// It is a pointer so that an explicit 0 (a dry run) is not mistaken for
+	// "not set".
+	p.EnforceRatio = 1
+	if f.EnforceRatio != nil {
+		if *f.EnforceRatio < 0 || *f.EnforceRatio > 1 {
+			return nil, fmt.Errorf("enforce_ratio must be between 0 and 1, got %v", *f.EnforceRatio)
+		}
+		p.EnforceRatio = *f.EnforceRatio
+		if p.Mode == ModeShadow {
+			p.warnings = append(p.warnings,
+				fmt.Sprintf("enforce_ratio %v has no effect in shadow mode", *f.EnforceRatio))
+		}
+	}
+
 	seen := make(map[string]bool, len(f.Rules))
 	for i, r := range f.Rules {
 		idx := i + 1
@@ -186,7 +279,8 @@ func Parse(data []byte) (*Policy, error) {
 		if !r.Action.Valid() {
 			return nil, fmt.Errorf("rule %q has an invalid action: %q (want allow/challenge/deny)", r.Name, r.Action)
 		}
-		if len(r.Match.UA) == 0 && len(r.Match.IP) == 0 && len(r.Match.ASN) == 0 && len(r.Match.Path) == 0 {
+		if len(r.Match.UA) == 0 && len(r.Match.IP) == 0 && len(r.Match.ASN) == 0 &&
+			len(r.Match.Path) == 0 && len(r.Match.Verified) == 0 {
 			return nil, fmt.Errorf("rule %q has no match condition, so it would catch every request", r.Name)
 		}
 
@@ -214,6 +308,18 @@ func Parse(data []byte) (*Policy, error) {
 				return nil, fmt.Errorf("rule %q has an invalid ip %q: %w", r.Name, cidr, err)
 			}
 			cr.ips = append(cr.ips, pfx)
+		}
+
+		for _, name := range r.Match.Verified {
+			provider := strings.ToLower(strings.TrimSpace(name))
+			if provider == "" {
+				return nil, fmt.Errorf("rule %q has an empty verified provider", r.Name)
+			}
+			if !p.verifiers.Has(provider) {
+				return nil, fmt.Errorf("rule %q wants verified provider %q, which is not in the range table; known providers: %s (refresh with `make verifiers`)",
+					r.Name, provider, strings.Join(p.verifiers.Providers(), ", "))
+			}
+			cr.verified = append(cr.verified, provider)
 		}
 
 		if len(r.Match.ASN) > 0 {

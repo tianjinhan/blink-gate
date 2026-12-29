@@ -3,6 +3,8 @@ package policy
 import (
 	"net/netip"
 	"regexp"
+
+	"github.com/tianjinhan/blink-gate/internal/verify"
 )
 
 // Request is the minimum a decision needs. Leave fields at their zero value if
@@ -33,7 +35,7 @@ func (p *Policy) Decide(r Request) Verdict {
 		if cr.inactive {
 			continue
 		}
-		if cr.matches(r) {
+		if cr.matches(r, p.verifiers) {
 			return Verdict{Action: cr.action, Rule: cr.name, Note: cr.note}
 		}
 	}
@@ -42,7 +44,7 @@ func (p *Policy) Decide(r Request) Verdict {
 
 // matches reports whether a request hits this rule. Fields within a rule are
 // AND; values within a field are OR.
-func (cr *compiledRule) matches(r Request) bool {
+func (cr *compiledRule) matches(r Request, v *verify.Set) bool {
 	if len(cr.ips) > 0 {
 		if !r.IP.IsValid() {
 			return false
@@ -56,6 +58,18 @@ func (cr *compiledRule) matches(r Request) bool {
 	}
 	if len(cr.paths) > 0 && !regexMatches(cr.paths, r.Path) {
 		return false
+	}
+	if len(cr.verified) > 0 {
+		verified := false
+		for _, provider := range cr.verified {
+			if v.Contains(provider, r.IP) {
+				verified = true
+				break
+			}
+		}
+		if !verified {
+			return false
+		}
 	}
 	return true
 }

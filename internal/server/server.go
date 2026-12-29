@@ -19,22 +19,27 @@ import (
 	"time"
 
 	"github.com/tianjinhan/blink-gate/internal/checklog"
+	"github.com/tianjinhan/blink-gate/internal/metrics"
 	"github.com/tianjinhan/blink-gate/internal/policy"
 )
 
 // Config holds the server's dependencies.
 type Config struct {
-	Policy *policy.Policy
+	// Policy is the policy in force. A reload replaces it while requests are
+	// being served, which is why this is a store and not a pointer.
+	Policy *policy.Store
 	Log    *checklog.Logger
 	// TrustedProxies lists the peers whose X-Real-IP and X-Forwarded-For are
 	// believed. Anything outside the list is judged by its own address: a
 	// visitor cannot claim to be someone else by sending a header.
 	TrustedProxies []netip.Prefix
+	// Metrics is optional; without it /metrics is not served.
+	Metrics *metrics.Registry
 	// Verbose also prints each decision to stderr, for local debugging.
 	Verbose bool
 }
 
-// Handler returns a handler serving /check and /healthz.
+// Handler returns a handler serving /check, /healthz and optionally /metrics.
 func Handler(c Config) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -45,11 +50,20 @@ func Handler(c Config) http.Handler {
 	mux.HandleFunc("/check", func(w http.ResponseWriter, r *http.Request) {
 		handleCheck(c, w, r)
 	})
+	if c.Metrics != nil {
+		mux.Handle("/metrics", c.Metrics.Handler())
+	}
 	return mux
 }
 
 func handleCheck(c Config, w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
+
+	p := c.Policy.Get()
+	if p == nil {
+		http.Error(w, "no policy loaded", http.StatusInternalServerError)
+		return
+	}
 
 	client, peer := clientIP(r, c.TrustedProxies)
 	req := policy.Request{
@@ -58,36 +72,42 @@ func handleCheck(c Config, w http.ResponseWriter, r *http.Request) {
 		Path: pathOf(r),
 	}
 
-	v := c.Policy.Decide(req)
+	v := p.Decide(req)
 
-	// Work out the status the verdict implies, then let the mode decide whether
-	// to actually return it.
-	status := statusOf(v.Action)
-	if c.Policy.Mode == policy.ModeShadow {
-		// shadow: always a 200, but tell nginx honestly what we would have done.
-		status = http.StatusOK
+	// The verdict is always computed; enforcement is a second decision, taken
+	// per visitor so a ratio rollout does not flip one reader on and off.
+	enforced := p.Mode == policy.ModeEnforce && p.Samples(client)
+	status := http.StatusOK
+	if enforced {
+		status = statusOf(v.Action)
 	}
 
-	w.Header().Set("X-Blink-Mode", string(c.Policy.Mode))
+	w.Header().Set("X-Blink-Mode", string(p.Mode))
 	w.Header().Set("X-Blink-Verdict", string(v.Action))
+	w.Header().Set("X-Blink-Enforced", boolString(enforced))
 	w.Header().Set("X-Blink-Rule", v.Rule)
-	if h := c.Policy.ShortHash(); h != "" {
+	if h := p.ShortHash(); h != "" {
 		w.Header().Set("X-Blink-Policy", h)
 	}
 	w.WriteHeader(status)
 
+	if c.Metrics != nil {
+		c.Metrics.Observe(string(v.Action), v.Rule, enforced, time.Since(start))
+	}
+
 	if c.Log != nil {
 		entry := checklog.Entry{
-			Mode:      string(c.Policy.Mode),
+			Mode:      string(p.Mode),
 			Host:      hostOf(r),
 			IP:        client.String(),
 			Peer:      peer.String(),
 			UA:        req.UA,
 			Path:      req.Path,
 			Verdict:   string(v.Action),
+			Enforced:  enforced,
 			Rule:      v.Rule,
 			Note:      v.Note,
-			Policy:    c.Policy.ShortHash(),
+			Policy:    p.ShortHash(),
 			LatencyUS: time.Since(start).Microseconds(),
 		}
 		if err := c.Log.Log(entry); err != nil {
@@ -100,9 +120,16 @@ func handleCheck(c Config, w http.ResponseWriter, r *http.Request) {
 	}
 
 	if c.Verbose {
-		log.Printf("%s %-9s mode=%s rule=%s peer=%s ua=%q path=%q",
-			client, v.Action, c.Policy.Mode, v.Rule, peer, cut(req.UA, 60), req.Path)
+		log.Printf("%s %-9s enforced=%-5t mode=%s rule=%s peer=%s ua=%q path=%q",
+			client, v.Action, enforced, p.Mode, v.Rule, peer, cut(req.UA, 60), req.Path)
 	}
+}
+
+func boolString(v bool) string {
+	if v {
+		return "true"
+	}
+	return "false"
 }
 
 func statusOf(a policy.Action) int {

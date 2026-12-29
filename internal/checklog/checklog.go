@@ -61,8 +61,11 @@ type Entry struct {
 	Path    string `json:"path"`
 	PathLen int    `json:"path_len"`
 	Verdict string `json:"verdict"`
-	Rule    string `json:"rule"`
-	Note    string `json:"note,omitempty"`
+	// Enforced is false in shadow mode and false for visitors outside
+	// enforce_ratio: the verdict was computed, but nothing was done with it.
+	Enforced bool   `json:"enforced"`
+	Rule     string `json:"rule"`
+	Note     string `json:"note,omitempty"`
 	// Policy is the short hash of the policy file that produced the verdict, so
 	// a week of records can be attributed to the policy that was loaded then.
 	Policy    string `json:"policy,omitempty"`

@@ -1,0 +1,38 @@
+name: verifiers
+
+# The range snapshot ages: providers add networks and move them. This refreshes
+# it weekly and commits the result, so `verified` rules do not quietly go stale.
+# A provider that stops answering fails the run instead of dropping out of the
+# table, which would turn every rule for it into a rule that can never match.
+
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+      - name: fetch the official ranges
+        run: make verifiers
+      - name: test against the new snapshot
+        run: go test ./internal/verify/... ./internal/policy/...
+      - name: commit if the ranges moved
+        run: |
+          if git diff --quiet -- internal/verify/data/verifiers.json; then
+            echo "no change in the range table"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add internal/verify/data/verifiers.json
+          git commit -m "Refresh the crawler range snapshot"
+          git push

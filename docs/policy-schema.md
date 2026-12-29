@@ -8,15 +8,17 @@
 version: 1
 default: challenge
 mode: shadow
+enforce_ratio: 1            # share of addresses the verdict is applied to
 rules:
   - name: <unique rule name, required>
     action: allow | challenge | deny
     note: <optional, copied into the log>
     match:
-      ua:   [<regex>, ...]
-      ip:   [<address or CIDR>, ...]
-      asn:  [<number>, ...]        # reserved in v0.1, see §6
-      path: [<regex>, ...]
+      ua:       [<regex>, ...]
+      ip:       [<address or CIDR>, ...]
+      asn:      [<number>, ...]        # reserved in v0.1, see §6
+      path:     [<regex>, ...]
+      verified: [<provider>, ...]      # official crawler ranges, see §4
 ```
 
 ## 2. Top-level fields
@@ -26,9 +28,23 @@ rules:
 | `version` | yes | `1` | — | Rejected if it does not match, so an old file is never misread silently |
 | `default` | no | `allow`/`challenge`/`deny` | `challenge` | Action for requests that match no rule |
 | `mode` | no | `shadow`/`enforce` | `shadow` | Decide and log, or act on the decision |
+| `enforce_ratio` | no | `0`–`1` | `1` | In `enforce` mode, the share of addresses whose verdict is applied; the rest are decided and logged as `enforced: false`. `0` is a dry run, `0.05` a cautious rollout. See §2.1 |
 | `rules` | no | list | `[]` | See §3 |
 
 The defaults are deliberately cautious: leaving `mode` out gives you `shadow` (nothing is blocked), leaving `default` out gives you `challenge` (unknown requests are not let through). A half-written file under-blocks rather than over-blocks.
+
+### 2.1 `enforce_ratio`
+
+A number between 0 and 1, only meaningful in `enforce` mode. It limits how much of the traffic the verdict is actually applied to, which is the difference between reading a log and changing what visitors see.
+
+```yaml
+mode: enforce
+enforce_ratio: 0.05    # 5% of addresses get the verdict; 95% are logged as enforced: false
+```
+
+The decision is a hash of the visitor's address, not a random draw: an address is always inside the sample or always outside it, so no reader gets a page on one request and a wall on the next, and editing rules does not reshuffle the sample. An address that cannot be parsed never falls inside it, which errs towards letting people through.
+
+Raise the number and reload (`systemctl reload blink`, or `kill -HUP`) rather than restarting: the policy is swapped atomically, in-flight requests keep the policy they started with.
 
 ## 3. Rules
 
@@ -72,6 +88,41 @@ match:
 
 - Matched against the path **without** the query string: `/novel/1?utm=x` is matched as `/novel/1`.
 - Case-sensitive, as paths are.
+
+### `verified` — the address is inside the crawler's own network
+
+A User-Agent is a claim, and any client can make it. `verified` checks the claim
+against the range file the provider publishes about itself:
+
+```yaml
+  - name: googlebot-real
+    match:
+      ua: ["Googlebot"]
+      verified: ["googlebot"]
+    action: allow
+
+  - name: googlebot-fake          # same claim, later in the list, no range check
+    match:
+      ua: ["Googlebot"]
+    action: deny
+```
+
+Order matters in the usual way: the first rule wins, so the verified allow rule
+has to sit above the catch-all deny. A rule with only `verified` is valid, and
+matches any address in that provider's ranges whatever it claims to be.
+
+Providers come from the range table compiled into the binary. `blink verifiers`
+lists them: `googlebot`, `google-special`, `google-user`, `bingbot`, `gptbot`,
+`oai-searchbot`, `chatgpt-user`. A name that is not in the table is a load
+error, so a typo cannot silently disable the rule; `-verifiers <file>` points the
+gate at a table you build yourself, and `make verifiers` refreshes the bundled
+one from the providers' own URLs.
+
+What it proves, and what it does not: the connection came from an address the
+provider says is theirs. It does not prove intent, and it says nothing about a
+provider that publishes no machine-readable ranges (DuckDuckGo, Baidu, Yandex
+today) — those stay name-only. Reverse DNS is the next step for providers whose
+claims can only be checked that way.
 
 ### `asn` — autonomous system number (reserved in v0.1)
 
@@ -182,6 +233,7 @@ One JSON object per request the gate judged.
 | `ua`, `ua_len` | the first 512 bytes of the User-Agent, and its true length |
 | `path`, `path_len` | the path without query string, its first 1024 bytes, and its true length |
 | `verdict`, `rule`, `note` | what was decided, by which rule |
+| `enforced` | whether that verdict was applied to this request: `false` in shadow mode, and in enforce mode for addresses outside `enforce_ratio` |
 | `policy` | the short hash of the policy document that answered |
 | `latency_us` | time spent deciding, in microseconds |
 

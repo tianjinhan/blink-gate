@@ -73,6 +73,41 @@ rules:
 
 字段名写错会直接启动失败，不是警告：`defualt` 拼错时宁可服务起不来，也不要这条规则悄悄没生效。
 
+## 核验身份
+
+UA 是「声称」，任何人都能填任何值。`verified` 拿去核对的是服务方自己公布的那份网段文件，于是白名单不再只是建议：
+
+```yaml
+  - name: googlebot-real
+    match: { ua: ["Googlebot"], verified: ["googlebot"] }
+    action: allow
+
+  - name: googlebot-fake        # 同样的声称，但网络对不上
+    match: { ua: ["Googlebot"] }
+    action: deny
+```
+
+先命中先用，所以「核验后放行」必须在「一律拒绝」上面：真 Googlebot 照常拿页面，套着这个名字的爬虫拿到 403，普通浏览器两条规则都不碰。
+
+```
+$ blink verifiers
+snapshot   2026-12-29
+providers  7
+
+provider        ranges
+bingbot         29
+chatgpt-user    364
+google-special  272
+google-user     1096
+googlebot       317
+gptbot          18
+oai-searchbot   39
+```
+
+这张表是编译进二进制的快照——判定不等 DNS、不等 HTTP，机器不出网也能跑。`make verifiers` 会按服务方自己的地址重新拉一遍，每周还有一个工作流自动刷新并提交结果；某个服务方拉不到时那次刷新直接失败，而不是让它悄悄从表里消失。`-verifiers <file>` 可以换成你自己维护的表。
+
+它能证明的范围很窄，值得说清：这条连接来自服务方声明的地址。它不证明意图；对不公布机器可读网段的服务方（今天有 DuckDuckGo、百度、Yandex），在反向 DNS 补上之前它们仍然只是名字匹配。
+
 ## 接进 nginx
 
 ```nginx
@@ -116,41 +151,95 @@ verdict=deny rule=ai-training-crawlers mode=shadow
 一行一个 JSON，`jq`、`tail -f` 或报表脚本都能直接吃：
 
 ```json
-{"ts":"2026-12-29T21:32:13+08:00","mode":"shadow","host":"example.com","ip":"20.171.1.2","peer":"127.0.0.1","ua":"GPTBot/1.2","ua_len":10,"path":"/writing/x","path_len":10,"verdict":"deny","rule":"ai-training-crawlers","note":"训练型爬虫","policy":"3f9a1c0b7d24","latency_us":150}
+{"ts":"2026-12-29T21:32:13+08:00","mode":"enforce","host":"example.com","ip":"20.171.1.2","peer":"127.0.0.1","ua":"GPTBot/1.2","ua_len":10,"path":"/writing/x","path_len":10,"verdict":"deny","enforced":true,"rule":"ai-training-crawlers","note":"训练型爬虫","policy":"3f9a1c0b7d24","latency_us":150}
 ```
 
-这一行里有三点值得知道：
+这一行里有四点值得知道：
 
 - `ip` 是被判定的地址，`peer` 是真正连上来的地址，只有采信了转发头时两者才不同。报表里这两个值一对不上，就是代理配错了，或者有人伪造。
 - `ua` 和 `path` 分别最多 512、1024 字节，真实长度留在 `ua_len` / `path_len` 里：访客没法靠每个请求塞 8KB 头把磁盘写满。
 - `policy` 是策略文件的短哈希，同时作为 `X-Blink-Policy` 返回，所以 `access.log` 和判定日志都能对上「当时是哪一版策略回答的」。
+- `verdict` 是策略给的结论，`enforced` 是这次请求到底按结论处理了没有。灰度期间两者本来就该不一致，`X-Blink-Enforced` 把同一件事告诉 nginx。
 
 写盘在后台协程里做，`/check` 不等磁盘；万一写不过来，是丢条目并计数，而不是拖慢页面加载，丢的计数一旦变化服务会打一行日志。字段逐项说明见 [`docs/policy-schema.md`](docs/policy-schema.md#9-what-lands-in-the-decision-log)。
 
-跑一周 shadow 后，两个问题基本就能决定要不要转 enforce：
+## 读日志
 
-```bash
-# 本来会被拒的都是谁
-grep '"verdict":"deny"' decisions.jsonl | grep -o '"ip":"[^"]*"' | sort | uniq -c | sort -rn | head
+`blink report` 把一份判定日志读成一份摘要，不需要数据库，也不需要面板：
 
-# 本来会被要求验证的是哪些页面
-grep '"verdict":"challenge"' decisions.jsonl | grep -o '"path":"[^"]*"' | sort | uniq -c | sort -rn | head
 ```
+$ blink report /var/log/blink/decisions.jsonl | head -20
+decisions.jsonl  41882 records
+span             2026-12-23 00:01 → 2026-12-29 23:59
+mode             41882 shadow, 0 enforce  0 enforced
+
+verdict
+  verdict    records  share
+  allow      41205    98.4%
+  challenge  512      1.2%
+  deny       165      0.4%
+
+rules
+  rule                  verdict    records  share  most common UA
+  ai-training-crawlers  deny       165      0.4%   GPTBot/1.2 (94)
+  heavy-content         challenge  512      1.2%   Mozilla/5.0 (512)
+  default               allow      41205    98.4%  Mozilla/5.0 (38871)
+
+top addresses
+  20.171.1.2  118  0.3%
+  ...
+
+hours
+  00–23  ▁▂▁▁▁▁▁▁▂▃▄▅▆▇█▇▆▅▄▃▂▂▁▁  peak 15:00 (3120)
+  busiest   15:00 3120  ·  14:00 2988  ·  16:00 2901
+
+checks
+  ! 165 request(s) for robots.txt, sitemaps, feeds or /.well-known/ were not allowed (ai-training-crawlers 165). ...
+  · All 41882 records came through 127.0.0.1, so the forwarded header was believed every time. ...
+  · This log is shadow-only: nothing was blocked. ...
+```
+
+`blink report -` 从标准输入读，日志可以直接 ssh 管道过来。最该看的是末尾的 checks：那几条都不是攻击，而是「看起来在正常工作」的配置错误——某条 deny 规则顺手把 `robots.txt` 也拒了、反向代理其实没在链路里、所有抓取都来自一个空 UA。
+
+## 慢慢开闸
+
+转 enforce 的那一刻，日志里不会有任何变化。所以第一件正经事是：先只对一小部分人生效。
+
+```yaml
+mode: enforce
+enforce_ratio: 0.05     # 对稳定抽出的 5% 地址生效，其余照旧只记日志
+```
+
+抽样是访客地址的哈希，所以一个访客要么一直在样本里、要么一直在样本外——不会出现翻一页就撞墙这种事——以后加规则也不会把谁重新洗进洗出。`enforce_ratio: 0` 是纯演练，日志里一直写 `enforced: false`；`1` 是默认值。
+
+把比例往上调、`systemctl reload blink`，然后看 `blink report` 和 `/metrics`：
+
+```
+$ curl -s localhost:9100/metrics | grep blink_
+blink_decisions_total{enforced="true",rule="ai-training-crawlers",verdict="deny"} 812
+blink_decisions_total{enforced="false",rule="ai-training-crawlers",verdict="deny"} 15471
+blink_policy_reloads_total{result="ok"} 3
+blink_policy_mode{mode="enforce"} 1
+```
+
+`/metrics` 是 Prometheus 文本，和数据面 `/check` 同一个监听端口。在 nginx 里把这个 location 设成 internal，或者只从本机抓：它报的正是门对每个人做了什么，对被判定的一方来说是侦察材料。
+
+开闸前还有最后一件事：确认那个验证入口是真的。401 落到 404 上，就是一道带洞的墙。
 
 ## 限制
 
-- v0.1 只负责判定，不提供验证页。401 交给已经在跑的那个验证入口；内置的工作量证明是 v0.2 的活。
+- 这一层只负责判定，不提供验证页。401 交给已经在跑的那个验证入口，blink-gate 自己不出验证页。
 - 还没有 ASN 和 GeoIP 匹配。`asn` 能被解析、校验，但标为未生效，今天写的策略以后会自动开始起作用。
 - 没有 cookie、也不记录访客状态，所以验证结果还不能被记住。
 - 图片和静态资源默认不经过判定：一个页面几十个资源，逐个判都要多一次子请求。护页面，不护像素。
-- 判定依据仍是请求自己声称的身份，只有一处例外：连接上来的地址现在会对 `-trusted-proxies` 校验。自称浏览器 UA 的爬虫还是会被当成浏览器，UA 里写 `Googlebot` 的爬虫也还是会被当成 Googlebot——按官方 IP 段和反向 DNS 校验是 v0.3 的事。
+- 大部分判定依据仍是请求自己声称的身份，例外有两处：连接上来的地址对 `-trusted-proxies` 校验，`verified` 拿服务方公布的网段校验声称本身。自称浏览器 UA 的爬虫还是会被当成浏览器；目前只有网段表里那七家能按网络核验，反向 DNS（针对不公布网段的那几家）是下一步。
 
 ## 路线
 
 - `v0.1` — 策略引擎、`/check`、JSONL 决策日志、shadow 模式
-- `v0.1.1` — 转发头的可信边界、日志背压、每条记录带策略哈希、默认规则保证 `robots.txt` 可达（当前）
-- `v0.2` — 内置工作量证明、签名 cookie、`blink stats`
-- `v0.3` — ASN 匹配、`blink doctor`、nginx 配置生成器
+- `v0.1.1` — 转发头的可信边界、日志背压、每条记录带策略哈希、默认规则保证 `robots.txt` 可达
+- `v0.2` — `blink report`、`enforce_ratio` 灰度、SIGHUP 热重载、`/metrics`、策略包、Caddy `forward_auth`、按官方网段核验的 `verified`（当前）
+- `v0.3` — 给不公布网段的服务方补反向 DNS、Traefik 与 Envoy 配置、一份参考验证页
 - `wink-sakura` — 验证页的可换肤主题包：几个 CSS 变量加三张图，套在已有验证页上，而不是替换它
 
 ## 开发

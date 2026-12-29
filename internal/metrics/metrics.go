@@ -1,0 +1,173 @@
+// Package metrics exposes the few numbers worth scraping, in the Prometheus
+// text format.
+//
+// It exists so a shadow week and a ratio rollout can be watched from a
+// dashboard without running jq on the box. Nothing here is a dependency: the
+// endpoint is optional and the counters are three atomics on the request path.
+package metrics
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type decisionKey struct {
+	verdict  string
+	rule     string
+	enforced bool
+}
+
+type counter struct{ n atomic.Uint64 }
+
+// Registry holds counters and renders them.
+type Registry struct {
+	decisions sync.Map // decisionKey → *counter
+
+	latencyCount atomic.Uint64
+	latencySumNS atomic.Uint64
+
+	reloadsOK     atomic.Uint64
+	reloadsFailed atomic.Uint64
+
+	rules atomic.Int64
+	mode  atomic.Value // string
+
+	// LogStats, when set, is called at scrape time, so the logger keeps
+	// ownership of its own counters.
+	LogStats func() (dropped, writeErrors uint64)
+}
+
+// New returns an empty registry.
+func New() *Registry { return &Registry{} }
+
+// Observe records one decision.
+func (r *Registry) Observe(verdict, rule string, enforced bool, d time.Duration) {
+	if r == nil {
+		return
+	}
+	k := decisionKey{verdict: verdict, rule: rule, enforced: enforced}
+	if v, ok := r.decisions.Load(k); ok {
+		v.(*counter).n.Add(1)
+	} else {
+		v, _ := r.decisions.LoadOrStore(k, &counter{})
+		v.(*counter).n.Add(1)
+	}
+	r.latencyCount.Add(1)
+	if d > 0 {
+		r.latencySumNS.Add(uint64(d))
+	}
+}
+
+// SetPolicy records what is in force, so a dashboard can tell a reload happened.
+func (r *Registry) SetPolicy(rules int, mode string) {
+	if r == nil {
+		return
+	}
+	r.rules.Store(int64(rules))
+	r.mode.Store(mode)
+}
+
+// ReloadOK and ReloadFailed count SIGHUP reloads by outcome.
+func (r *Registry) ReloadOK() {
+	if r != nil {
+		r.reloadsOK.Add(1)
+	}
+}
+
+// ReloadFailed counts a reload that was refused because the new file was bad.
+func (r *Registry) ReloadFailed() {
+	if r != nil {
+		r.reloadsFailed.Add(1)
+	}
+}
+
+// Handler serves the registry.
+func (r *Registry) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		_ = r.Write(w)
+	})
+}
+
+// Write renders the Prometheus text exposition format.
+func (r *Registry) Write(w io.Writer) error {
+	var b strings.Builder
+
+	b.WriteString("# HELP blink_decisions_total Decisions since start, by verdict, rule and whether the verdict was applied.\n")
+	b.WriteString("# TYPE blink_decisions_total counter\n")
+	keys := make([]decisionKey, 0, 16)
+	n := make(map[decisionKey]uint64, 16)
+	r.decisions.Range(func(k, v any) bool {
+		key := k.(decisionKey)
+		keys = append(keys, key)
+		n[key] = v.(*counter).n.Load()
+		return true
+	})
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].enforced != keys[j].enforced {
+			return !keys[i].enforced
+		}
+		if keys[i].rule != keys[j].rule {
+			return keys[i].rule < keys[j].rule
+		}
+		return keys[i].verdict < keys[j].verdict
+	})
+	for _, k := range keys {
+		fmt.Fprintf(&b, "blink_decisions_total{enforced=\"%s\",rule=\"%s\",verdict=\"%s\"} %d\n",
+			boolLabel(k.enforced), label(k.rule), label(k.verdict), n[k])
+	}
+
+	b.WriteString("# HELP blink_decision_duration_seconds Time spent deciding one request.\n")
+	b.WriteString("# TYPE blink_decision_duration_seconds summary\n")
+	fmt.Fprintf(&b, "blink_decision_duration_seconds_sum %.6f\n", float64(r.latencySumNS.Load())/1e9)
+	fmt.Fprintf(&b, "blink_decision_duration_seconds_count %d\n", r.latencyCount.Load())
+
+	b.WriteString("# HELP blink_log_dropped_total Decision records discarded because the log queue was full.\n")
+	b.WriteString("# TYPE blink_log_dropped_total counter\n")
+	b.WriteString("# HELP blink_log_write_errors_total Writes that failed.\n")
+	b.WriteString("# TYPE blink_log_write_errors_total counter\n")
+	if r.LogStats != nil {
+		dropped, errs := r.LogStats()
+		fmt.Fprintf(&b, "blink_log_dropped_total %d\n", dropped)
+		fmt.Fprintf(&b, "blink_log_write_errors_total %d\n", errs)
+	}
+
+	b.WriteString("# HELP blink_policy_reloads_total Policy reloads by result.\n")
+	b.WriteString("# TYPE blink_policy_reloads_total counter\n")
+	fmt.Fprintf(&b, "blink_policy_reloads_total{result=\"ok\"} %d\n", r.reloadsOK.Load())
+	fmt.Fprintf(&b, "blink_policy_reloads_total{result=\"failed\"} %d\n", r.reloadsFailed.Load())
+
+	b.WriteString("# HELP blink_policy_rules Rules in the policy currently in force.\n")
+	b.WriteString("# TYPE blink_policy_rules gauge\n")
+	fmt.Fprintf(&b, "blink_policy_rules %d\n", r.rules.Load())
+
+	b.WriteString("# HELP blink_policy_mode 1 for the mode currently in force.\n")
+	b.WriteString("# TYPE blink_policy_mode gauge\n")
+	if m, ok := r.mode.Load().(string); ok && m != "" {
+		fmt.Fprintf(&b, "blink_policy_mode{mode=\"%s\"} 1\n", label(m))
+	}
+
+	_, err := io.WriteString(w, b.String())
+	return err
+}
+
+func boolLabel(v bool) string {
+	if v {
+		return "true"
+	}
+	return "false"
+}
+
+// label escapes a Prometheus label value.
+func label(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, "\n", `\n`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	return strings.ReplaceAll(s, "\r", `\r`)
+}

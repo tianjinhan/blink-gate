@@ -9,6 +9,7 @@ Type=simple
 User=blink
 Group=blink
 ExecStart=/usr/local/bin/blink serve -policy /etc/blink/policy.yaml -listen 127.0.0.1:9100 -log /var/log/blink/decisions.jsonl -trusted-proxies 127.0.0.0/8,::1/128
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=2s
 # stdout/stderr go to the journal; the decision log is rotated by logrotate

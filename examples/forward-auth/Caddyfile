@@ -1,0 +1,42 @@
+# blink-gate behind Caddy, as an auth gateway for one site.
+#
+# Caddy's forward_auth sends a copy of the request to the gate and acts on the
+# answer: 2xx lets it through, 401 and 403 go back to the client. The `uri` option
+# is what makes this work with a gate that has one endpoint — without it, Caddy
+# appends the original path and the gate sees /check/novel/1.
+#
+# The gate must trust the address Caddy calls from, which on one host is loopback
+# and therefore already the default. If Caddy runs in a container, pass its
+# bridge address: blink serve -trusted-proxies 172.18.0.2.
+#
+# Assets are served without a check on purpose: a page pulls dozens of them and
+# each one would be another subrequest. Protect pages, not pixels.
+
+example.com {
+	encode zstd gzip
+
+	@assets path *.css *.js *.mjs *.png *.jpg *.jpeg *.webp *.avif *.svg *.ico *.woff *.woff2 *.mp4 *.webm
+	handle @assets {
+		reverse_proxy 127.0.0.1:8081
+	}
+
+	handle {
+		forward_auth 127.0.0.1:9100 {
+			uri /check
+
+			# What the gate decided, carried into the upstream request so the app
+			# can log it alongside its own access line.
+			copy_headers X-Blink-Verdict X-Blink-Mode X-Blink-Rule X-Blink-Enforced
+
+			header_up X-Real-IP       {remote_host}
+			header_up X-Original-URI  {uri}
+			header_up X-Original-UA   {http.request.header.User-Agent}
+			header_up X-Original-Host {host}
+		}
+		reverse_proxy 127.0.0.1:8081
+	}
+}
+
+# 401 and 403 reach the client as the gate sent them. To put a real challenge page
+# there, handle them in `handle_errors` — the page still has to exist before the
+# policy goes to enforce.

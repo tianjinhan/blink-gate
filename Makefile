@@ -1,6 +1,6 @@
 BIN := blink
 
-.PHONY: build test vet fmt check clean
+.PHONY: build test vet fmt check verifiers clean
 
 build:
 	go build -o $(BIN) ./cmd/blink
@@ -13,6 +13,10 @@ vet:
 
 fmt:
 	gofmt -l -w .
+
+# refresh the official crawler ranges compiled into the binary
+verifiers:
+	go run ./internal/verify/fetch -o internal/verify/data/verifiers.json
 
 # what CI runs
 check:

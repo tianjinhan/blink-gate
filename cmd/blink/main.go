@@ -22,15 +22,19 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"github.com/tianjinhan/blink-gate/internal/checklog"
+	"github.com/tianjinhan/blink-gate/internal/metrics"
 	"github.com/tianjinhan/blink-gate/internal/policy"
+	"github.com/tianjinhan/blink-gate/internal/report"
 	"github.com/tianjinhan/blink-gate/internal/server"
+	"github.com/tianjinhan/blink-gate/internal/verify"
 )
 
 // version is injected at build time: -ldflags "-X main.version=v0.1.0"
-var version = "0.1.0-dev"
+var version = "0.2.0-dev"
 
 func main() {
 	log.SetFlags(log.LstdFlags)
@@ -45,6 +49,10 @@ func main() {
 		err = cmdServe(os.Args[2:])
 	case "check":
 		err = cmdCheck(os.Args[2:])
+	case "report":
+		err = cmdReport(os.Args[2:])
+	case "verifiers":
+		err = cmdVerifiers(os.Args[2:])
 	case "version":
 		fmt.Printf("blink-gate %s\n", version)
 	case "-h", "--help", "help":
@@ -67,11 +75,15 @@ func usage() {
 Subcommands:
   serve     start the service: /check and /healthz
   check     decide one request and print the result, without starting the service
+  report    summarise a decision log: what would have happened, and to whom
+  verifiers list the official crawler ranges compiled in, for verified rules
   version   print the version
 
 Examples:
   blink serve -policy policy.yaml -listen 127.0.0.1:9100 -log decisions.jsonl
   blink check -policy policy.yaml -ip 20.1.2.3 -ua "GPTBot/1.1" -path /novel/1
+  blink report decisions.jsonl
+  blink verifiers
 `)
 }
 
@@ -83,6 +95,8 @@ func cmdServe(args []string) error {
 		logPath        = fs.String("log", "decisions.jsonl", "decision log path; - writes to stdout")
 		trustedProxies = fs.String("trusted-proxies", "127.0.0.0/8,::1/128",
 			"comma-separated addresses/CIDRs whose X-Real-IP and X-Forwarded-For are believed; none trusts no peer")
+		verifiersPath = fs.String("verifiers", "",
+			"range table for `verified` conditions; empty uses the snapshot compiled into the binary")
 		verbose = fs.Bool("verbose", false, "echo each decision to stderr")
 	)
 	if err := fs.Parse(args); err != nil {
@@ -94,15 +108,18 @@ func cmdServe(args []string) error {
 		return err
 	}
 
-	p, err := policy.Load(*policyPath)
+	set := verify.Default()
+	if *verifiersPath != "" {
+		if set, err = verify.Load(*verifiersPath); err != nil {
+			return fmt.Errorf("%s: %w", *verifiersPath, err)
+		}
+	}
+
+	p, err := policy.LoadWith(*policyPath, set)
 	if err != nil {
 		return err
 	}
-	for _, w := range p.Warnings() {
-		log.Printf("policy warning: %s", w)
-	}
-	log.Printf("policy loaded: %d rules, default=%s, mode=%s, sha256=%s",
-		len(p.Rules), p.Default, p.Mode, p.ShortHash())
+	logPolicy(p, *policyPath)
 	if len(trusted) == 0 {
 		log.Printf("trusted proxies: none; no forwarded header is believed, every request is judged by the address that connected")
 	} else {
@@ -119,9 +136,22 @@ func cmdServe(args []string) error {
 	}
 	defer lg.Close()
 
+	store := policy.NewStore(p)
+	reg := metrics.New()
+	reg.SetPolicy(len(p.Rules), string(p.Mode))
+	reg.LogStats = func() (dropped, writeErrors uint64) {
+		return lg.Dropped(), lg.WriteErrors()
+	}
+
 	srv := &http.Server{
-		Addr:              *listen,
-		Handler:           server.Handler(server.Config{Policy: p, Log: lg, TrustedProxies: trusted, Verbose: *verbose}),
+		Addr: *listen,
+		Handler: server.Handler(server.Config{
+			Policy:         store,
+			Log:            lg,
+			TrustedProxies: trusted,
+			Metrics:        reg,
+			Verbose:        *verbose,
+		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       30 * time.Second,
 		// nginx forwards the visitor's UA and URI as headers, so the limit has
@@ -137,6 +167,9 @@ func cmdServe(args []string) error {
 	// invisible until the numbers stop making sense.
 	go reportLogHealth(ctx, lg)
 
+	// SIGHUP reloads the policy; a bad file keeps the old one running.
+	go reloadOnSignal(ctx, *policyPath, set, store, reg)
+
 	go func() {
 		log.Printf("listening on %s", *listen)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -151,6 +184,44 @@ func cmdServe(args []string) error {
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
 	return nil
+}
+
+func logPolicy(p *policy.Policy, path string) {
+	for _, w := range p.Warnings() {
+		log.Printf("policy warning: %s", w)
+	}
+	log.Printf("policy loaded: %s — %d rules, default=%s, mode=%s, enforce_ratio=%v, sha256=%s",
+		path, len(p.Rules), p.Default, p.Mode, p.EnforceRatio, p.ShortHash())
+	log.Printf("range table: %d providers (%s), snapshot %s",
+		len(p.Verifiers().Providers()), strings.Join(p.Verifiers().Providers(), ", "),
+		p.Verifiers().Generated().Format("2006-01-02"))
+}
+
+// reloadOnSignal replaces the policy on SIGHUP. Nothing is swapped unless the
+// new file parses: a typo reloads into the old policy, not into an outage.
+func reloadOnSignal(ctx context.Context, path string, set *verify.Set, store *policy.Store, reg *metrics.Registry) {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGHUP)
+	defer signal.Stop(ch)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ch:
+			next, err := policy.LoadWith(path, set)
+			if err != nil {
+				reg.ReloadFailed()
+				log.Printf("reload refused, the policy in force is unchanged: %v", err)
+				continue
+			}
+			store.Set(next)
+			reg.ReloadOK()
+			reg.SetPolicy(len(next.Rules), string(next.Mode))
+			logPolicy(next, path)
+			log.Printf("reloaded")
+		}
+	}
 }
 
 // reportLogHealth prints a line only when a counter moved, so a healthy log
@@ -271,5 +342,48 @@ func cmdCheck(args []string) error {
 	if v.Note != "" {
 		fmt.Printf("note=%s\n", v.Note)
 	}
+	return nil
+}
+
+func cmdReport(args []string) error {
+	fs := flag.NewFlagSet("report", flag.ContinueOnError)
+	logPath := fs.String("log", "decisions.jsonl", "decision log to read; - reads stdin")
+	top := fs.Int("top", 8, "rows kept in each ranking")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		*logPath = fs.Arg(0)
+	}
+	return report.Run(os.Stdout, *logPath, report.Options{Top: *top})
+}
+
+func cmdVerifiers(args []string) error {
+	fs := flag.NewFlagSet("verifiers", flag.ContinueOnError)
+	path := fs.String("verifiers", "", "range table to read instead of the compiled-in snapshot")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	set := verify.Default()
+	if *path != "" {
+		var err error
+		if set, err = verify.Load(*path); err != nil {
+			return fmt.Errorf("%s: %w", *path, err)
+		}
+	}
+
+	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintf(tw, "snapshot\t%s\n", set.Generated().Format("2006-01-02"))
+	fmt.Fprintf(tw, "providers\t%d\n\n", len(set.Providers()))
+	fmt.Fprintf(tw, "provider\tranges\n")
+	for _, name := range set.Providers() {
+		fmt.Fprintf(tw, "%s\t%d\n", name, len(set.Prefixes(name)))
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	fmt.Fprintln(os.Stdout, "\nUse these names in a rule: match: { verified: [\"googlebot\"] }.")
+	fmt.Fprintln(os.Stdout, "Refresh the snapshot with `make verifiers`.")
 	return nil
 }

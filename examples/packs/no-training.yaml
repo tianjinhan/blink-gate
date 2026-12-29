@@ -1,0 +1,78 @@
+# no-training: everyone gets the page except crawlers that feed training corpora.
+#
+# This is the narrowest useful policy: search engines keep indexing, readers keep
+# reading, and the fleets that take text into a model get a 403. Nothing else is
+# challenged, so the site behaves exactly as it did before.
+#
+# Start in shadow, read `blink report`, then set mode: enforce.
+
+version: 1
+default: allow
+mode: shadow
+
+rules:
+  - name: owner
+    match:
+      ip: ["203.0.113.10"]      # replace with your own address
+    action: allow
+    note: site owner
+
+  # robots.txt has to stay readable even for the crawlers refused below: it is
+  # the file that tells them not to come back.
+  - name: infrastructure
+    match:
+      path: ["^/robots\\.txt$", "^/sitemap", "^/.well-known/", "^/(feed|rss|atom)"]
+    action: allow
+    note: robots.txt, sitemaps, feeds
+
+  # A search engine is worth checking by network as well as by name: anything can
+  # write Googlebot into a User-Agent, but only Google's own ranges can connect
+  # from Google's own addresses. DuckDuckGo, Baidu and Yandex publish no machine
+  # readable range file, so they stay name-only.
+  - name: googlebot-real
+    match:
+      ua: ["Googlebot"]
+      verified: ["googlebot"]
+    action: allow
+    note: Googlebot, from Google's ranges
+
+  - name: bingbot-real
+    match:
+      ua: ["Bingbot"]
+      verified: ["bingbot"]
+    action: allow
+    note: Bingbot, from Bing's ranges
+
+  - name: search-engine-fakers
+    match:
+      ua: ["Googlebot", "Bingbot"]
+    action: deny
+    note: claimed a search engine from an address that is not theirs
+
+  - name: ai-training-crawlers
+    match:
+      ua:
+        - "GPTBot"                # OpenAI
+        - "ClaudeBot"             # Anthropic
+        - "CCBot"                 # Common Crawl
+        - "Bytespider"            # ByteDance
+        - "Amazonbot"             # Amazon (also answers Alexa)
+        - "Applebot-Extended"     # Apple's training opt-out token, sent as UA by some fleets
+        - "Meta-ExternalAgent"    # Meta
+        - "Diffbot"
+        - "Omgilibot"
+        - "cohere-ai"
+        - "ImagesiftBot"
+        - "Timpibot"
+        - "PanguBot"
+        - "iaskspider"
+        - "YouBot"
+    action: deny
+    note: training crawlers
+
+  # Not training, but not a reader either: dataset builders that scrape on demand.
+  - name: dataset-scrapers
+    match:
+      ua: ["Scrapy", "img2dataset", "^python-requests", "^Go-http-client"]
+    action: challenge
+    note: unattended scripts
