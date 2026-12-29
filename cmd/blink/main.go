@@ -28,13 +28,14 @@ import (
 	"github.com/tianjinhan/blink-gate/internal/checklog"
 	"github.com/tianjinhan/blink-gate/internal/metrics"
 	"github.com/tianjinhan/blink-gate/internal/policy"
+	"github.com/tianjinhan/blink-gate/internal/rdns"
 	"github.com/tianjinhan/blink-gate/internal/report"
 	"github.com/tianjinhan/blink-gate/internal/server"
 	"github.com/tianjinhan/blink-gate/internal/verify"
 )
 
 // version is injected at build time: -ldflags "-X main.version=v0.1.0"
-var version = "0.2.0-dev"
+var version = "0.3.0-dev"
 
 func main() {
 	log.SetFlags(log.LstdFlags)
@@ -76,7 +77,7 @@ Subcommands:
   serve     start the service: /check and /healthz
   check     decide one request and print the result, without starting the service
   report    summarise a decision log: what would have happened, and to whom
-  verifiers list the official crawler ranges compiled in, for verified rules
+  verifiers list providers usable in verified rules (range table and reverse DNS)
   version   print the version
 
 Examples:
@@ -97,7 +98,11 @@ func cmdServe(args []string) error {
 			"comma-separated addresses/CIDRs whose X-Real-IP and X-Forwarded-For are believed; none trusts no peer")
 		verifiersPath = fs.String("verifiers", "",
 			"range table for `verified` conditions; empty uses the snapshot compiled into the binary")
-		verbose = fs.Bool("verbose", false, "echo each decision to stderr")
+		rdnsTTL    = fs.Duration("rdns-ttl", 12*time.Hour, "how long a confirmed reverse-DNS check is cached")
+		rdnsNegTTL = fs.Duration("rdns-negative-ttl", time.Hour, "how long a non-matching reverse-DNS answer is cached")
+		verbose    = fs.Bool("verbose", false, "echo each decision to stderr")
+		anyPath    = fs.Bool("any-path", false,
+			"treat every path except /healthz and /metrics as a check, for proxies that append the original path (Traefik, Envoy)")
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -119,11 +124,22 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	rdCache := rdns.New(rdns.Config{PositiveTTL: *rdnsTTL, NegativeTTL: *rdnsNegTTL})
+	defer rdCache.Close()
+	p.UseRDNS(rdCache)
 	logPolicy(p, *policyPath)
+	log.Printf("reverse DNS providers: %s; positive TTL %s, negative TTL %s (a new address is answered from cache before its first lookup finishes)",
+		strings.Join(rdns.ProviderNames(), ", "), *rdnsTTL, *rdnsNegTTL)
 	if len(trusted) == 0 {
 		log.Printf("trusted proxies: none; no forwarded header is believed, every request is judged by the address that connected")
 	} else {
 		log.Printf("trusted proxies: %s; forwarded headers from anyone else are ignored", describePrefixes(trusted))
+	}
+
+	if *anyPath {
+		log.Printf("any-path mode: every path except /healthz and /metrics is checked; a leading /check is stripped before path rules see it")
+	} else {
+		log.Printf("path mode: only /check is answered; point the proxy at /check, or use -any-path when it appends the original path")
 	}
 
 	if exposed(*listen) {
@@ -142,6 +158,7 @@ func cmdServe(args []string) error {
 	reg.LogStats = func() (dropped, writeErrors uint64) {
 		return lg.Dropped(), lg.WriteErrors()
 	}
+	reg.RdnsStats = rdCache.Stats
 
 	srv := &http.Server{
 		Addr: *listen,
@@ -151,6 +168,7 @@ func cmdServe(args []string) error {
 			TrustedProxies: trusted,
 			Metrics:        reg,
 			Verbose:        *verbose,
+			AnyPath:        *anyPath,
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       30 * time.Second,
@@ -168,7 +186,7 @@ func cmdServe(args []string) error {
 	go reportLogHealth(ctx, lg)
 
 	// SIGHUP reloads the policy; a bad file keeps the old one running.
-	go reloadOnSignal(ctx, *policyPath, set, store, reg)
+	go reloadOnSignal(ctx, *policyPath, set, rdCache, store, reg)
 
 	go func() {
 		log.Printf("listening on %s", *listen)
@@ -199,7 +217,7 @@ func logPolicy(p *policy.Policy, path string) {
 
 // reloadOnSignal replaces the policy on SIGHUP. Nothing is swapped unless the
 // new file parses: a typo reloads into the old policy, not into an outage.
-func reloadOnSignal(ctx context.Context, path string, set *verify.Set, store *policy.Store, reg *metrics.Registry) {
+func reloadOnSignal(ctx context.Context, path string, set *verify.Set, rdCache *rdns.Cache, store *policy.Store, reg *metrics.Registry) {
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGHUP)
 	defer signal.Stop(ch)
@@ -215,6 +233,7 @@ func reloadOnSignal(ctx context.Context, path string, set *verify.Set, store *po
 				log.Printf("reload refused, the policy in force is unchanged: %v", err)
 				continue
 			}
+			next.UseRDNS(rdCache)
 			store.Set(next)
 			reg.ReloadOK()
 			reg.SetPolicy(len(next.Rules), string(next.Mode))
@@ -337,6 +356,23 @@ func cmdCheck(args []string) error {
 		req.IP = addr.Unmap()
 	}
 
+	// A one-shot check cannot wait for background lookups: verify the rDNS
+	// providers this policy uses synchronously, once, before deciding.
+	if names := p.RDNSProviders(); len(names) > 0 {
+		if !req.IP.IsValid() {
+			fmt.Fprintln(os.Stderr, "note: DNS-verified providers need -ip to be checked")
+		} else {
+			rdCache := rdns.New(rdns.Config{})
+			defer rdCache.Close()
+			p.UseRDNS(rdCache)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			for _, name := range names {
+				rdCache.Verify(ctx, name, req.IP)
+			}
+			cancel()
+		}
+	}
+
 	v := p.Decide(req)
 	fmt.Printf("verdict=%s rule=%s mode=%s\n", v.Action, v.Rule, p.Mode)
 	if v.Note != "" {
@@ -383,7 +419,17 @@ func cmdVerifiers(args []string) error {
 	if err := tw.Flush(); err != nil {
 		return err
 	}
-	fmt.Fprintln(os.Stdout, "\nUse these names in a rule: match: { verified: [\"googlebot\"] }.")
+	fmt.Fprintln(os.Stdout, "\nReverse DNS (forward-confirmed, cached with a TTL in serve):")
+	tw2 := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw2, "provider\tsuffixes\tsource")
+	for _, p := range rdns.Providers() {
+		fmt.Fprintf(tw2, "%s\t%s\t%s\n", p.Name, strings.Join(p.Suffixes, ", "), p.Source)
+	}
+	if err := tw2.Flush(); err != nil {
+		return err
+	}
+
+	fmt.Fprintln(os.Stdout, "\nUse these names in a rule: match: { verified: [\"googlebot\"] } or verified: [\"baiduspider\"].")
 	fmt.Fprintln(os.Stdout, "Refresh the snapshot with `make verifiers`.")
 	return nil
 }

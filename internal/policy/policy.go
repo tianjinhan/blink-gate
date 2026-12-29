@@ -15,11 +15,13 @@ import (
 	"net/netip"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"sync/atomic"
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/tianjinhan/blink-gate/internal/rdns"
 	"github.com/tianjinhan/blink-gate/internal/verify"
 )
 
@@ -101,9 +103,11 @@ type compiledRule struct {
 type Policy struct {
 	// verifiers holds the official range table used by `verified` conditions.
 	verifiers *verify.Set
-	Version   int
-	Default   Action
-	Mode      Mode
+	// rdns, when set, serves DNS-verified providers from a TTL cache.
+	rdns    RDNSVerifier
+	Version int
+	Default Action
+	Mode    Mode
 	// EnforceRatio is the share of visitors whose verdict is actually applied
 	// in enforce mode. 1 means everyone; 0 means nobody (a second shadow).
 	EnforceRatio float64
@@ -120,6 +124,38 @@ func (p *Policy) UseVerifiers(s *verify.Set) { p.verifiers = s }
 
 // Verifiers returns the range table in force.
 func (p *Policy) Verifiers() *verify.Set { return p.verifiers }
+
+// RDNSVerifier answers whether an address belongs to a DNS-verified provider.
+// Implementations must answer from memory (a cache), never block on DNS.
+type RDNSVerifier interface {
+	Contains(provider string, addr netip.Addr) bool
+}
+
+// UseRDNS sets the reverse-DNS cache used by `verified` conditions for
+// providers that publish no range file.
+func (p *Policy) UseRDNS(v RDNSVerifier) { p.rdns = v }
+
+// RDNS returns the reverse-DNS verifier in force, if any.
+func (p *Policy) RDNS() RDNSVerifier { return p.rdns }
+
+// RDNSProviders returns the DNS-verified providers referenced by `verified`
+// rules in this policy, sorted and deduplicated.
+func (p *Policy) RDNSProviders() []string {
+	seen := map[string]bool{}
+	for _, r := range p.Rules {
+		for _, name := range r.verified {
+			if rdns.Supported(name) {
+				seen[name] = true
+			}
+		}
+	}
+	names := make([]string, 0, len(seen))
+	for name := range seen {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
 
 // Warnings returns the non-fatal problems found while loading (duplicates,
 // ignored fields and so on).
@@ -315,9 +351,9 @@ func ParseWith(data []byte, verifiers *verify.Set) (*Policy, error) {
 			if provider == "" {
 				return nil, fmt.Errorf("rule %q has an empty verified provider", r.Name)
 			}
-			if !p.verifiers.Has(provider) {
-				return nil, fmt.Errorf("rule %q wants verified provider %q, which is not in the range table; known providers: %s (refresh with `make verifiers`)",
-					r.Name, provider, strings.Join(p.verifiers.Providers(), ", "))
+			if !p.verifiers.Has(provider) && !rdns.Supported(provider) {
+				return nil, fmt.Errorf("rule %q wants verified provider %q, which is neither in the range table nor DNS-verified; known providers in the range table: %s (refresh with `make verifiers`), plus reverse-DNS providers: %s",
+					r.Name, provider, strings.Join(p.verifiers.Providers(), ", "), strings.Join(rdns.ProviderNames(), ", "))
 			}
 			cr.verified = append(cr.verified, provider)
 		}

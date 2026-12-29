@@ -37,9 +37,15 @@ type Config struct {
 	Metrics *metrics.Registry
 	// Verbose also prints each decision to stderr, for local debugging.
 	Verbose bool
+	// AnyPath treats every path except the reserved ones (/healthz, /metrics)
+	// as a check, not just /check. Traefik and Envoy both append the original
+	// path to whatever address they are given, so the gate has to answer on
+	// paths it did not choose.
+	AnyPath bool
 }
 
 // Handler returns a handler serving /check, /healthz and optionally /metrics.
+// With AnyPath set, any other path is a check too.
 func Handler(c Config) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -47,12 +53,19 @@ func Handler(c Config) http.Handler {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
-	mux.HandleFunc("/check", func(w http.ResponseWriter, r *http.Request) {
-		handleCheck(c, w, r)
-	})
 	if c.Metrics != nil {
 		mux.Handle("/metrics", c.Metrics.Handler())
 	}
+	// "/" is the catch-all: it covers the exact /check as well as
+	// /check/<path> and, in any-path mode, every other path. The two exact
+	// registrations above still take precedence.
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if !c.AnyPath && r.URL.Path != "/check" {
+			http.NotFound(w, r)
+			return
+		}
+		handleCheck(c, w, r)
+	})
 	return mux
 }
 
@@ -66,10 +79,12 @@ func handleCheck(c Config, w http.ResponseWriter, r *http.Request) {
 	}
 
 	client, peer := clientIP(r, c.TrustedProxies)
+	// Only a trusted peer's headers are believed: a visitor can write any of them.
+	forwarded := isTrusted(peer, c.TrustedProxies)
 	req := policy.Request{
 		IP:   client,
 		UA:   headerOr(r, "X-Original-UA", r.UserAgent()),
-		Path: pathOf(r),
+		Path: pathOf(r, forwarded, c.AnyPath),
 	}
 
 	v := p.Decide(req)
@@ -98,7 +113,7 @@ func handleCheck(c Config, w http.ResponseWriter, r *http.Request) {
 	if c.Log != nil {
 		entry := checklog.Entry{
 			Mode:      string(p.Mode),
-			Host:      hostOf(r),
+			Host:      hostOf(r, forwarded),
 			IP:        client.String(),
 			Peer:      peer.String(),
 			UA:        req.UA,
@@ -227,19 +242,44 @@ func parseAddr(s string) (netip.Addr, bool) {
 }
 
 // hostOf is the site the visitor asked for, so records from several vhosts can
-// be told apart.
-func hostOf(r *http.Request) string {
+// be told apart. X-Forwarded-Host (what Traefik sends) is read only from a
+// trusted peer; a direct visitor can write that header themselves.
+func hostOf(r *http.Request, trustedPeer bool) string {
 	if h := strings.TrimSpace(r.Header.Get("X-Original-Host")); h != "" {
 		return h
+	}
+	if trustedPeer {
+		if h := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); h != "" {
+			return h
+		}
 	}
 	return r.Host
 }
 
-// pathOf prefers the original URI nginx passed in, without the query string.
-func pathOf(r *http.Request) string {
+// pathOf recovers the page the visitor asked for, without the query string.
+//
+// Three sources, in order: nginx's X-Original-URI, Traefik's X-Forwarded-Uri
+// (trusted peers only), and the request URL itself. In any-path mode a leading
+// "/check" that Envoy's path_prefix (or a proxy pointed at /check) added is
+// stripped back off, so path rules see the page and not the gate's own route.
+func pathOf(r *http.Request, trustedPeer, anyPath bool) string {
 	p := r.Header.Get("X-Original-URI")
+	if p == "" && trustedPeer {
+		p = r.Header.Get("X-Forwarded-Uri")
+	}
 	if p == "" {
 		p = r.URL.RequestURI()
+		if anyPath {
+			if rest, ok := strings.CutPrefix(r.URL.Path, "/check"); ok && (rest == "" || strings.HasPrefix(rest, "/")) {
+				p = rest
+				if p == "" {
+					p = "/"
+				}
+				if r.URL.RawQuery != "" {
+					p += "?" + r.URL.RawQuery
+				}
+			}
+		}
 	}
 	if i := strings.IndexByte(p, '?'); i >= 0 {
 		p = p[:i]

@@ -26,9 +26,11 @@ rules:
     note: robots.txt, sitemaps, feeds
 
   # A search engine is worth checking by network as well as by name: anything can
-  # write Googlebot into a User-Agent, but only Google's own ranges can connect
-  # from Google's own addresses. DuckDuckGo, Baidu and Yandex publish no machine
-  # readable range file, so they stay name-only.
+  # write Googlebot into a User-Agent. Google, Bing and DuckDuckGo publish their
+  # ranges as JSON, checked in memory. Baidu and Yandex publish no range file, so
+  # they are checked by forward-confirmed reverse DNS through a TTL cache: the
+  # first request from an unseen address misses the cache and falls through to
+  # the rules below; later requests from that address match here.
   - name: googlebot-real
     match:
       ua: ["Googlebot"]
@@ -43,9 +45,30 @@ rules:
     action: allow
     note: Bingbot, from Bing's ranges
 
+  - name: duckduckbot-real
+    match:
+      ua: ["DuckDuckBot"]
+      verified: ["duckduckbot"]
+    action: allow
+    note: DuckDuckBot, from DuckDuckGo's published ranges
+
+  - name: baiduspider-real
+    match:
+      ua: ["Baiduspider"]
+      verified: ["baiduspider"]
+    action: allow
+    note: Baiduspider, confirmed by forward-confirmed reverse DNS
+
+  - name: yandexbot-real
+    match:
+      ua: ["YandexBot"]
+      verified: ["yandexbot"]
+    action: allow
+    note: YandexBot, confirmed by forward-confirmed reverse DNS
+
   - name: search-engine-fakers
     match:
-      ua: ["Googlebot", "Bingbot"]
+      ua: ["Googlebot", "Bingbot", "DuckDuckBot", "Baiduspider", "YandexBot"]
     action: deny
     note: claimed a search engine from an address that is not theirs
 

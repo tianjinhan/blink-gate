@@ -1,4 +1,4 @@
-<img src="assets/brand/readme-header.png" alt="blink-gate — allow, challenge or refuse, once per request">
+<img src="assets/brand/readme-header.png?v=2" alt="blink-gate — allow · challenge · refuse, once per request">
 
 Reads a policy, and for every request decides one of three things before the request reaches your site: let it in, send it to a challenge, or turn it away.
 
@@ -49,7 +49,7 @@ sudo install -d -m 0750 -o root -g blink /etc/blink
 sudo install -d -m 0750 -o blink -g blink /var/log/blink
 ```
 
-`blink serve` takes four flags worth knowing: `-policy`, `-listen` (loopback by default), `-log`, and `-trusted-proxies` (defaults to loopback; `none` believes no forwarding header at all).
+`blink serve` takes four flags worth knowing: `-policy`, `-listen` (loopback by default), `-log`, and `-trusted-proxies` (defaults to loopback; `none` believes no forwarding header at all). A fifth, `-any-path`, is only for proxies that append the original path to the auth address — Envoy, and anything else that cannot be told to call `/check` — and is covered under [wire it into nginx](#wire-it-into-nginx).
 
 The policy file is read once at startup and again on `SIGHUP` (`systemctl reload blink`). A reload that fails to parse is refused and the policy in force stays in place, so a bad edit cannot take the gate down.
 
@@ -93,7 +93,7 @@ Unknown fields are a startup error, not a warning: a typo like `defualt` stops t
 
 ## Verify the claim
 
-A User-Agent is a claim, and any client can type any claim. `verified` checks it against the range file the provider publishes about itself, so the allow-list stops being a suggestion:
+A User-Agent is a claim, and any client can type any claim. `verified` checks it against what the provider publishes about itself — official IP range files where they exist, forward-confirmed reverse DNS where they do not — so the allow-list stops being a suggestion:
 
 ```yaml
   - name: googlebot-real
@@ -110,27 +110,63 @@ The first rule wins, so the verified allow sits above the catch-all: a real Goog
 ```
 $ blink verifiers
 snapshot   2026-12-29
-providers  7
+providers  9
 
 provider        ranges
+applebot        24
 bingbot         29
 chatgpt-user    364
+duckduckbot     486
 google-special  272
 google-user     1096
 googlebot       317
 gptbot          18
 oai-searchbot   39
+
+Reverse DNS (forward-confirmed, cached with a TTL in serve):
+provider     suffixes                              source
+baiduspider  .baidu.com, .baidu.jp                 https://ziyuan.baidu.com/college/articleinfo?id=1002
+yandexbot    .yandex.ru, .yandex.net, .yandex.com  https://yandex.com/support/webmaster/en/robot-workings/check-yandex-robots
+
+Use these names in a rule: match: { verified: ["googlebot"] } or verified: ["baiduspider"].
+Refresh the snapshot with `make verifiers`.
 ```
 
-The table is a snapshot compiled into the binary — a decision never waits on a DNS or HTTP call, and the binary still runs on a machine with no outbound network. `make verifiers` rebuilds it from the providers' own URLs, a weekly workflow does the same and commits the result, and a provider that stops answering fails that run rather than quietly dropping out of the table. `-verifiers <file>` swaps in a table you maintain yourself.
+The table is a snapshot compiled into the binary — a decision never waits on a DNS or HTTP call, and the binary still runs on a machine with no outbound network. `make verifiers` rebuilds it from the providers' own URLs, and a weekly workflow runs the same fetch and reports whether anything moved — it does not commit, because a snapshot only ships inside a release and a bot pushing it would leave a bot in the repository's contributor list. A provider that stops answering fails that run rather than quietly dropping out of the table. `-verifiers <file>` swaps in a table you maintain yourself.
 
-What it proves is narrow, and worth stating plainly: the connection came from an address the provider says is theirs. It does not prove intent, and providers that publish no machine-readable ranges (DuckDuckGo, Baidu, Yandex today) stay name-only until reverse DNS lands.
+What it proves is narrow, and worth stating plainly: the connection came from an address the provider says is theirs. It does not prove intent.
+
+### Providers without a range file: reverse DNS
+
+Baidu and Yandex publish no range JSON — Yandex states outright that its address list changes often. Both document the same two-step check instead, and `verified` uses it for `baiduspider` and `yandexbot`:
+
+- `baiduspider`: the PTR name must end in `.baidu.com` or `.baidu.jp` ([Baidu's instructions](https://ziyuan.baidu.com/college/articleinfo?id=1002));
+- `yandexbot`: it must end in `.yandex.ru`, `.yandex.net` or `.yandex.com` ([Yandex's instructions](https://yandex.com/support/webmaster/en/robot-workings/check-yandex-robots));
+- the hostname must then resolve forward back to the connecting address. The leading dot in each suffix is deliberate: `notbaidu.com` does not end in `.baidu.com`.
+
+**A decision never waits on DNS.** `verified` only reads an in-memory cache, so a request that checks the range table still takes microseconds and an rDNS rule adds one cache read on top. When an address is not in the cache yet:
+
+1. that one request is answered as *not yet verified* (so it falls through to your next rule, e.g. the `search-engine-fakers` rule in the packs);
+2. one background lookup is queued for that address — concurrent requests from the same new address share a single lookup, and both queue size and worker count are bounded.
+
+Once the lookup finishes, subsequent requests hit the cache. In shadow mode you will see the first request of a new crawler address marked with the fallback rule and later ones marked with the verified rule; that is the cache warming up, not flapping. `blink check` is a one-shot command, so it runs the check synchronously and gives the settled answer straight away.
+
+The cache has separate lifetimes for separate outcomes, so neither fake names nor a flaky resolver cause a DNS storm:
+
+| Outcome | Default TTL | Flag |
+|---|---|---|
+| Confirmed by forward-confirmed reverse DNS | 12h | `-rdns-ttl` |
+| Answered, but suffix or forward address does not match | 1h | `-rdns-negative-ttl` |
+| DNS error or timeout | 1m | fixed short TTL |
+
+The cache holds at most 65,536 entries; when full and nothing has expired, new entries are dropped rather than evicting warm ones. `/metrics` exposes `blink_rdns_cache_entries`, `blink_rdns_answers_total{result="verified|mismatch|error|cold"}`, `blink_rdns_dropped_total` and `blink_rdns_refreshes_total`.
 
 ## Wire it into nginx
 
 ```nginx
 location = /_blink {
     internal;
+    if ($blink_solved) { return 204; }   # the cookie from the challenge page; see "a challenge page that ends the loop"
     proxy_pass http://127.0.0.1:9100/check;
     proxy_pass_request_body off;
     proxy_set_header Content-Length "";
@@ -144,7 +180,7 @@ location = /_blink {
 
 location / {
     auth_request /_blink;
-    error_page 401 = @blink_challenge;
+    error_page 401 = /_challenge?next=$uri;   # serves examples/forward-auth/challenge.html
     error_page 403 = @blink_denied;
     error_page 500 502 503 504 = @blink_down;   # keep the site up if the judge dies
     proxy_pass http://127.0.0.1:8081;
@@ -153,11 +189,49 @@ location / {
 location @blink_down { proxy_pass http://127.0.0.1:8081; }   # same body, no auth_request
 ```
 
-Caddy does the same job in a dozen lines with `forward_auth`: [`examples/forward-auth/Caddyfile`](examples/forward-auth/Caddyfile). Traefik and Envoy are not shipped yet — both append the original path to the auth address, which needs a mode this gate does not have.
+Caddy does the same job in a dozen lines with `forward_auth`: [`examples/forward-auth/Caddyfile`](examples/forward-auth/Caddyfile).
+
+Traefik and Envoy are wired differently, and the difference is worth knowing before copying anything:
+
+| Proxy | What the gate receives | What it needs |
+|---|---|---|
+| nginx `auth_request` | `GET /check`, page in `X-Original-URI` | nothing beyond the `proxy_set_header` lines above |
+| Traefik `forwardAuth` | `GET /check` — the configured address verbatim, path never appended; page in `X-Forwarded-Uri` | trust Traefik as a peer, so those headers are believed |
+| Envoy `ext_authz` | `GET /check<original path>` — `path_prefix` is prepended, page in the path itself | `-any-path`, which strips the prefix before path rules run |
+
+[`examples/forward-auth/traefik.yml`](examples/forward-auth/traefik.yml) and [`examples/forward-auth/envoy.yaml`](examples/forward-auth/envoy.yaml) are complete, commented configurations. The parts that are easy to get wrong:
+
+- **`-trusted-proxies` has to include the proxy.** Every one of these proxies reports the visitor in a header, and a header from an untrusted peer is ignored. On one host that is loopback and already the default; in containers it is the bridge address.
+- **Traefik drops the 401 body.** The status code reaches the client, the body does not, so a challenge page needs Traefik's `errors` middleware (or Envoy's `local_reply_config`), not anything the gate writes.
+- **Envoy sends very few headers by default.** `User-Agent` and `X-Forwarded-For` only reach the auth server if `allowed_headers` lists them; otherwise every request is judged by an empty UA and by Envoy's own address.
+- **A gate error is not a verdict.** Envoy turns a 5xx from the auth server into `status_on_error` (403 by default) and `failure_mode_allow` defaults to false. Both defaults are right; the example sets them explicitly so they stay that way.
 
 [`examples/nginx-auth-request.conf`](examples/nginx-auth-request.conf) has the full version, including the three wiring traps: `try_files` runs before `auth_request`, so the check belongs in the location that finally serves the content; a fallback location must not end `try_files` with a URI, or an outage turns into a redirect; and behind a CDN, `$remote_addr` has to be turned back into the visitor with `real_ip` first, or every verdict is a verdict about Cloudflare.
 
 **Forwarded headers are only believed from a trusted peer.** `-trusted-proxies` defaults to loopback, which covers nginx calling the gate on the same host. From anywhere else, the visitor is judged by the address that opened the connection: sending `X-Real-IP: <an allowlisted address>` buys nothing. The same correctness applies to the address you cannot see — do not widen `-trusted-proxies` to `0.0.0.0/0` to "make Cloudflare work"; terminate the real IP in nginx instead.
+
+## A challenge page that ends the loop
+
+The gate answers `401` and forgets the request. What happens next is the edge's job, and the one thing that must not happen is a visitor clearing a challenge and then being challenged again on the way back.
+
+[`examples/forward-auth/challenge.html`](examples/forward-auth/challenge.html) closes that loop:
+
+1. nginx asks the gate, gets `401`, and serves the page instead.
+2. The page solves a proof of work — `2^19` SHA-256 hashes, a fraction of a second on a laptop — and sets a cookie.
+3. It sends the visitor back to the page they asked for.
+4. nginx sees the cookie and answers `204` itself, without asking the gate.
+
+Step 4 is one `map` and one `if` in [`examples/nginx-auth-request.conf`](examples/nginx-auth-request.conf). The `if` contains nothing but `return`, which is the only shape of `if` nginx takes without surprises. A theme is the `--blink-*` CSS variables at the top of the page and nothing else.
+
+Read these three before shipping it:
+
+- **The cookie is a shared secret, not a statement about a visitor.** Solving once yields it, and it can be replayed or handed to someone else for its `Max-Age`. That raises the price of volume; it does not identify anyone.
+- **A solved visitor is not checked at all, deny rules included.** Anything that must never be reachable goes earlier, where nginx's own modules run before `auth_request` — `deny`, `geo`, a per-IP limit.
+- **The cookie's lifetime is the staleness window for your policy.** Seven days by default, so a rule added today reaches a visitor who solved yesterday only after the cookie expires. Shorten `Max-Age` if the policy moves often.
+
+If you need proof about a particular visitor, that belongs on a server you control: issue a signed, expiring token, verify it in nginx with `secure_link`, and leave the cookie as a coarse "this one paid the work" signal.
+
+The page and the nginx wiring were run against nginx 1.18: `401` becomes the page, allow and deny still behave, a cookie answers without the gate being called, a wrong cookie is challenged again, and a gate that is down leaves the site up.
 
 ## Decide without starting the service
 
@@ -244,22 +318,22 @@ blink_policy_mode{mode="enforce"} 1
 
 `/metrics` is Prometheus text on the same listener as `/check`. Keep the location internal in nginx, or scrape it from localhost: it reports what the gate decided, and that is reconnaissance for whoever is being decided about.
 
-Before enforcing anything, one last check that the challenge endpoint is real: a `401` that lands on a 404 is a wall with a hole in it.
+Before enforcing anything, one last check that the challenge endpoint is real: a `401` that lands on a 404 is a wall with a hole in it. The reference page is there to be that endpoint, and [the section above](#a-challenge-page-that-ends-the-loop) is what it costs.
 
 ## Limits
 
-- The gate only decides. It does not serve a challenge page; `401` goes to whatever endpoint you already run; blink-gate does not answer it.
+- The gate only decides. It does not serve a challenge page; `401` goes to whatever endpoint you already run. The reference page in `examples/forward-auth/` is an example to copy, not a service the binary starts.
 - No ASN or GeoIP matching yet. `asn` is accepted in the policy and reported as inactive, so files written today keep working later.
-- No cookies or per-visitor state, so a challenge cannot yet be remembered.
+- No cookies and no per-visitor state. Remembering that someone cleared a challenge is the edge's job: the reference page's cookie is checked in nginx, before the gate is asked, so the gate never learns about it and cannot expire it.
 - Image and asset requests are normally left out of the check on purpose: a page pulls dozens of them and each one would cost a subrequest. Protect pages, not pixels.
-- Most verdicts still rest on what the request claims. Two exceptions: the connecting address is checked against `-trusted-proxies`, and `verified` checks the claim against the provider's published ranges. A crawler that sends a browser User-Agent is still treated as a browser; only the seven providers in the range table can be checked by network today, and reverse DNS — for the ones that publish no ranges — is the next step.
+- Most verdicts still rest on what the request claims. Two exceptions: the connecting address is checked against `-trusted-proxies`, and `verified` checks the claim against the provider's published ranges. A crawler that sends a browser User-Agent is still treated as a browser; network checks cover the nine range-table providers (including `applebot` and `duckduckbot`) plus reverse DNS for `baiduspider` and `yandexbot`.
 
 ## Roadmap
 
 - `v0.1` — policy engine, `/check`, JSONL decision log, shadow mode
 - `v0.1.1` — trusted-proxy boundary for forwarded headers, log backpressure, policy hash in every record, default rules that keep `robots.txt` reachable
-- `v0.2` — `blink report`, `enforce_ratio` rollout, SIGHUP reload, `/metrics`, policy packs, Caddy `forward_auth`, `verified` matcher on official ranges *(current)*
-- `v0.3` — reverse DNS for providers without published ranges, Traefik and Envoy configs, a reference challenge page
+- `v0.2` — `blink report`, `enforce_ratio` rollout, SIGHUP reload, `/metrics`, policy packs, Caddy `forward_auth`, `verified` matcher on official ranges
+- `v0.3` — reverse DNS for providers without published ranges, `-any-path` with Traefik and Envoy configs, a reference challenge page *(current)*
 - `wink-sakura` — a theme pack for the challenge page: a few CSS variables and three images, applied over an existing challenge rather than replacing it
 
 ## Development

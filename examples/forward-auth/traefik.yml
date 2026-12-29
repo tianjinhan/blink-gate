@@ -1,0 +1,87 @@
+# blink-gate behind Traefik v3, as a forward-auth middleware.
+#
+# This is a dynamic configuration file (the file provider). Point Traefik at it:
+#
+#   traefik --providers.file.filename=/etc/traefik/dynamic/blink.yml ...
+#
+# Start the gate with the address Traefik calls from listed as trusted, so the
+# X-Forwarded-* headers below are believed:
+#
+#   blink serve -policy policy.yaml -listen 127.0.0.1:9100 \
+#     -trusted-proxies 127.0.0.0/8,::1/128
+#
+# If Traefik runs in a container, that is its bridge address instead
+# (e.g. 172.18.0.2/32) — loopback then belongs to the container, not to you.
+#
+# Two things about Traefik's forwardAuth are worth knowing before you copy this:
+#
+# 1. It calls `address` verbatim. It does not append the request path, so the
+#    address has to carry the gate's endpoint (/check) itself. This is the
+#    opposite of Caddy's forward_auth and of Envoy's path_prefix, and it is why
+#    no extra mode is needed here: the page path arrives in X-Forwarded-Uri.
+# 2. A 401 or 403 body is not forwarded to the client. The status code is, and
+#    the body is dropped, so a real challenge page needs the `errors` middleware
+#    below rather than anything the gate writes into the response.
+#
+# trustForwardHeader: true makes Traefik append the connecting address to an
+# X-Forwarded-For that a visitor may already have sent. That is only safe when
+# the entry point drops client-supplied XFF first:
+#
+#   entryPoints:
+#     web:
+#       address: ":443"
+#       forwardedHeaders:
+#         trustedIPs: []      # empty means: overwrite XFF with the real peer
+#
+# blink-gate reads X-Forwarded-For from the right, skipping trusted proxies, so
+# with the entry point configured that way the address it judges is the visitor.
+
+http:
+  middlewares:
+    blink:
+      forwardAuth:
+        address: "http://127.0.0.1:9100/check"
+        trustForwardHeader: true
+        # Copied onto the upstream request when the gate answers 2xx, so the app
+        # can log what was decided next to its own access line.
+        authResponseHeaders:
+          - X-Blink-Verdict
+          - X-Blink-Mode
+          - X-Blink-Rule
+          - X-Blink-Enforced
+
+    # Turns a 401 into the challenge page and a 403 into the denied page. Both
+    # are plain HTTP services; the gate itself never serves either page.
+    blink-pages:
+      errors:
+        status:
+          - "401"
+          - "403"
+        service: blink-pages
+        query: "/?status={status}"
+
+  services:
+    site:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:8081"
+
+    blink-pages:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:8923"
+
+  routers:
+    # Assets skip the check: a page pulls dozens of them and each one would be
+    # another subrequest. Protect pages, not pixels.
+    site-assets:
+      rule: "Host(`example.com`) && PathRegexp(`\\.(css|js|mjs|png|jpe?g|webp|avif|svg|ico|woff2?|mp4|webm)$`)"
+      priority: 100
+      service: site
+
+    site:
+      rule: "Host(`example.com`)"
+      middlewares:
+        - blink
+        - blink-pages
+      service: site

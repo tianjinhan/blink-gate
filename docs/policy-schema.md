@@ -18,7 +18,7 @@ rules:
       ip:       [<address or CIDR>, ...]
       asn:      [<number>, ...]        # reserved in v0.1, see §6
       path:     [<regex>, ...]
-      verified: [<provider>, ...]      # official crawler ranges, see §4
+      verified: [<provider>, ...]      # official ranges or reverse DNS, see §4
 ```
 
 ## 2. Top-level fields
@@ -111,18 +111,36 @@ Order matters in the usual way: the first rule wins, so the verified allow rule
 has to sit above the catch-all deny. A rule with only `verified` is valid, and
 matches any address in that provider's ranges whatever it claims to be.
 
-Providers come from the range table compiled into the binary. `blink verifiers`
-lists them: `googlebot`, `google-special`, `google-user`, `bingbot`, `gptbot`,
-`oai-searchbot`, `chatgpt-user`. A name that is not in the table is a load
-error, so a typo cannot silently disable the rule; `-verifiers <file>` points the
-gate at a table you build yourself, and `make verifiers` refreshes the bundled
-one from the providers' own URLs.
+Providers come from two sources, and `blink verifiers` lists both:
+
+- **Range table** (compiled into the binary): `googlebot`, `google-special`,
+  `google-user`, `bingbot`, `gptbot`, `oai-searchbot`, `chatgpt-user`, `applebot`,
+  `duckduckbot`. `-verifiers <file>` points the gate at a table you build
+  yourself, and `make verifiers` refreshes the bundled one from the providers'
+  own URLs.
+- **Reverse DNS** (forward-confirmed, cached): `baiduspider` (`.baidu.com`,
+  `.baidu.jp`) and `yandexbot` (`.yandex.ru`, `.yandex.net`, `.yandex.com`).
+  These operators publish no range file and document reverse DNS plus a forward
+  lookup as the check. The PTR name must end in one of the dotted suffixes and
+  resolve back to the connecting address.
+
+A name that belongs to neither group is a load error, so a typo cannot silently
+disable the rule.
+
+**Reverse DNS never blocks a request.** In `serve`, `verified` reads a TTL cache
+in memory. A cold or expired address is treated as not verified for that single
+request (it falls through to later rules) and queued for one background lookup;
+concurrent misses for the same address share that lookup. Confirmed answers are
+cached for `-rdns-ttl` (default 12h), non-matching answers for
+`-rdns-negative-ttl` (default 1h), and DNS errors or timeouts for 1m so a resolver
+hiccup is not mistaken for a fake crawler. The cache caps at 65,536 entries and
+drops new entries when full rather than evicting warm ones. `blink check` runs
+the lookups synchronously for the providers the policy uses.
 
 What it proves, and what it does not: the connection came from an address the
-provider says is theirs. It does not prove intent, and it says nothing about a
-provider that publishes no machine-readable ranges (DuckDuckGo, Baidu, Yandex
-today) — those stay name-only. Reverse DNS is the next step for providers whose
-claims can only be checked that way.
+provider says is theirs (by published ranges or their own DNS zones). It does not
+prove intent, and a rule that relies only on `verified` still lets an unverified
+first request fall through to whatever rule sits below it.
 
 ### `asn` — autonomous system number (reserved in v0.1)
 

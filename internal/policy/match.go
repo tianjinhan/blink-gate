@@ -35,7 +35,7 @@ func (p *Policy) Decide(r Request) Verdict {
 		if cr.inactive {
 			continue
 		}
-		if cr.matches(r, p.verifiers) {
+		if cr.matches(r, p.verifiers, p.rdns) {
 			return Verdict{Action: cr.action, Rule: cr.name, Note: cr.note}
 		}
 	}
@@ -44,7 +44,7 @@ func (p *Policy) Decide(r Request) Verdict {
 
 // matches reports whether a request hits this rule. Fields within a rule are
 // AND; values within a field are OR.
-func (cr *compiledRule) matches(r Request, v *verify.Set) bool {
+func (cr *compiledRule) matches(r Request, v *verify.Set, d RDNSVerifier) bool {
 	if len(cr.ips) > 0 {
 		if !r.IP.IsValid() {
 			return false
@@ -62,7 +62,7 @@ func (cr *compiledRule) matches(r Request, v *verify.Set) bool {
 	if len(cr.verified) > 0 {
 		verified := false
 		for _, provider := range cr.verified {
-			if v.Contains(provider, r.IP) {
+			if v.Contains(provider, r.IP) || (d != nil && d.Contains(provider, r.IP)) {
 				verified = true
 				break
 			}

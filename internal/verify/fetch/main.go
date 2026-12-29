@@ -35,6 +35,8 @@ var sources = []source{
 	{"gptbot", "https://openai.com/gptbot.json"},
 	{"oai-searchbot", "https://openai.com/searchbot.json"},
 	{"chatgpt-user", "https://openai.com/chatgpt-user.json"},
+	{"applebot", "https://search.developer.apple.com/applebot.json"},
+	{"duckduckbot", "https://duckduckgo.com/duckduckbot.json"},
 }
 
 // The published files share one shape: a creation time and a list of prefixes.

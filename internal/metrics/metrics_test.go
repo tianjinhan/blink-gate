@@ -2,6 +2,8 @@ package metrics
 
 import (
 	"strings"
+
+	"github.com/tianjinhan/blink-gate/internal/rdns"
 	"testing"
 	"time"
 )
@@ -51,5 +53,29 @@ func TestLabelEscaping(t *testing.T) {
 	}
 	if !strings.Contains(b.String(), `rule="weird\"name\\here"`) {
 		t.Fatalf("label was not escaped:\n%s", b.String())
+	}
+}
+
+func TestRdnsMetricsAreRenderedWhenConfigured(t *testing.T) {
+	r := New()
+	r.RdnsStats = func() rdns.Stats {
+		return rdns.Stats{Entries: 12, Verified: 40, Mismatch: 5, Errors: 2, Cold: 9, Dropped: 1, Refreshes: 30}
+	}
+	var b strings.Builder
+	if err := r.Write(&b); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"blink_rdns_cache_entries 12",
+		`blink_rdns_answers_total{result="verified"} 40`,
+		`blink_rdns_answers_total{result="mismatch"} 5`,
+		`blink_rdns_answers_total{result="error"} 2`,
+		`blink_rdns_answers_total{result="cold"} 9`,
+		"blink_rdns_dropped_total 1",
+		"blink_rdns_refreshes_total 30",
+	} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("missing %q in metrics output", want)
+		}
 	}
 }

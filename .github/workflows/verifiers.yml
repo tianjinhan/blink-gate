@@ -1,7 +1,15 @@
 name: verifiers
 
-# The range snapshot ages: providers add networks and move them. This refreshes
-# it weekly and commits the result, so `verified` rules do not quietly go stale.
+# The range snapshot ages: providers add networks and move them. This fetches the
+# official JSON weekly, tests what came back, and reports the difference.
+#
+# It deliberately does not commit. The snapshot ships inside a release, and a
+# commit pushed by a workflow is authored by a bot — which then sits in the
+# repository's contributor list for good. When the ranges move, this run says so
+# and keeps the file as an artifact; committing it is a human step:
+#
+#   make verifiers && git diff --stat internal/verify/data/verifiers.json
+#
 # A provider that stops answering fails the run instead of dropping out of the
 # table, which would turn every rule for it into a rule that can never match.
 
@@ -11,7 +19,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   refresh:
@@ -21,18 +29,37 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.22'
+
       - name: fetch the official ranges
         run: make verifiers
+
       - name: test against the new snapshot
         run: go test ./internal/verify/... ./internal/policy/...
-      - name: commit if the ranges moved
+
+      - name: report what changed
         run: |
           if git diff --quiet -- internal/verify/data/verifiers.json; then
-            echo "no change in the range table"
+            echo "the range table is unchanged"
+            echo "### Range table unchanged" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add internal/verify/data/verifiers.json
-          git commit -m "Refresh the crawler range snapshot"
-          git push
+          moved="$(git diff --numstat -- internal/verify/data/verifiers.json | awk '{print $1" lines added, "$2" removed"}')"
+          echo "::warning title=Range snapshot moved::The published ranges differ from the committed snapshot ($moved). Run 'make verifiers', review the diff, and commit it as yourself."
+          {
+            echo "### The range snapshot moved"
+            echo
+            echo "The committed snapshot no longer matches what the providers publish ($moved)."
+            echo
+            echo '    make verifiers'
+            echo '    git diff --stat internal/verify/data/verifiers.json'
+            echo
+            echo "Review it, then commit as yourself. This run does not push, on purpose:"
+            echo "a commit pushed by a workflow is authored by a bot and lands in the"
+            echo "contributor list, which nobody asked for."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verifiers.json
+          path: internal/verify/data/verifiers.json
+          retention-days: 30

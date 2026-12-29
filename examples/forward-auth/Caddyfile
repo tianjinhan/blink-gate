@@ -20,6 +20,14 @@ example.com {
 		reverse_proxy 127.0.0.1:8081
 	}
 
+	# A visitor who cleared the challenge page carries a cookie; Caddy checks it
+	# before asking the gate, the same shape as the nginx map. Header matching is
+	# a plain pattern here, so keep the cookie value out of a public repo.
+	@solved header Cookie *blink_pass=CHANGE-ME-before-deploying*
+	handle @solved {
+		reverse_proxy 127.0.0.1:8081
+	}
+
 	handle {
 		forward_auth 127.0.0.1:9100 {
 			uri /check
@@ -37,6 +45,21 @@ example.com {
 	}
 }
 
-# 401 and 403 reach the client as the gate sent them. To put a real challenge page
-# there, handle them in `handle_errors` — the page still has to exist before the
-# policy goes to enforce.
+# 401 and 403 reach the client as the gate sent them, body and all — which for the
+# gate means a bare status line. Serve a page from `handle_errors` instead:
+#
+#	handle_errors {
+#		@challenge expression {http.error.status_code} == 401
+#		handle @challenge {
+#			root * /srv/blink
+#			rewrite * /challenge.html?next={http.request.uri}
+#			file_server
+#		}
+#		@denied expression {http.error.status_code} == 403
+#		handle @denied { respond "Not available" 403 }
+#	}
+#
+# challenge.html is examples/forward-auth/challenge.html, and the @solved matcher
+# above is what stops a cleared visitor from being challenged again. This file is
+# not exercised by the test suite; the nginx example is, so read its comments for
+# what the cookie is and is not worth.

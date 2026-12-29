@@ -15,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/tianjinhan/blink-gate/internal/rdns"
 )
 
 type decisionKey struct {
@@ -41,6 +43,8 @@ type Registry struct {
 	// LogStats, when set, is called at scrape time, so the logger keeps
 	// ownership of its own counters.
 	LogStats func() (dropped, writeErrors uint64)
+	// RdnsStats, when set, is called at scrape time to report the reverse-DNS cache.
+	RdnsStats func() rdns.Stats
 }
 
 // New returns an empty registry.
@@ -142,6 +146,25 @@ func (r *Registry) Write(w io.Writer) error {
 	b.WriteString("# TYPE blink_policy_reloads_total counter\n")
 	fmt.Fprintf(&b, "blink_policy_reloads_total{result=\"ok\"} %d\n", r.reloadsOK.Load())
 	fmt.Fprintf(&b, "blink_policy_reloads_total{result=\"failed\"} %d\n", r.reloadsFailed.Load())
+
+	if r.RdnsStats != nil {
+		st := r.RdnsStats()
+		b.WriteString("# HELP blink_rdns_cache_entries Entries currently in the reverse-DNS cache.\n")
+		b.WriteString("# TYPE blink_rdns_cache_entries gauge\n")
+		fmt.Fprintf(&b, "blink_rdns_cache_entries %d\n", st.Entries)
+		b.WriteString("# HELP blink_rdns_answers_total What the reverse-DNS cache answered on the request path.\n")
+		b.WriteString("# TYPE blink_rdns_answers_total counter\n")
+		fmt.Fprintf(&b, "blink_rdns_answers_total{result=\"verified\"} %d\n", st.Verified)
+		fmt.Fprintf(&b, "blink_rdns_answers_total{result=\"mismatch\"} %d\n", st.Mismatch)
+		fmt.Fprintf(&b, "blink_rdns_answers_total{result=\"error\"} %d\n", st.Errors)
+		fmt.Fprintf(&b, "blink_rdns_answers_total{result=\"cold\"} %d\n", st.Cold)
+		b.WriteString("# HELP blink_rdns_dropped_total Reverse-DNS lookups dropped because the queue or cache was full.\n")
+		b.WriteString("# TYPE blink_rdns_dropped_total counter\n")
+		fmt.Fprintf(&b, "blink_rdns_dropped_total %d\n", st.Dropped)
+		b.WriteString("# HELP blink_rdns_refreshes_total Background reverse-DNS checks completed.\n")
+		b.WriteString("# TYPE blink_rdns_refreshes_total counter\n")
+		fmt.Fprintf(&b, "blink_rdns_refreshes_total %d\n", st.Refreshes)
+	}
 
 	b.WriteString("# HELP blink_policy_rules Rules in the policy currently in force.\n")
 	b.WriteString("# TYPE blink_policy_rules gauge\n")
