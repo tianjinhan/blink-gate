@@ -19,6 +19,16 @@ rules:
       ua: ["GPTBot", "ClaudeBot", "CCBot", "Bytespider", "Amazonbot"]
     action: deny
 
+  # v0.6.0 rule conditions: method + path + query + header together.
+  # Scoped to /api/preview.html so existing homepage rules are unaffected.
+  - name: deny-preview-api-post
+    match:
+      method: ["POST"]
+      path: ['^/api/preview\.html$']
+      query: { preview: ["^1$"] }
+      headers: { X-Demo-Client: ["^partner$"] }
+    action: deny
+
   - name: challenge-pass
     match:
       verified: ["challenge"]
@@ -27,4 +37,10 @@ rules:
   - name: scripted-clients
     match:
       ua: ["^curl/", "^python-requests/", "HeadlessChrome", "^wget/"]
+    action: challenge
+
+  # Placed after challenge-pass so a valid pass cookie lets the visitor through.
+  - name: metarefresh-demo-gate
+    match:
+      path: ['^/metarefresh-area\.html$']
     action: challenge

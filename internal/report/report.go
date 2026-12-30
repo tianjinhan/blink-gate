@@ -505,24 +505,26 @@ func sum(m map[string]int) int {
 func writeChallenge(w io.Writer, s *summary) {
 	fmt.Fprintln(w, "challenge")
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "  stage	pow	quiz	total")
+	fmt.Fprintln(tw, "  stage	pow	quiz	metarefresh	total")
 	for _, row := range []struct {
 		label string
 		m     map[string]int
 	}{{"tickets issued", s.chIssued}, {"verified (passed)", s.chVerified}, {"failed (rejected)", s.chFailed}} {
-		fmt.Fprintf(tw, "  %s	%d	%d	%d\n", row.label, row.m["pow"], row.m["quiz"], row.m["pow"]+row.m["quiz"])
+		fmt.Fprintf(tw, "  %s	%d	%d	%d	%d\n", row.label, row.m["pow"], row.m["quiz"], row.m["metarefresh"], sum(row.m))
 	}
 	attPow := s.chVerified["pow"] + s.chFailed["pow"]
 	attQuiz := s.chVerified["quiz"] + s.chFailed["quiz"]
-	if attPow+attQuiz > 0 {
-		fmt.Fprintf(tw, "  pass rate (verified / attempts)\t%.1f%%\t%.1f%%\t%.1f%%\n",
+	attMeta := s.chVerified["metarefresh"] + s.chFailed["metarefresh"]
+	if attPow+attQuiz+attMeta > 0 {
+		fmt.Fprintf(tw, "  pass rate (verified / attempts)\t%.1f%%\t%.1f%%\t%.1f%%\t%.1f%%\n",
 			percent(s.chVerified["pow"], attPow),
 			percent(s.chVerified["quiz"], attQuiz),
-			percent(s.chVerified["pow"]+s.chVerified["quiz"], attPow+attQuiz))
+			percent(s.chVerified["metarefresh"], attMeta),
+			percent(s.chVerified["pow"]+s.chVerified["quiz"]+s.chVerified["metarefresh"], attPow+attQuiz+attMeta))
 	}
 	if len(s.passCookies) > 0 {
-		fmt.Fprintf(tw, "  /check requests with valid pass cookie	%d	%d	%d\n",
-			s.passCookies["pow"], s.passCookies["quiz"], sum(s.passCookies))
+		fmt.Fprintf(tw, "  /check requests with valid pass cookie	%d	%d	%d	%d\n",
+			s.passCookies["pow"], s.passCookies["quiz"], s.passCookies["metarefresh"], sum(s.passCookies))
 	}
 	tw.Flush()
 }
@@ -560,8 +562,13 @@ func renderExplain(w io.Writer, name, ip string, rows []checklog.Entry, omitted 
 		fmt.Fprintf(w, "  … %d earlier record(s) omitted (raise with -explain-limit)\n", omitted)
 	}
 	fmt.Fprintln(w)
-	fmt.Fprintf(w, "summary: %d challenge pass(es) (%d via pow, %d via quiz), %d failed attempt(s)\n",
-		passSeen["pow"]+passSeen["quiz"], passSeen["pow"], passSeen["quiz"], failures)
+	if passSeen["metarefresh"] > 0 {
+		fmt.Fprintf(w, "summary: %d challenge pass(es) (%d via pow, %d via quiz, %d via metarefresh), %d failed attempt(s)\n",
+			sum(passSeen), passSeen["pow"], passSeen["quiz"], passSeen["metarefresh"], failures)
+	} else {
+		fmt.Fprintf(w, "summary: %d challenge pass(es) (%d via pow, %d via quiz), %d failed attempt(s)\n",
+			passSeen["pow"]+passSeen["quiz"], passSeen["pow"], passSeen["quiz"], failures)
+	}
 	if len(rows) == 0 {
 		fmt.Fprintln(w, "no log records for this address")
 	}

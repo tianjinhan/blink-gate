@@ -1,63 +1,141 @@
 package policy
 
 import (
+	"fmt"
 	"net"
 	"net/netip"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/tianjinhan/blink-gate/internal/verify"
 )
 
 // Request is the minimum a decision needs. Leave fields at their zero value if
-// they are unknown.
+// they are unknown; an unknown condition never matches a rule that restricts it.
 type Request struct {
-	IP     netip.Addr // client address; an invalid value means unknown
-	UA     string     // User-Agent
-	Path   string     // request path, without the query string
-	Host   string     // hostname the visitor asked for (may carry a port)
-	Passed []string   // things the caller already verified out-of-band, e.g. "challenge"
+	IP      netip.Addr
+	UA      string
+	Path    string
+	Host    string
+	Method  string
+	Headers map[string][]string
+	Query   map[string][]string
+	CSSLoad bool
+	Passed  []string
 }
 
 // Verdict is the result of one decision.
 type Verdict struct {
-	// Action is the computed action, before mode is applied.
 	Action Action
-	// Rule is the name of the rule that matched, or "default".
-	Rule string
-	// Note comes from the rule's note field, to explain the decision in a log.
-	Note string
+	Rule   string
+	Note   string
+	Score  int
+	Scored bool
 }
 
-// Decide matches rules in order and returns the first hit; if nothing matches it
-// returns default.
-//
-// Decide only computes: whether to act on the result is the caller's job, based
-// on Policy.Mode, so shadow mode reuses the same logic.
 func (p *Policy) Decide(r Request) Verdict {
+	return p.DecideAt(r, time.Now())
+}
+
+// DecideAt is Decide with an explicit clock, so replay and tests can simulate
+// `limits` deterministically.
+func (p *Policy) DecideAt(r Request, now time.Time) Verdict {
+	v := p.decideRules(r)
+	if p.limiter == nil {
+		return v
+	}
+	if containsString(r.Passed, "challenge") || !r.IP.IsValid() || p.limiter.isExempt(r.Path) {
+		return v
+	}
+	if p.limiter.allow(p.limiter.keyFor(r.IP), now) {
+		return v
+	}
+	if v.Action == ActionDeny {
+		return v
+	}
+	return Verdict{
+		Action: p.limiter.action,
+		Rule:   "rate-limit",
+		Note:   fmt.Sprintf("over rate limit (%s bucket); action=%s", p.limiter.keyLabel(), p.limiter.action),
+		Score:  v.Score,
+		Scored: v.Scored,
+	}
+}
+
+func (rl *rateLimiter) keyLabel() string {
+	if rl.keyPrefix {
+		return "ip_prefix"
+	}
+	return "ip"
+}
+
+func (p *Policy) decideRules(r Request) Verdict {
+	var lowerHeaders map[string][]string
+	if p.hasHeaderMap {
+		lowerHeaders = lowerHeaderMap(r.Headers)
+	}
+
+	if !p.scoring {
+		for _, cr := range p.Rules {
+			if cr.matches(r, p.Verifiers(), p.rdns, p.asn, lowerHeaders) {
+				return Verdict{Action: cr.action, Rule: cr.name, Note: cr.note}
+			}
+		}
+		return Verdict{Action: p.Default, Rule: "default"}
+	}
+
 	for _, cr := range p.Rules {
-		if cr.matches(r, p.Verifiers(), p.rdns, p.asn) {
+		if !cr.isWeight && cr.matches(r, p.Verifiers(), p.rdns, p.asn, lowerHeaders) {
 			return Verdict{Action: cr.action, Rule: cr.name, Note: cr.note}
 		}
 	}
-	return Verdict{Action: p.Default, Rule: "default"}
+	score := 0
+	var hit []string
+	for _, cr := range p.Rules {
+		if cr.isWeight && cr.matches(r, p.Verifiers(), p.rdns, p.asn, lowerHeaders) {
+			score += cr.weight
+			if len(hit) < 5 {
+				hit = append(hit, fmt.Sprintf("%s(%+d)", cr.name, cr.weight))
+			}
+		}
+	}
+	t := p.thresholds
+	if t.Deny > 0 && score >= t.Deny {
+		return Verdict{Action: ActionDeny, Rule: "score-deny", Note: scoreNote("deny", score, hit), Score: score, Scored: true}
+	}
+	if t.Challenge > 0 && score >= t.Challenge {
+		return Verdict{Action: ActionChallenge, Rule: "score-challenge", Note: scoreNote("challenge", score, hit), Score: score, Scored: true}
+	}
+	return Verdict{Action: p.Default, Rule: "score-default", Note: scoreNote(string(p.Default), score, hit), Score: score, Scored: true}
 }
 
-// matches reports whether a request hits this rule. Fields within a rule are
-// AND; values within a field are OR.
-func (cr *compiledRule) matches(r Request, v *verify.Set, d RDNSVerifier, a ASNLookup) bool {
-	if len(cr.ips) > 0 {
-		if !r.IP.IsValid() {
-			return false
+func scoreNote(thresholdLabel string, score int, hit []string) string {
+	if len(hit) == 0 {
+		return fmt.Sprintf("score=%d, below thresholds (%s)", score, thresholdLabel)
+	}
+	return fmt.Sprintf("score=%d (%s)", score, strings.Join(hit, ", "))
+}
+
+func lowerHeaderMap(h map[string][]string) map[string][]string {
+	out := make(map[string][]string, len(h))
+	for k, v := range h {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "" {
+			continue
 		}
-		if !prefixMatches(cr.ips, r.IP) {
+		out[lk] = append(out[lk], v...)
+	}
+	return out
+}
+
+func (cr *compiledRule) matches(r Request, v *verify.Set, d RDNSVerifier, a ASNLookup, lowerHeaders map[string][]string) bool {
+	if len(cr.ips) > 0 {
+		if !r.IP.IsValid() || !prefixMatches(cr.ips, r.IP) {
 			return false
 		}
 	}
 	if len(cr.asns) > 0 {
-		// An unknown ASN (no database, missing address, absent record) never
-		// matches: silently dropping the condition would over-block or
-		// over-allow an ASN-restricted rule.
 		if a == nil || !r.IP.IsValid() {
 			return false
 		}
@@ -80,6 +158,51 @@ func (cr *compiledRule) matches(r Request, v *verify.Set, d RDNSVerifier, a ASNL
 		return false
 	}
 	if len(cr.hosts) > 0 && !regexMatches(cr.hosts, normalizeHost(r.Host)) {
+		return false
+	}
+	if len(cr.methods) > 0 {
+		m := strings.ToUpper(strings.TrimSpace(r.Method))
+		if m == "" || !containsString(cr.methods, m) {
+			return false
+		}
+	}
+	if len(cr.headers) > 0 {
+		for _, hc := range cr.headers {
+			vals, ok := lowerHeaders[hc.keyLower]
+			if !ok || len(vals) == 0 {
+				return false
+			}
+			matched := false
+			for _, val := range vals {
+				if regexMatches(hc.res, val) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+		}
+	}
+	if len(cr.queries) > 0 {
+		for _, qc := range cr.queries {
+			vals, ok := r.Query[qc.key]
+			if !ok || len(vals) == 0 {
+				return false
+			}
+			matched := false
+			for _, val := range vals {
+				if regexMatches(qc.res, val) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+		}
+	}
+	if cr.cssLoad != nil && *cr.cssLoad != r.CSSLoad {
 		return false
 	}
 	if len(cr.verified) > 0 {
@@ -113,8 +236,6 @@ func containsString(list []string, want string) bool {
 	return false
 }
 
-// normalizeHost drops the port and a trailing root dot so `^example\.com$`
-// also matches `example.com:8080` and `example.com.`.
 func normalizeHost(h string) string {
 	h = strings.TrimSpace(h)
 	if h == "" {

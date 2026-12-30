@@ -32,10 +32,10 @@ In `shadow` mode all three verdicts are returned as `200`, so nothing is blocked
 
 ## Install
 
-Prebuilt static binaries for Linux (`amd64`, `arm64`) are attached to each [GitHub Release](https://github.com/tianjinhan/blink-gate/releases) with `SHA256SUMS` (release tags created after `v0.5.0` also ship `darwin/arm64` binaries and per-binary SPDX SBOMs):
+Prebuilt static binaries for Linux (`amd64`, `arm64`) are attached to each [GitHub Release](https://github.com/tianjinhan/blink-gate/releases) with `SHA256SUMS` (`v0.6.0` and later also ship `darwin/arm64` binaries and per-binary SPDX SBOMs):
 
 ```bash
-TAG=v0.5.0
+TAG=v0.6.0
 ARCH=amd64   # or arm64
 curl -LO "https://github.com/tianjinhan/blink-gate/releases/download/${TAG}/blink-gate-${TAG}-linux-${ARCH}"
 curl -LO "https://github.com/tianjinhan/blink-gate/releases/download/${TAG}/SHA256SUMS"
@@ -45,7 +45,7 @@ sudo install -m 0755 "blink-gate-${TAG}-linux-${ARCH}" /usr/local/bin/blink
 
 Releases after v0.3.0 are built automatically when a `v*.*.*` tag is pushed; see [`CHANGELOG.md`](CHANGELOG.md) for what changed. Release workflows never commit to git.
 
-Official multi-arch container images (`linux/amd64` and `linux/arm64`) are published to `ghcr.io/tianjinhan/blink-gate`: `:edge` tracks `main`, and tags pushed after the image workflow landed also get `:<tag>` (for example `:v0.6.0`), `:<version-without-v>` and `:latest` on non-prereleases:
+Official multi-arch container images (`linux/amd64` and `linux/arm64`) are published to `ghcr.io/tianjinhan/blink-gate`: `:edge` tracks `main`, and release tags also get `:<tag>` (for example `:v0.6.0`), `:<version-without-v>` and `:latest` on non-prereleases:
 
 ```bash
 docker run --rm ghcr.io/tianjinhan/blink-gate:edge version
@@ -132,7 +132,46 @@ How `-packs-dir` merges ([`examples/rule-packs/`](examples/rule-packs/) has read
 - A rule `name` repeated with an identical definition is deduplicated; the same `name` with a different definition fails to load and names both source files, rather than silently picking one.
 - `SIGHUP` reloads the base file, the pack directory and the `-verifiers` range table together, in that order (`default`/`mode` in packs never flip a live process out of `shadow` by accident).
 
-Rules are matched top-down and the first match wins, so the order is the priority. Inside one rule, several fields all have to match; inside one field, any value is enough. Besides `ua`, `ip`, `path` and `verified`, `match.host` matches the requested hostname (`host: ["^docs\\.example\\.com$"]`, port and trailing dot ignored, case-insensitive) — handy when one gate sits in front of several virtual hosts. A fuller starting point is [`examples/policy.min.yaml`](examples/policy.min.yaml), and the field-by-field reference is [`docs/policy-schema.md`](docs/policy-schema.md).
+Rules are matched top-down and the first match wins (unless `thresholds:` scoring is configured — see below), so the order is the priority. Inside one rule, several fields all have to match; inside one field, any value is enough. Alongside `ua`, `ip`, `path`, `host` and `verified`, `match` also supports:
+
+- `match.method`: HTTP methods such as `["POST", "PUT"]` (case-insensitive). Make sure your proxy passes the real method — nginx `auth_request` subrequests are `GET`s, so the nginx examples set `X-Original-Method` from `$blink_method` captured in `location /`. The OpenResty connector passes it natively.
+- `match.headers` and `match.query`: regexes on request header values and URL query parameters (`headers: { X-Client: ["^partner$"] }`, `query: { preview: ["^1$"] }`). Header values and query strings are **never** written to the decision log. If a header or query key is missing from the request, the condition never matches — not even for `^$`.
+- `match.css_load`: `true`/`false` on whether the visitor holds a valid CSS-probe cookie (requires `-css-probe`; a separate signal from pass cookies, never sufficient by itself to pass a challenge).
+
+Missing condition data never matches a rule (`asn` without a known ASN, `method` with empty method, absent header or query key). Field-by-field details are in [`docs/policy-schema.md`](docs/policy-schema.md).
+
+**Built-in rule packs (`import:`) and local fragments.** Instead of pasting shared rules into every policy, import them in place with `blink builtins` to inspect what ships in the binary:
+
+```bash
+blink builtins                         # list built-in pack names and summaries
+blink builtins ai-training-deny        # print the exact YAML fragment
+```
+
+```yaml
+rules:
+  - import: builtin:keep-internet-working
+  - import: builtin:sensitive-files-deny
+  - import: rules/my-local-overrides.yaml   # relative to the base policy file's directory
+```
+
+Built-ins also work inside `-packs-dir` fragments and in-memory strings. Local relative imports are allowed **only in the base policy file on disk**: absolute paths, `..` escaping the policy directory, symlinks pointing outside it, non-`.yaml`/`.yml` files, non-fragment keys (`mode`, `default`, etc.) and cycles are all rejected. Policies using `import:` are hashed over their fully expanded YAML, so editing an imported file changes the reported policy hash.
+
+**Score mode (`thresholds` + `weight`) and rate limits (`limits`).** Set `thresholds:` to combine weak signals into a score while keeping explicit `action:` rules as hard, first-match verdicts:
+
+```yaml
+thresholds: { challenge: 20, deny: 50 }
+rules:
+  - { name: owner, match: { ip: ["203.0.113.10"] }, action: allow }  # hard allow still wins
+  - { name: cloud-asn, match: { asn: [16509] }, weight: 25 }
+  - { name: script-ua, match: { ua: ["curl", "python"] }, weight: 15 }
+
+limits:                              # bounded leaky bucket per client key
+  rate_per_min: 60
+  burst: 20
+  action: challenge                  # or deny; rule name reported as "rate-limit"
+```
+
+When no hard `action` rule matches, weights add up and produce `score-deny` / `score-challenge` / `score-default` (exposed in `X-Blink-Score` and the `score` log field). `limits` uses a fixed-shard, entry-capped leaky bucket (`max_entries` default 65536, `key: ip` or `ip_prefix`), skips paths in `exempt_paths` and **never rate-limits visitors who already hold a valid pass cookie**, so rate limiting cannot cause a challenge loop.
 
 Unknown fields are a startup error, not a warning: a typo like `defualt` stops the service instead of quietly disabling a rule.
 
@@ -303,9 +342,10 @@ For a full stack rather than an nginx snippet, there are three runnable example 
 - [`examples/docker/`](examples/docker/) — Docker Compose with nginx, a pre-start `blink check -validate` gate, a distroless non-root image (root `Dockerfile` for official builds, or `examples/docker/Dockerfile`), a Docker secret for the challenge signing key, `read_only: true` and `cap_drop: [ALL]`, and the built-in challenge wired on a fixed bridge subnet.
 - [`examples/k8s/`](examples/k8s/) — Kubernetes sidecar manifests: blink-gate (using the official GHCR image) listens on `127.0.0.1:9100` inside the pod next to an unprivileged nginx container, with ConfigMap policy, Secret key, read-only root filesystem and probes.
 - [`examples/haproxy/`](examples/haproxy/) — HAProxy Lua subrequest using HAProxy's built-in `core.httpclient()` (no luarocks modules), mapping `403` and `401` and proxying `/challenge` straight to blink, with an explicit fail-open / fail-closed switch.
+- [`integrations/openresty/blink_gate.lua`](integrations/openresty/blink_gate.lua) and [`examples/openresty/`](examples/openresty/) — OpenResty (ngx_lua) connector using `ngx.location.capture` against an internal `/check` location (no external Lua libraries). Unlike `auth_request`, it passes `X-Original-Method` and full `X-Original-URI` directly, so `match.method` and `match.query` work natively. Supports `on_error: "pass"|"deny"`, `challenge_url` and `skip_uri_patterns`.
 - [`charts/blink-gate/`](charts/blink-gate/) — Helm chart deploying blink-gate as a standalone Deployment + ClusterIP Service for an external nginx or Ingress controller (`auth_request` to the Service DNS name). Shadow-mode policy by default; supports `packs`, `existingSecret` or explicit challenge key (never random-generated per upgrade), range-table ConfigMap with `-verifiers-poll`, non-root read-only security contexts and optional `NetworkPolicy`. Published as an OCI chart on GHCR (`oci://ghcr.io/tianjinhan/charts/blink-gate`) when the `Charts` workflow is dispatched with `publish=true` (see the [chart README](charts/blink-gate/README.md)). CI lints, checks rendered manifests with `kubeconform -strict`, and runs render tests in `go test ./charts`.
 
-Example policies and manifests are compiled and exercised against the Go HTTP handler in `go test ./examples/`, and the Docker Compose stack is also run end to end in CI with real Chromium via Playwright (`e2e/` and `.github/workflows/e2e.yml`, covering direct 200 access, 403 for `GPTBot`, JS proof-of-work pass and reload, forged cookie rejection, and the no-JS quiz fallback). Kubernetes manifests and the HAProxy Lua config are validated statically and by Go handler tests here, not against a live cluster or HAProxy daemon in CI.
+Example policies and manifests are compiled and exercised against the Go HTTP handler in `go test ./examples/`, and CI runs two live stacks end to end (`.github/workflows/e2e.yml`): the nginx Docker Compose stack in real Chromium via Playwright (`e2e/`, covering direct 200 access, 403 for `GPTBot`, JS proof-of-work pass and reload, forged cookie rejection, no-JS quiz fallback, no-JS `metarefresh` with dwell enforcement, CSS probe separation, and method/query/header rules), and the OpenResty stack verifying Lua module loading, `nginx -t`, method/query/header rules, built-in `import:` rules and burst rate limiting. Kubernetes manifests and the HAProxy Lua config are validated statically and by Go handler tests here, not against a live cluster or HAProxy daemon in CI.
 
 **Forwarded headers are only believed from a trusted peer.** `-trusted-proxies` defaults to loopback, which covers nginx calling the gate on the same host. From anywhere else, the visitor is judged by the address that opened the connection: sending `X-Real-IP: <an allowlisted address>` buys nothing. The same correctness applies to the address you cannot see — do not widen `-trusted-proxies` to `0.0.0.0/0` to "make Cloudflare work"; terminate the real IP in nginx instead.
 
@@ -368,7 +408,7 @@ rules:
     action: allow
 ```
 
-Ready-to-copy files: [`examples/policy-builtin-challenge.yaml`](examples/policy-builtin-challenge.yaml) and [`examples/nginx-builtin-challenge.conf`](examples/nginx-builtin-challenge.conf). The policy and handler chain (page → ticket → PoW/quiz → cookie → `/check` allow) are covered by Go integration tests (`go test -race ./...`); the nginx config is written against that tested contract and has not been run on a live nginx box here.
+Ready-to-copy files: [`examples/policy-builtin-challenge.yaml`](examples/policy-builtin-challenge.yaml) and [`examples/nginx-builtin-challenge.conf`](examples/nginx-builtin-challenge.conf). The policy and handler chain (page → ticket → PoW/quiz/metarefresh → cookie → `/check` allow) are covered by Go integration tests (`go test -race ./...`), and the full `examples/docker` nginx + challenge stack is exercised in a real Chromium browser by Playwright in CI (`.github/workflows/e2e.yml`).
 
 The defaults and knobs worth knowing:
 
@@ -380,7 +420,9 @@ The defaults and knobs worth knowing:
 - **Browser security headers and safe redirects.** Pages carry a per-response `Content-Security-Policy` using nonces for its inline script and styles (`default-src 'none'`, `img-src data:`, `connect-src 'self'`, `form-action 'self'`, no `unsafe-inline`), `Cache-Control: no-store` and `X-Robots-Tag: noindex, nofollow`. `next` accepts only same-origin relative paths starting with `/` (rejecting `//host`, `/\\host`, `/challenge` itself and absolute URLs), which blocks open-redirect phishing off your domain. Ticket issue and verify endpoints each have their own per-IP token-bucket rate limits; hitting them returns `429` with `Retry-After`.
 - **Already-passed visitors skip the page.** Visiting `/challenge` with a still-valid pass cookie redirects straight to `next` instead of making a reader solve twice (`?force=1` overrides this if you ever want to re-test).
 - **Trade-off versus the static reference page.** A pass cookie in built-in mode is checked by blink-gate on every request, so an `enforce` rule change takes effect immediately and `deny` rules above `challenge-pass` keep applying. In exchange, nginx sends `/check` subrequests even for returning cookie holders — the built-in page never replaces a rule, it feeds one.
-- **Watching it work.** `blink report` prints a `challenge` table (tickets issued, verified, failed and pass rate by `pow`/`quiz`, plus how many `/check` requests carried a pass cookie) that is kept out of rule and verdict totals. To trace one visitor's experience: `blink report -explain 203.0.113.5 decisions.jsonl` lists their challenge stages and decisions in time order (`-explain-limit` caps rows, newest kept). Prometheus metrics add `blink_challenge_events_total{stage="issued|verified|failed"}` and `blink_challenge_cookie_passes_total{method="pow|quiz"}`.
+- **Meta-refresh challenge (no JS, no arithmetic).** Set `-challenge-default-method metarefresh` to make `/challenge` redirect visitors straight to a plain `<meta http-equiv="refresh">` page, or let them pick it via `/challenge?method=metarefresh&next=/...`. The page contains no scripts and no quiz: the browser refreshes to `/challenge/metarefresh?ticket=...` after `-challenge-meta-min-dwell` (default `4s`), and only the server verifies that `MetaMinDwell` has actually elapsed before setting a pass cookie (default lifetime `-challenge-meta-ttl`, `1h`, and adding `metarefresh` to `blink report` and `blink_challenge_cookie_passes_total`). A bot script that fetches the page and immediately requests the refresh URL gets another countdown and never a cookie; dwell is measured against the ticket's issue timestamp on the server. This is a low-friction filter for naive non-browser clients, not a proof of work — pair it with `limits` and keep hard `deny` rules above `challenge-pass`.
+- **Optional CSS probe (`-css-probe`).** With `-css-probe` on, the challenge page links `/challenge/css-probe.css` (CSP `style-src` adds `'self'` alongside the nonce; when off, `style-src` stays nonce-only and the CSS endpoint returns `404`). Serving the CSS sets a separate `HttpOnly` cookie `blink_css` (`-css-cookie-name` renames it) that refreshes on every fetch (`Cache-Control: no-store`). `match.css_load: true/false` reads it, while `blink_css` never satisfies `VerifyCookie` and a real pass cookie never satisfies `VerifyCSSCookie`. `blink_css` is a weak signal (scripts can fetch CSS too), so combine it with other conditions rather than treating it as proof.
+- **Watching it work.** `blink report` prints a `challenge` table (tickets issued, verified, failed and pass rate by `pow`/`quiz`/`metarefresh`, plus how many `/check` requests carried a pass cookie) that is kept out of rule and verdict totals. To trace one visitor's experience: `blink report -explain 203.0.113.5 decisions.jsonl` lists their challenge stages and decisions in time order (`-explain-limit` caps rows, newest kept). Prometheus metrics add `blink_challenge_events_total{stage="issued|verified|failed"}` and `blink_challenge_cookie_passes_total{method="pow|quiz|metarefresh"}`.
 
 ## Decide without starting the service
 
@@ -389,7 +431,7 @@ $ blink check -policy policy.yaml -ip 20.171.1.2 -ua "GPTBot/1.1" -path /novel/1
 verdict=deny rule=ai-training-crawlers mode=shadow
 ```
 
-`-host` tests `match.host` rules and `-pass pow` (or `-pass quiz`) simulates a visitor who already holds a valid challenge cookie, which makes testing `verified: [challenge]` and rule order a one-liner.
+`-host` tests `match.host` rules and `-pass pow|quiz|metarefresh` simulates a visitor who already holds a valid challenge cookie, which makes testing `verified: [challenge]` and rule order a one-liner. `-method` (default `GET`), `-css-load`, repeatable `-header "Name: value"` and repeatable `-query key=value` test the v0.6.0 match fields (`-path "/api/x?preview=1"` also works). When a `thresholds` policy scored the request, `check` also prints `score=N`.
 
 For pre-deploy and CI gates, `blink check -validate -policy policy.yaml` only compiles the policy (plus `-packs-dir`, `-verifiers` and the `-geoip-asn` database file if given), prints warnings and a summary line, and exits non-zero on any error. It does not need `-ip`, never queries DNS and never touches the network.
 
@@ -452,6 +494,8 @@ checks
 
 ## Test a policy change on recorded logs
 
+Replay notes and limits on newer fields: entries logged by v0.6.0+ carry `http_method` and `css_load`, so `match.method` and `match.css_load` replay accurately; pass-cookie log lines with `method` `pow`/`quiz`/`metarefresh` restore `verified: [challenge]`. `blink replay` uses each line's `ts` timestamp (`DecideAt`) to simulate `limits` buckets, and states in its `notes:` section that header/query values and pre-v0.6.0 `http_method` are absent (so `headers`/`query` conditions never match during replay, and older log lines never match `method` rules).
+
 `blink check` answers for one request; `blink replay` runs a candidate policy over your existing decision log and compares what visitors' requests actually hit then with what the candidate policy would decide on them now:
 
 ```bash
@@ -500,6 +544,7 @@ Before enforcing anything, one last check that the challenge endpoint is real: a
 - ASN matching (`match.asn`) needs a MaxMind ASN `.mmdb` file supplied via `-geoip-asn` (not bundled or auto-downloaded). Without a database, or for addresses missing from it, `asn` conditions never match; GeoIP country/city matching is not built in.
 - No server-side session database. Built-in pass cookies are self-contained HMAC tokens that the gate verifies from its keyring and cookie attributes on each `/check`. Revoking an individual cookie before its expiry (2h or 24h by default) means rotating keys (which revokes all outstanding cookies) or tightening rules; there is no per-cookie revocation list to grow in memory. Because challenge endpoints are served by the same HTTP server on `/challenge`, they are also subject to nginx/proxy timeouts and the process's normal connection limits.
 - Image and asset requests are normally left out of the check on purpose: a page pulls dozens of them and each one would cost a subrequest. Protect pages, not pixels.
+- `limits` state and `css_load` cookies are per-process memory (like the rest of the gate): multiple replicas sharing a policy each keep their own bucket counters, and a client hitting two replicas gets the bucket allowance twice. `blink_css` is a coarse browser signal, not an authentication factor.
 - Most verdicts still rest on what the request claims. Two exceptions: the connecting address is checked against `-trusted-proxies`, and `verified` checks the claim against the provider's published ranges. A crawler that sends a browser User-Agent is still treated as a browser; network checks cover the nine range-table providers (including `applebot` and `duckduckbot`) plus reverse DNS for `baiduspider` and `yandexbot`.
 
 ## Roadmap
@@ -509,8 +554,8 @@ Before enforcing anything, one last check that the challenge endpoint is real: a
 - `v0.2` — `blink report`, `enforce_ratio` rollout, SIGHUP reload, `/metrics`, policy packs, Caddy `forward_auth`, `verified` matcher on official ranges
 - `v0.3` — reverse DNS for providers without published ranges, `-any-path` with Traefik and Envoy configs, a reference challenge page
 - `v0.4` — built-in challenge page (`-challenge`) with PoW, no-JS question fallback, key rotation, two themes and cookie binding; `match.host`; benchmark suite and measured README figures; tag-triggered GitHub Releases; `report` challenge funnel and `-explain`; range-table hot reload (`-verifiers-poll`) and staleness warnings
-- `v0.5` — composable rule packs (`-packs-dir`), `blink replay` policy replay against logs, `blink check -validate` compile-only mode, Docker Compose / Kubernetes sidecar / HAProxy Lua examples (`examples/rule-packs/`, `examples/docker/`, `examples/k8s/`, `examples/haproxy/`), and `blink_decision_duration_seconds` as a histogram with fixed buckets *(current release)*
-- `v0.6` *(in development on main, not yet tagged)* — official multi-arch GHCR images with cosign signatures and SBOMs, Helm chart (`charts/blink-gate`), `match.asn` with `-geoip-asn`, `blink verifiers -update` atomic range-table refresh, Playwright real-browser E2E
+- `v0.5` — composable rule packs (`-packs-dir`), `blink replay` policy replay against logs, `blink check -validate` compile-only mode, Docker Compose / Kubernetes sidecar / HAProxy Lua examples (`examples/rule-packs/`, `examples/docker/`, `examples/k8s/`, `examples/haproxy/`), and `blink_decision_duration_seconds` as a histogram with fixed buckets
+- `v0.6` — official multi-arch GHCR images with cosign signatures and SBOMs, Helm chart (`charts/blink-gate`) and `verifiers -update`; `match.asn` with `-geoip-asn`; `match.method` / `headers` / `query` / `css_load`; `import:` built-in packs (`blink builtins`) and safe local fragments; `thresholds`/`weight` scoring and bounded `limits` leaky-bucket rate limiting; `metarefresh` no-JS auto-redirect challenge and optional `-css-probe`; OpenResty Lua connector (`integrations/openresty/blink_gate.lua`); Playwright real-browser E2E including no-JS `metarefresh` and method/query/header cases *(current release)*
 - `wink-sakura` — a theme pack for the challenge page: a few CSS variables and three images, applied over an existing challenge rather than replacing it
 
 ## Development

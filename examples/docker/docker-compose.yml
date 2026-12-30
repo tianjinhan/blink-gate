@@ -24,6 +24,7 @@ services:
       - -trusted-proxies=172.30.88.0/24
       - -challenge
       - -challenge-key-file=/run/secrets/challenge-key
+      - -css-probe
     secrets:
       - challenge-key
     volumes:

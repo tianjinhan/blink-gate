@@ -1,0 +1,7 @@
+# Common scanner probes for credentials and VCS internals.
+version: 1
+rules:
+  - name: bi-dotenv-deny
+    match:
+      path: ["^/\\.env(/|$)", "^/\\.git(/|$)", "^/\\.aws(/|$)", "^/\\.ssh(/|$)", "^/\\.hg(/|$)", "^/\\.svn(/|$)"]
+    action: deny

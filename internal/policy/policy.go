@@ -1,7 +1,9 @@
 // Package policy reads policy.yaml and works out what should happen to a request.
 //
 // Design rules:
-//   - rules are matched in written order and the first match wins, so order is priority;
+//   - by default rules are matched in written order and the first match wins;
+//     a policy that opts into `thresholds` also sums `weight` rules for requests
+//     that no explicit `action` rule caught;
 //   - within one rule, several fields are AND; within one field, several values are OR;
 //   - deciding and acting are separate: Decide returns a verdict, the server applies
 //     it according to the mode.
@@ -13,11 +15,15 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/netip"
+	"net/textproto"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"sync/atomic"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/tianjinhan/blink-gate/internal/rdns"
 	"github.com/tianjinhan/blink-gate/internal/verify"
@@ -27,12 +33,9 @@ import (
 type Action string
 
 const (
-	// ActionAllow lets the request through.
-	ActionAllow Action = "allow"
-	// ActionChallenge sends the visitor to a human-verification page.
+	ActionAllow     Action = "allow"
 	ActionChallenge Action = "challenge"
-	// ActionDeny refuses the request; it never reaches the site.
-	ActionDeny Action = "deny"
+	ActionDeny      Action = "deny"
 )
 
 func (a Action) Valid() bool {
@@ -43,13 +46,10 @@ func (a Action) Valid() bool {
 	return false
 }
 
-// Mode decides whether the policy only records or actually acts.
 type Mode string
 
 const (
-	// ModeShadow records the verdict and lets everything through. Start here.
-	ModeShadow Mode = "shadow"
-	// ModeEnforce acts on the verdict: allow, challenge or deny.
+	ModeShadow  Mode = "shadow"
 	ModeEnforce Mode = "enforce"
 )
 
@@ -57,83 +57,104 @@ func (m Mode) Valid() bool { return m == ModeShadow || m == ModeEnforce }
 
 // File is the raw shape of policy.yaml, used only while parsing.
 type File struct {
-	Version      int      `yaml:"version"`
-	Default      Action   `yaml:"default"`
-	Mode         Mode     `yaml:"mode"`
-	EnforceRatio *float64 `yaml:"enforce_ratio"`
-	Rules        []Rule   `yaml:"rules"`
+	Version      int         `yaml:"version"`
+	Default      Action      `yaml:"default"`
+	Mode         Mode        `yaml:"mode"`
+	EnforceRatio *float64    `yaml:"enforce_ratio"`
+	Thresholds   *Thresholds `yaml:"thresholds"`
+	Limits       *Limits     `yaml:"limits"`
+	Rules        []Rule      `yaml:"rules"`
 }
 
-// Rule is one policy rule.
+type Thresholds struct {
+	Challenge int `yaml:"challenge"`
+	Deny      int `yaml:"deny"`
+}
+
 type Rule struct {
 	Name   string `yaml:"name"`
 	Action Action `yaml:"action"`
-	Note   string `yaml:"note"`
-	Match  Match  `yaml:"match"`
+	Weight *int   `yaml:"weight,omitempty"`
+	Import string `yaml:"import,omitempty"`
+	Note   string `yaml:"note,omitempty"`
+	Match  Match  `yaml:"match,omitempty"`
 }
 
-// Match describes which requests a rule applies to. An empty field means "no
-// restriction".
 type Match struct {
-	UA       []string `yaml:"ua"`
-	IP       []string `yaml:"ip"`
-	ASN      []int    `yaml:"asn"`
-	Path     []string `yaml:"path"`
-	Host     []string `yaml:"host"`
-	Verified []string `yaml:"verified"`
+	UA       []string            `yaml:"ua,omitempty"`
+	IP       []string            `yaml:"ip,omitempty"`
+	ASN      []int               `yaml:"asn,omitempty"`
+	Path     []string            `yaml:"path,omitempty"`
+	Host     []string            `yaml:"host,omitempty"`
+	Method   []string            `yaml:"method,omitempty"`
+	Headers  map[string][]string `yaml:"headers,omitempty"`
+	Query    map[string][]string `yaml:"query,omitempty"`
+	CSSLoad  *bool               `yaml:"css_load,omitempty"`
+	Verified []string            `yaml:"verified,omitempty"`
+}
+
+func matchIsEmpty(m Match) bool {
+	return len(m.UA) == 0 && len(m.IP) == 0 && len(m.ASN) == 0 &&
+		len(m.Path) == 0 && len(m.Host) == 0 && len(m.Method) == 0 &&
+		len(m.Headers) == 0 && len(m.Query) == 0 && m.CSSLoad == nil &&
+		len(m.Verified) == 0
+}
+
+type headerCond struct {
+	keyLower string
+	res      []*regexp.Regexp
+}
+
+type queryCond struct {
+	key string
+	res []*regexp.Regexp
 }
 
 type compiledRule struct {
 	name     string
 	action   Action
+	weight   int
+	isWeight bool
 	note     string
 	uas      []*regexp.Regexp
 	paths    []*regexp.Regexp
 	hosts    []*regexp.Regexp
+	methods  []string
+	headers  []headerCond
+	queries  []queryCond
+	cssLoad  *bool
 	ips      []netip.Prefix
 	asns     []int
 	verified []string
 }
 
-// ASNLookup answers the autonomous system number of an address, or 0 when the
-// address is not covered. Implementations must be fast and safe for concurrent
-// use; Policy calls it on the decision path.
 type ASNLookup interface {
 	Lookup(netip.Addr) int
 }
 
-// Policy is a compiled policy, safe to read concurrently.
 type Policy struct {
-	// verifiers holds the official range table used by `verified` conditions.
-	// It is an atomic pointer so a background refresh can swap the snapshot
-	// while requests are being decided.
-	verifiers atomic.Pointer[verify.Set]
-	// rdns, when set, serves DNS-verified providers from a TTL cache.
-	rdns RDNSVerifier
-	// asn, when set, answers `asn` conditions from a local ASN database.
-	asn     ASNLookup
-	Version int
-	Default Action
-	Mode    Mode
-	// EnforceRatio is the share of visitors whose verdict is actually applied
-	// in enforce mode. 1 means everyone; 0 means nobody (a second shadow).
+	verifiers    atomic.Pointer[verify.Set]
+	rdns         RDNSVerifier
+	asn          ASNLookup
+	limiter      *rateLimiter
+	thresholds   *Thresholds
+	scoring      bool
+	hasHeaderMap bool
+	hasLimits    bool
+
+	Version      int
+	Default      Action
+	Mode         Mode
 	EnforceRatio float64
 	Rules        []*compiledRule
 	warnings     []string
-	// hash is the SHA-256 of the policy file, so every decision can be tied to
-	// the exact document that produced it.
-	hash string
+	importCount  int
+	hash         string
 }
 
-// UseVerifiers replaces the official range table used by `verified`
-// conditions, for deployments that refresh the data on their own schedule.
 func (p *Policy) UseVerifiers(s *verify.Set) { p.verifiers.Store(s) }
+func (p *Policy) Verifiers() *verify.Set     { return p.verifiers.Load() }
 
-// Verifiers returns the range table in force.
-func (p *Policy) Verifiers() *verify.Set { return p.verifiers.Load() }
-
-// UsesVerifiedProvider reports whether any compiled rule references a given
-// provider name in its verified list (including "challenge").
 func (p *Policy) UsesVerifiedProvider(name string) bool {
 	if p == nil {
 		return false
@@ -148,11 +169,6 @@ func (p *Policy) UsesVerifiedProvider(name string) bool {
 	return false
 }
 
-// MissingRangeProviders lists, sorted, the range-table providers referenced by
-// the policy's `verified` conditions that s does not carry. Reverse-DNS
-// providers and the built-in challenge pass do not live in the range table, so
-// they are never reported. Callers that swap range tables without recompiling
-// the policy use this to refuse a table that would silently break a rule.
 func (p *Policy) MissingRangeProviders(s *verify.Set) []string {
 	if p == nil {
 		return nil
@@ -174,27 +190,15 @@ func (p *Policy) MissingRangeProviders(s *verify.Set) []string {
 	return missing
 }
 
-// RDNSVerifier answers whether an address belongs to a DNS-verified provider.
-// Implementations must answer from memory (a cache), never block on DNS.
 type RDNSVerifier interface {
 	Contains(provider string, addr netip.Addr) bool
 }
 
-// UseRDNS sets the reverse-DNS cache used by `verified` conditions for
-// providers that publish no range file.
 func (p *Policy) UseRDNS(v RDNSVerifier) { p.rdns = v }
+func (p *Policy) RDNS() RDNSVerifier     { return p.rdns }
+func (p *Policy) UseASN(l ASNLookup)     { p.asn = l }
+func (p *Policy) ASN() ASNLookup         { return p.asn }
 
-// RDNS returns the reverse-DNS verifier in force, if any.
-func (p *Policy) RDNS() RDNSVerifier { return p.rdns }
-
-// UseASN sets the ASN lookup used by `match.asn` conditions. Without one, rules
-// with an `asn` condition never match (rather than ignoring the condition).
-func (p *Policy) UseASN(l ASNLookup) { p.asn = l }
-
-// ASN returns the ASN lookup in force, if any.
-func (p *Policy) ASN() ASNLookup { return p.asn }
-
-// UsesASN reports whether any rule in the policy has an `asn` condition.
 func (p *Policy) UsesASN() bool {
 	for _, cr := range p.Rules {
 		if len(cr.asns) > 0 {
@@ -204,8 +208,43 @@ func (p *Policy) UsesASN() bool {
 	return false
 }
 
-// RDNSProviders returns the DNS-verified providers referenced by `verified`
-// rules in this policy, sorted and deduplicated.
+func (p *Policy) UsesCSSLoad() bool {
+	for _, cr := range p.Rules {
+		if cr.cssLoad != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Policy) UsesMethod() bool {
+	for _, cr := range p.Rules {
+		if len(cr.methods) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Policy) UsesHeadersOrQuery() bool {
+	for _, cr := range p.Rules {
+		if len(cr.headers) > 0 || len(cr.queries) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Policy) HasLimits() bool      { return p != nil && p.hasLimits }
+func (p *Policy) ScoringEnabled() bool { return p != nil && p.scoring }
+
+func (p *Policy) ImportsResolved() int {
+	if p == nil {
+		return 0
+	}
+	return p.importCount
+}
+
 func (p *Policy) RDNSProviders() []string {
 	seen := map[string]bool{}
 	for _, r := range p.Rules {
@@ -223,15 +262,9 @@ func (p *Policy) RDNSProviders() []string {
 	return names
 }
 
-// Warnings returns the non-fatal problems found while loading (duplicates,
-// ignored fields and so on).
 func (p *Policy) Warnings() []string { return p.warnings }
+func (p *Policy) Hash() string       { return p.hash }
 
-// Hash returns the full SHA-256 of the policy document, hex encoded.
-func (p *Policy) Hash() string { return p.hash }
-
-// ShortHash returns the first 12 hex characters of Hash, the form that goes
-// into the decision log and the X-Blink-Policy header.
 func (p *Policy) ShortHash() string {
 	if len(p.hash) <= 12 {
 		return p.hash
@@ -239,11 +272,6 @@ func (p *Policy) ShortHash() string {
 	return p.hash[:12]
 }
 
-// Samples reports whether this visitor falls inside the enforced fraction.
-//
-// The choice depends on the address alone, not on the request or on the policy
-// contents: one visitor is not challenged on one page and let through on the
-// next, and editing a rule does not reshuffle who is in the sample.
 func (p *Policy) Samples(addr netip.Addr) bool {
 	if p.EnforceRatio <= 0 {
 		return false
@@ -252,27 +280,21 @@ func (p *Policy) Samples(addr netip.Addr) bool {
 		return true
 	}
 	if !addr.IsValid() {
-		// An address we cannot see is never enforced: sampling is the cautious
-		// half of enforcement.
 		return false
 	}
 	sum := sha256.Sum256([]byte("blink.sample.v1/" + addr.String()))
-	h := binary.BigEndian.Uint64(sum[:8]) >> 11 // 53 bits, exact in a float64
+	h := binary.BigEndian.Uint64(sum[:8]) >> 11
 	return float64(h)/float64(uint64(1)<<53) < p.EnforceRatio
 }
 
-// Store holds the policy in force, so a reload can replace it while requests
-// are being served. The policy itself is immutable, so reads need no lock.
 type Store struct{ v atomic.Pointer[Policy] }
 
-// NewStore wraps a policy for swapping.
 func NewStore(p *Policy) *Store {
 	s := &Store{}
 	s.v.Store(p)
 	return s
 }
 
-// Get returns the policy currently in force.
 func (s *Store) Get() *Policy {
 	if s == nil {
 		return nil
@@ -280,54 +302,112 @@ func (s *Store) Get() *Policy {
 	return s.v.Load()
 }
 
-// Set replaces the policy in force. Requests already in flight keep the policy
-// they started with.
 func (s *Store) Set(p *Policy) { s.v.Store(p) }
 
-// Load reads a policy from a file.
 func Load(path string) (*Policy, error) {
 	return LoadWith(path, verify.Default())
 }
 
-// LoadWith compiles a policy against a specific range table, so a deployment
-// that brings its own table can use providers the bundled snapshot does not
-// carry.
 func LoadWith(path string, set *verify.Set) (*Policy, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("reading policy file %s: %w", path, err)
 	}
-	p, err := ParseWith(data, set)
+	originDir, realPath, rootDir := resolveBaseDirs(path)
+	p, err := parseFileData(data, realPath, originDir, rootDir, true, set)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return p, nil
 }
 
-// Parse compiles policy content against the bundled range table.
+func resolveBaseDirs(path string) (originDir, realPath, rootDir string) {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		absPath = path
+	}
+	originDir = filepath.Dir(absPath)
+	rootDir = originDir
+	realPath = absPath
+	if rp, err := filepath.EvalSymlinks(absPath); err == nil {
+		realPath = rp
+		originDir = filepath.Dir(rp)
+		rootDir = filepath.Dir(rp)
+	}
+	return originDir, realPath, rootDir
+}
+
 func Parse(data []byte) (*Policy, error) {
 	return ParseWith(data, verify.Default())
 }
 
-// ParseWith compiles policy content. Unknown fields are an error, so a
-// misspelled key cannot be ignored silently; the same goes for a `verified`
-// provider that the range table does not carry.
 func ParseWith(data []byte, verifiers *verify.Set) (*Policy, error) {
+	return parseFileData(data, "<memory>", "", "", false, verifiers)
+}
+
+func parseFileData(data []byte, originLabel, originDir, rootDir string, allowLocal bool, verifiers *verify.Set) (*Policy, error) {
 	f, err := decodeStrict(data)
 	if err != nil {
 		return nil, err
 	}
+	hashBytes := data
+	importCount := 0
+	if hasImportRule(f.Rules) {
+		if err := checkDirectDuplicates(f.Rules); err != nil {
+			return nil, err
+		}
+		ctx := newImportContext(rootDir)
+		expanded, err := resolveImports(f.Rules, originDir, originLabel, ctx, allowLocal)
+		if err != nil {
+			return nil, err
+		}
+		f.Rules = expanded
+		importCount = ctx.count
+		hb, err := yaml.Marshal(f)
+		if err != nil {
+			return nil, fmt.Errorf("hashing resolved policy: %w", err)
+		}
+		hashBytes = hb
+	}
+	p, err := compileFile(f, hashBytes, verifiers)
+	if err != nil {
+		return nil, err
+	}
+	p.importCount = importCount
+	return p, nil
+}
 
+func checkDirectDuplicates(rules []Rule) error {
+	seen := map[string]bool{}
+	for _, r := range rules {
+		if r.Import != "" {
+			continue
+		}
+		if r.Name != "" {
+			if seen[r.Name] {
+				return fmt.Errorf("policy repeats rule name %q", r.Name)
+			}
+			seen[r.Name] = true
+		}
+	}
+	return nil
+}
+
+func hasImportRule(rules []Rule) bool {
+	for _, r := range rules {
+		if strings.TrimSpace(r.Import) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func compileFile(f File, hashBytes []byte, verifiers *verify.Set) (*Policy, error) {
 	if f.Version != 1 {
 		return nil, fmt.Errorf("version must be 1, got %d", f.Version)
 	}
-
-	sum := sha256.Sum256(data)
-	p := &Policy{
-		Version: f.Version,
-		Rules:   make([]*compiledRule, 0, len(f.Rules)),
-		hash:    hex.EncodeToString(sum[:]),
-	}
+	sum := sha256.Sum256(hashBytes)
+	p := &Policy{Version: f.Version, Rules: make([]*compiledRule, 0, len(f.Rules)), hash: hex.EncodeToString(sum[:])}
 	p.verifiers.Store(verifiers)
 
 	switch {
@@ -350,9 +430,6 @@ func ParseWith(data []byte, verifiers *verify.Set) (*Policy, error) {
 		p.Mode = f.Mode
 	}
 
-	// enforce_ratio defaults to 1: when you say enforce, everyone is enforced.
-	// It is a pointer so that an explicit 0 (a dry run) is not mistaken for
-	// "not set".
 	p.EnforceRatio = 1
 	if f.EnforceRatio != nil {
 		if *f.EnforceRatio < 0 || *f.EnforceRatio > 1 {
@@ -360,14 +437,40 @@ func ParseWith(data []byte, verifiers *verify.Set) (*Policy, error) {
 		}
 		p.EnforceRatio = *f.EnforceRatio
 		if p.Mode == ModeShadow {
-			p.warnings = append(p.warnings,
-				fmt.Sprintf("enforce_ratio %v has no effect in shadow mode", *f.EnforceRatio))
+			p.warnings = append(p.warnings, fmt.Sprintf("enforce_ratio %v has no effect in shadow mode", *f.EnforceRatio))
 		}
+	}
+
+	if f.Thresholds != nil {
+		t := *f.Thresholds
+		if t.Challenge < 0 || t.Deny < 0 {
+			return nil, fmt.Errorf("thresholds values must be positive integers (challenge=%d, deny=%d)", t.Challenge, t.Deny)
+		}
+		if t.Challenge == 0 && t.Deny == 0 {
+			return nil, fmt.Errorf("thresholds must set challenge or deny (both omitted)")
+		}
+		if t.Challenge > 0 && t.Deny > 0 && t.Deny <= t.Challenge {
+			return nil, fmt.Errorf("thresholds.deny (%d) must be greater than thresholds.challenge (%d)", t.Deny, t.Challenge)
+		}
+		p.thresholds = &t
+		p.scoring = true
+	}
+
+	if f.Limits != nil {
+		rl, err := compileLimits(f.Limits)
+		if err != nil {
+			return nil, err
+		}
+		p.limiter = rl
+		p.hasLimits = true
 	}
 
 	seen := make(map[string]bool, len(f.Rules))
 	for i, r := range f.Rules {
 		idx := i + 1
+		if strings.TrimSpace(r.Import) != "" {
+			return nil, fmt.Errorf("internal error: unresolved import entry %q", r.Import)
+		}
 		if strings.TrimSpace(r.Name) == "" {
 			return nil, fmt.Errorf("rule %d has no name", idx)
 		}
@@ -376,47 +479,29 @@ func ParseWith(data []byte, verifiers *verify.Set) (*Policy, error) {
 		}
 		seen[r.Name] = true
 
-		if !r.Action.Valid() {
+		cr := &compiledRule{name: r.Name, note: r.Note}
+		switch {
+		case r.Weight != nil && r.Action != "":
+			return nil, fmt.Errorf("rule %q sets both action and weight; choose either a direct verdict or a score weight", r.Name)
+		case r.Weight != nil && p.thresholds == nil:
+			return nil, fmt.Errorf("rule %q sets weight but top-level thresholds is not configured", r.Name)
+		case r.Weight != nil:
+			cr.isWeight = true
+			cr.weight = *r.Weight
+		case r.Action == "" && p.thresholds != nil:
+			return nil, fmt.Errorf("rule %q needs either action or weight because thresholds is set", r.Name)
+		case !r.Action.Valid():
 			return nil, fmt.Errorf("rule %q has an invalid action: %q (want allow/challenge/deny)", r.Name, r.Action)
+		default:
+			cr.action = r.Action
 		}
-		if len(r.Match.UA) == 0 && len(r.Match.IP) == 0 && len(r.Match.ASN) == 0 &&
-			len(r.Match.Path) == 0 && len(r.Match.Host) == 0 && len(r.Match.Verified) == 0 {
+
+		if matchIsEmpty(r.Match) {
 			return nil, fmt.Errorf("rule %q has no match condition, so it would catch every request", r.Name)
 		}
-
-		cr := &compiledRule{name: r.Name, action: r.Action, note: r.Note}
-
-		for _, expr := range r.Match.UA {
-			// UA matching is case-insensitive by default, so the difference
-			// between "gptbot" and "GPTBot" cannot bite.
-			re, err := regexp.Compile("(?i)" + expr)
-			if err != nil {
-				return nil, fmt.Errorf("rule %q has an invalid ua regex %q: %w", r.Name, expr, err)
-			}
-			cr.uas = append(cr.uas, re)
+		if err := cr.compileMatch(r.Name, r.Match); err != nil {
+			return nil, err
 		}
-		for _, expr := range r.Match.Path {
-			re, err := regexp.Compile(expr)
-			if err != nil {
-				return nil, fmt.Errorf("rule %q has an invalid path regex %q: %w", r.Name, expr, err)
-			}
-			cr.paths = append(cr.paths, re)
-		}
-		for _, expr := range r.Match.Host {
-			re, err := regexp.Compile("(?i)" + expr)
-			if err != nil {
-				return nil, fmt.Errorf("rule %q has an invalid host regex %q: %w", r.Name, expr, err)
-			}
-			cr.hosts = append(cr.hosts, re)
-		}
-		for _, cidr := range r.Match.IP {
-			pfx, err := parsePrefix(cidr)
-			if err != nil {
-				return nil, fmt.Errorf("rule %q has an invalid ip %q: %w", r.Name, cidr, err)
-			}
-			cr.ips = append(cr.ips, pfx)
-		}
-
 		for _, name := range r.Match.Verified {
 			provider := strings.ToLower(strings.TrimSpace(name))
 			if provider == "" {
@@ -432,25 +517,155 @@ func ParseWith(data []byte, verifiers *verify.Set) (*Policy, error) {
 			}
 			cr.verified = append(cr.verified, provider)
 		}
-
-		seenASN := make(map[int]bool, len(r.Match.ASN))
-		for _, a := range r.Match.ASN {
-			if a <= 0 || uint64(a) > 4294967295 {
-				return nil, fmt.Errorf("rule %q has an invalid asn %d (want 1..4294967295)", r.Name, a)
-			}
-			if !seenASN[a] {
-				seenASN[a] = true
-				cr.asns = append(cr.asns, a)
-			}
+		if len(cr.headers) > 0 {
+			p.hasHeaderMap = true
 		}
-
 		p.Rules = append(p.Rules, cr)
 	}
-
 	return p, nil
 }
 
-// parsePrefix accepts "1.2.3.4", "1.2.3.4/24" and "2001:db8::1".
+func (cr *compiledRule) compileMatch(ruleName string, m Match) error {
+	for _, expr := range m.UA {
+		re, err := regexp.Compile("(?i)" + expr)
+		if err != nil {
+			return fmt.Errorf("rule %q has an invalid ua regex %q: %w", ruleName, expr, err)
+		}
+		cr.uas = append(cr.uas, re)
+	}
+	for _, expr := range m.Path {
+		re, err := regexp.Compile(expr)
+		if err != nil {
+			return fmt.Errorf("rule %q has an invalid path regex %q: %w", ruleName, expr, err)
+		}
+		cr.paths = append(cr.paths, re)
+	}
+	for _, expr := range m.Host {
+		re, err := regexp.Compile("(?i)" + expr)
+		if err != nil {
+			return fmt.Errorf("rule %q has an invalid host regex %q: %w", ruleName, expr, err)
+		}
+		cr.hosts = append(cr.hosts, re)
+	}
+	for _, cidr := range m.IP {
+		pfx, err := parsePrefix(cidr)
+		if err != nil {
+			return fmt.Errorf("rule %q has an invalid ip %q: %w", ruleName, cidr, err)
+		}
+		cr.ips = append(cr.ips, pfx)
+	}
+	for _, mth := range m.Method {
+		v := strings.ToUpper(strings.TrimSpace(mth))
+		if !validToken(v) || len(v) > 64 {
+			return fmt.Errorf("rule %q has an invalid HTTP method %q", ruleName, mth)
+		}
+		if !containsString(cr.methods, v) {
+			cr.methods = append(cr.methods, v)
+		}
+	}
+
+	headerKeys := make([]string, 0, len(m.Headers))
+	for k := range m.Headers {
+		headerKeys = append(headerKeys, k)
+	}
+	sort.Strings(headerKeys)
+	seenHeader := make(map[string]bool, len(headerKeys))
+	for _, k := range headerKeys {
+		kc := canonicalHeader(k)
+		if kc == "" {
+			return fmt.Errorf("rule %q has an invalid HTTP header name %q", ruleName, k)
+		}
+		if seenHeader[kc] {
+			return fmt.Errorf("rule %q lists header %q twice under different capitalisations", ruleName, kc)
+		}
+		seenHeader[kc] = true
+		pats := m.Headers[k]
+		if len(pats) == 0 {
+			return fmt.Errorf("rule %q header %q has an empty regex list", ruleName, kc)
+		}
+		res, err := compileListRegex(pats)
+		if err != nil {
+			return fmt.Errorf("rule %q header %q: %w", ruleName, kc, err)
+		}
+		cr.headers = append(cr.headers, headerCond{keyLower: strings.ToLower(kc), res: res})
+	}
+
+	queryKeys := make([]string, 0, len(m.Query))
+	for k := range m.Query {
+		queryKeys = append(queryKeys, k)
+	}
+	sort.Strings(queryKeys)
+	for _, k := range queryKeys {
+		if k == "" || len(k) > 128 || strings.ContainsAny(k, "=&\r\n\x00") {
+			return fmt.Errorf("rule %q has an invalid query parameter name %q", ruleName, k)
+		}
+		pats := m.Query[k]
+		if len(pats) == 0 {
+			return fmt.Errorf("rule %q query parameter %q has an empty regex list", ruleName, k)
+		}
+		res, err := compileListRegex(pats)
+		if err != nil {
+			return fmt.Errorf("rule %q query parameter %q: %w", ruleName, k, err)
+		}
+		cr.queries = append(cr.queries, queryCond{key: k, res: res})
+	}
+
+	if m.CSSLoad != nil {
+		v := *m.CSSLoad
+		cr.cssLoad = &v
+	}
+
+	seenASN := make(map[int]bool, len(m.ASN))
+	for _, a := range m.ASN {
+		if a <= 0 || uint64(a) > 4294967295 {
+			return fmt.Errorf("rule %q has an invalid asn %d (want 1..4294967295)", ruleName, a)
+		}
+		if !seenASN[a] {
+			seenASN[a] = true
+			cr.asns = append(cr.asns, a)
+		}
+	}
+	return nil
+}
+
+func compileListRegex(pats []string) ([]*regexp.Regexp, error) {
+	out := make([]*regexp.Regexp, 0, len(pats))
+	for _, expr := range pats {
+		re, err := regexp.Compile(expr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid regex %q: %w", expr, err)
+		}
+		out = append(out, re)
+	}
+	return out, nil
+}
+
+func canonicalHeader(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || !validToken(s) {
+		return ""
+	}
+	return textproto.CanonicalMIMEHeaderKey(s)
+}
+
+func validToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+			continue
+		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func parsePrefix(s string) (netip.Prefix, error) {
 	s = strings.TrimSpace(s)
 	if strings.Contains(s, "/") {

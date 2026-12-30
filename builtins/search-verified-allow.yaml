@@ -1,0 +1,12 @@
+# Verified search crawlers by official range table or forward-confirmed reverse DNS,
+# never by User-Agent alone.
+version: 1
+rules:
+  - name: bi-verified-search-ranges
+    match:
+      verified: ["googlebot", "bingbot", "duckduckbot"]
+    action: allow
+  - name: bi-verified-search-rdns
+    match:
+      verified: ["baiduspider", "yandexbot"]
+    action: allow

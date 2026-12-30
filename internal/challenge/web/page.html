@@ -6,7 +6,8 @@
 <meta name="robots" content="noindex, nofollow">
 <title>{{.S.Title}}</title>
 <style nonce="{{.Nonce}}">{{.CSS}}</style>
-</head>
+{{if .CSSProbe}}<link rel="stylesheet" href="/challenge/css-probe.css" nonce="{{.Nonce}}">
+{{end}}</head>
 <body>
 <main class="card">
   {{if .ShowMascot}}<img class="mascot" src="{{.Mascot}}" alt="" width="84" height="84">{{end}}

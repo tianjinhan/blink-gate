@@ -18,7 +18,7 @@ type ticketData struct {
 	kid     string
 	iat     int64
 	exp     int64
-	mode    string // "pow" or "quiz"
+	mode    string // "pow", "quiz" or "metarefresh"
 	bits    int
 	seed    []byte // 16 random bytes
 	seedStr string // raw base64url of seed, as written in the token
@@ -105,7 +105,7 @@ func (h *Handler) parseTicket(raw string, ip netip.Addr, now time.Time) (ticketD
 		return ticketData{}, "expired"
 	}
 	mode := parts[4]
-	if mode != "pow" && mode != "quiz" {
+	if !validTicketMode(mode) {
 		return ticketData{}, "malformed"
 	}
 	return ticketData{
@@ -140,12 +140,23 @@ func (h *Handler) cookieBindString(ip netip.Addr, ua string) string {
 func (h *Handler) issueCookie(ip netip.Addr, ua, method string, now time.Time) (value string, maxAge int, err error) {
 	kid := h.cfg.Keys.SigningID()
 	ttl := h.cfg.CookieTTL
-	if method == "quiz" && h.cfg.QuizCookieTTL > 0 {
-		ttl = h.cfg.QuizCookieTTL
+	switch method {
+	case "quiz":
+		if h.cfg.QuizCookieTTL > 0 {
+			ttl = h.cfg.QuizCookieTTL
+		}
+	case "metarefresh":
+		if h.cfg.MetaCookieTTL > 0 {
+			ttl = h.cfg.MetaCookieTTL
+		}
+	case "css":
+		if h.cfg.CSSCookieTTL > 0 {
+			ttl = h.cfg.CSSCookieTTL
+		}
 	}
 	exp := now.Add(ttl).Unix()
 	expStr := strconv.FormatInt(exp, 10)
-	msg := strings.Join([]string{"blink-cookie-v1", kid, expStr, method, h.cookieBindString(ip, ua)}, "|")
+	msg := cookieMACInput(kid, expStr, method, h.cookieBindString(ip, ua))
 	mac, ok := h.cfg.Keys.mac(kid, []byte(msg))
 	if !ok {
 		return "", 0, fmt.Errorf("signing key %q not found", kid)
@@ -153,13 +164,31 @@ func (h *Handler) issueCookie(ip netip.Addr, ua, method string, now time.Time) (
 	return strings.Join([]string{"c1", b64([]byte(kid)), expStr, method, b64(mac)}, "."), int(ttl.Seconds()), nil
 }
 
+func cookieMACInput(kid, expStr, method, bind string) string {
+	return strings.Join([]string{"blink-cookie-v1", kid, expStr, method, bind}, "|")
+}
+
 // VerifyCookie reports whether the request carries a valid challenge cookie.
-// The method returned is "pow" or "quiz" for logging.
+// The method returned is "pow", "quiz" or "metarefresh" for logging.
 func (h *Handler) VerifyCookie(r *http.Request, ip netip.Addr, ua string) (string, bool) {
 	return h.verifyCookieAt(r, ip, ua, time.Now())
 }
 
+func validTicketMode(mode string) bool {
+	return mode == "pow" || mode == "quiz" || mode == "metarefresh"
+}
+
+// validPassMethod lists methods that may satisfy `verified: [challenge]`.
+// The CSS-probe cookie ("css") is deliberately NOT a pass method.
+func validPassMethod(method string) bool {
+	return method == "pow" || method == "quiz" || method == "metarefresh"
+}
+
 func (h *Handler) verifyCookieValue(val string, ip netip.Addr, ua string, now time.Time) (string, bool) {
+	return h.verifyCookieMethod(val, ip, ua, now, validPassMethod)
+}
+
+func (h *Handler) verifyCookieMethod(val string, ip netip.Addr, ua string, now time.Time, okMethod func(string) bool) (string, bool) {
 	parts := strings.Split(val, ".")
 	if len(parts) != 5 || parts[0] != "c1" {
 		return "", false
@@ -174,14 +203,14 @@ func (h *Handler) verifyCookieValue(val string, ip netip.Addr, ua string, now ti
 		return "", false
 	}
 	method := parts[3]
-	if method != "pow" && method != "quiz" {
+	if !okMethod(method) {
 		return "", false
 	}
 	macGiven, err := base64.RawURLEncoding.DecodeString(parts[4])
 	if err != nil {
 		return "", false
 	}
-	msg := strings.Join([]string{"blink-cookie-v1", kid, parts[2], method, h.cookieBindString(ip, ua)}, "|")
+	msg := cookieMACInput(kid, parts[2], method, h.cookieBindString(ip, ua))
 	want, ok := h.cfg.Keys.mac(kid, []byte(msg))
 	if !ok || !hmac.Equal(want, macGiven) {
 		return "", false

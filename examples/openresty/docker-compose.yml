@@ -1,0 +1,68 @@
+name: blink-gate-openresty-demo
+
+services:
+  policy-check:
+    build:
+      context: ../..
+      dockerfile: examples/docker/Dockerfile
+    image: blink-gate:local
+    command: ["check", "-validate", "-policy", "/etc/blink/policy.yaml"]
+    volumes:
+      - ./policy.yaml:/etc/blink/policy.yaml:ro
+    restart: "no"
+
+  blink:
+    image: blink-gate:local
+    depends_on:
+      policy-check:
+        condition: service_completed_successfully
+    command:
+      - serve
+      - -listen=0.0.0.0:9100
+      - -policy=/etc/blink/policy.yaml
+      - -log=-
+      - -trusted-proxies=172.30.89.0/24
+      - -challenge
+      - -challenge-key-file=/run/secrets/challenge-key
+      - -css-probe
+    secrets:
+      - challenge-key
+    volumes:
+      - ./policy.yaml:/etc/blink/policy.yaml:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      demo:
+        ipv4_address: 172.30.89.10
+    restart: unless-stopped
+
+  openresty:
+    image: openresty/openresty:1.27.1.2-alpine
+    depends_on:
+      blink:
+        condition: service_started
+    ports:
+      - "8081:80"
+    volumes:
+      - ./nginx.conf:/usr/local/openresty/nginx/conf/nginx.conf:ro
+      - ../../integrations/openresty:/opt/blink:ro
+      - ./html:/usr/share/nginx/html:ro
+    networks:
+      demo:
+        ipv4_address: 172.30.89.20
+    restart: unless-stopped
+
+networks:
+  demo:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.89.0/24
+
+secrets:
+  challenge-key:
+    file: ./secrets/challenge-key

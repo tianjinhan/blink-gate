@@ -11,7 +11,7 @@ mode: shadow
 enforce_ratio: 1            # share of addresses the verdict is applied to
 rules:
   - name: <unique rule name, required>
-    action: allow | challenge | deny
+    action: allow | challenge | deny  # OR use weight: <int> with top-level thresholds (§2.4)
     note: <optional, copied into the log>
     match:
       ua:       [<regex>, ...]
@@ -19,7 +19,14 @@ rules:
       asn:      [<number>, ...]        # autonomous system numbers, requires -geoip-asn (§4)
       path:     [<regex>, ...]
       host:     [<regex>, ...]         # hostname (port, trailing dot stripped), see §4
+      method:   [<HTTP method>, ...]   # e.g. POST, PUT — case-insensitive in policy (§4)
+      headers:  {<header name>: [<regex>, ...], ...}
+      query:    {<query key>: [<regex>, ...], ...}
+      css_load: true | false           # CSS-probe cookie seen, requires -css-probe (§4)
       verified: [<provider>, ...]      # official ranges, reverse DNS or "challenge", see §4
+
+  # Instead of an inline rule, pull in a built-in or local fragment (§2.3):
+  - import: builtin:keep-internet-working
 ```
 
 ## 2. Top-level fields
@@ -30,7 +37,9 @@ rules:
 | `default` | no | `allow`/`challenge`/`deny` | `challenge` | Action for requests that match no rule |
 | `mode` | no | `shadow`/`enforce` | `shadow` | Decide and log, or act on the decision |
 | `enforce_ratio` | no | `0`–`1` | `1` | In `enforce` mode, the share of addresses whose verdict is applied; the rest are decided and logged as `enforced: false`. `0` is a dry run, `0.05` a cautious rollout. See §2.1 |
-| `rules` | no | list | `[]` | See §3 |
+| `rules` | no | list | `[]` | Inline rules and/or `- import:` entries (§3, §2.3) |
+| `thresholds` | no | mapping `{challenge: <int>, deny: <int>}` | unset | Enables score mode with `weight` rules (§2.4) |
+| `limits` | no | mapping | unset | Bounded per-client request rate limit (§2.5) |
 
 The defaults are deliberately cautious: leaving `mode` out gives you `shadow` (nothing is blocked), leaving `default` out gives you `challenge` (unknown requests are not let through). A half-written file under-blocks rather than over-blocks.
 
@@ -55,19 +64,114 @@ Raise the number and reload (`systemctl reload blink`, or `kill -HUP`) rather th
 - Order is priority: base rules run first, then packs in filename order. Put local exceptions in the base file or in an earlier pack.
 - Reusing a rule `name` is allowed only when the rule definitions are identical (the duplicate is dropped); a conflicting definition is a validation error that names both files.
 - `SIGHUP` reloads the range table, then the base policy plus pack directory as one unit. `blink check -validate` and `blink replay` accept `-packs-dir` with the exact same merge semantics.
+- Pack files (and rules inside them) may use `import: builtin:<name>` only — local relative `import:` paths are accepted **only inside the base policy file** loaded from disk, never inside pack fragments or in-memory strings.
+
+### 2.3 `import:` — built-in rule packs and local fragments
+
+A rule-list entry with `import:` pulls in another fragment's `rules` and expands them **in place**, keeping their exact order relative to surrounding rules:
+
+```yaml
+rules:
+  - name: owner
+    match: { ip: ["203.0.113.10"] }
+    action: allow
+  - import: builtin:keep-internet-working
+  - import: packs/local-training-deny.yaml   # relative to the base policy file
+```
+
+An entry with `import:` must set **nothing else** (`name`, `action`, `weight`, `note` and `match` must all be omitted). Fragments on disk may contain only `version` (optional, must be `1` if present) and `rules:` — a fragment that tries to set `default`, `mode`, `enforce_ratio`, `thresholds` or `limits` is rejected, so an imported file can never flip your site out of `shadow` mode.
+
+Two kinds of import source exist:
+
+1. **`builtin:<name>`** — compiled into the binary. Works everywhere (`policy.yaml` on disk, `-packs-dir` fragments, `blink check -validate`, and in-memory policy strings). Run `blink builtins` to list names and summaries, and `blink builtins <name>` to print the exact YAML fragment so you can read (or copy) what it does before importing it.
+2. **Relative local path** — e.g. `rules/ai-deny.yaml`, relative to the directory of the **base policy file** only. Paths are rejected if they are absolute, start with `~`, `\\` or contain `:` in the first segment, end in anything other than `.yaml`/`.yml`, contain NUL bytes, or resolve (lexically or through symlinks, via `filepath.EvalSymlinks`) outside the base policy file's directory. Symlinks *within* that directory are fine. Files must be regular files of at most 1 MiB; `import` chains are limited to 16 levels and cycles are detected and rejected.
+
+Duplicate rule names across imported and inline rules follow the same rule as `-packs-dir`: an identical definition is deduplicated; a conflicting definition fails to load with an error naming both source locations.
+
+Built-in pack names (`blink builtins` is authoritative):
+
+| Name | What its rules do |
+|---|---|
+| `keep-internet-working` | `allow` for `robots.txt`, sitemaps and `/.well-known/` |
+| `search-verified-allow` | `allow` verified `googlebot`, `bingbot`, `duckduckbot` (range table) and `baiduspider`, `yandexbot` (reverse DNS) |
+| `ai-training-deny` | `deny` training-crawler User-Agents (`GPTBot`, `ClaudeBot`, `CCBot`, `Bytespider`, etc.; `OAI-SearchBot` is deliberately excluded) |
+| `ai-training-challenge` | Same training-crawler list, `challenge` instead of `deny` |
+| `ai-assistants-challenge` | `challenge` assistant/user fetchers (`ChatGPT-User`, `Claude-User`, `Perplexity-User`, etc.) |
+| `sensitive-files-deny` | `deny` paths probing `.env`, `.git`, `.aws`, `.ssh`, `.hg`, `.svn` |
+
+**Policy hash and `import`:** a policy with no `import:` keeps its exact historical hash — the SHA-256 of the raw file bytes. Once a policy uses `import:`, the hash is computed over the fully expanded YAML document (`yaml.Marshal` of the parsed file), so changing an imported fragment changes the policy hash reported in `policy` and `X-Blink-Policy` (and therefore triggers a clean reload fingerprint change on `SIGHUP`).
+
+### 2.4 `thresholds` and `weight` — optional scoring mode
+
+Without `thresholds`, blink-gate uses pure **first-match** evaluation. When top-level `thresholds` is present, evaluation works in two passes:
+
+1. **Hard `action` rules run first**, in list order. The first matching rule with an explicit `action:` wins immediately — its verdict is final and unweighted.
+2. If no `action` rule matched, blink-gate sums the `weight:` of **every** matching `weight` rule (weights are integers, positive or negative), then compares the total:
+   - `thresholds.deny > 0` and `score >= deny` → `deny` with rule name `score-deny`
+   - otherwise `thresholds.challenge > 0` and `score >= challenge` → `challenge` with rule name `score-challenge`
+   - otherwise the policy's `default` action with rule name `score-default`
+
+```yaml
+version: 1
+default: allow
+mode: shadow
+thresholds:
+  challenge: 20
+  deny: 50
+rules:
+  - name: owner
+    match: { ip: ["203.0.113.10"] }
+    action: allow            # hard allow: checked in pass 1, score never overrides it
+  - name: datacenter-asn
+    match: { asn: [16509] }
+    weight: 25
+  - name: automation-ua
+    match: { ua: ["curl", "python-requests"] }
+    weight: 15
+  - name: sensitive-page
+    match: { path: ["^/admin"] }
+    weight: 20
+```
+
+Thresholds must be non-negative integers with at least one `> 0`; when both are `> 0`, `deny` must be greater than `challenge`. A rule must set either `action` **or** `weight`, never both; `weight` without `thresholds` is a validation error, and when `thresholds` is set every non-import rule must carry one of the two. Scored responses include the `X-Blink-Score` header on `/check` and a `score` field in the decision log (and the score breakdown in `note`).
+
+### 2.5 `limits` — bounded per-client leaky bucket
+
+`limits:` adds a stateless-looking-but-bounded rate limiter on top of policy verdicts. It uses an in-memory leaky bucket per client key (refilled continuously at `rate_per_min` tokens per minute, holding up to `burst` tokens), sharded into 32 mutex-guarded maps with a hard memory cap so unauthenticated traffic cannot exhaust RAM.
+
+```yaml
+limits:
+  rate_per_min: 60        # required: tokens per minute (>= 1)
+  burst: 20               # optional, default = rate_per_min (>= 1)
+  key: ip                 # optional: ip (default) or ip_prefix (IPv4 /24, IPv6 /48)
+  action: challenge       # optional: challenge (default) or deny — never allow
+  max_entries: 65536      # optional, default 65536 (minimum 256)
+  ttl: 10m                # optional idle expiry (default 10m, >= 1s)
+  exempt_paths: ["^/robots\\.txt$"]  # optional regexes excluded from limiting
+```
+
+Semantics and guardrails:
+
+- The limiter runs **after** normal policy matching: if a rule returns `deny`, `deny` stays `deny`; otherwise when the bucket is empty the verdict is overridden by `limits.action` with rule name `rate-limit`.
+- **Never a challenge loop:** requests that already carry a valid pass cookie (`verified: [challenge]` satisfied) are exempt from `limits`, as are invalid client IPs and paths matching `exempt_paths`. Pass-cookie visitors never get trapped re-challenging on the endpoint that verifies challenges.
+- **Bounded memory:** each of the 32 shards caps its entry count. When a shard is full it first evicts expired entries, then drops the oldest sampled entry — memory use stays within `max_entries` buckets regardless of how many spoofed addresses hit the gate.
+- **Clock safety:** negative elapsed time (clock step backwards) is clamped to zero; `SIGHUP` rebuilds limiter state atomically with the rest of the policy.
+- **Offline replay:** `blink replay` simulates the limiter using each log line's `ts` timestamp (and says so in `notes:`). `blink check` does not simulate limiter state.
 
 ## 3. Rules
 
 | Field | Required | Notes |
 |---|---|---|
 | `name` | yes | Unique. It appears as `rule` in the log, so make it describe the visitor group: `ai-training-crawlers` beats `rule1` |
-| `action` | yes | `allow` / `challenge` / `deny` |
+| `action` | yes, unless `weight` or `import` is set | `allow` / `challenge` / `deny`. Mutually exclusive with `weight` |
 | `note` | no | One line, copied into the log |
-| `match` | yes | At least one condition; an empty rule is rejected, since it would swallow all traffic |
+| `match` | yes (for non-import rules) | At least one condition; an empty rule is rejected, since it would swallow all traffic |
+| `weight` | no | Integer score delta (positive or negative); requires top-level `thresholds` (§2.4) |
+| `import` | no | `builtin:<name>` or a relative fragment path; must be the only key on the entry (§2.3) |
 
 ### Matching semantics
 
-- **Between rules:** top-down, **first match wins**. Order is priority; an `allow` above a `deny` wins.
+- **Between rules:** by default top-down, **first match wins**. Order is priority; an `allow` above a `deny` wins. With `thresholds:` configured, explicit `action` rules still win first-match in pass 1, and `weight` rules accumulate in pass 2 (§2.4).
 - **Within a rule:** different fields are **AND**.
 - **Within a field:** multiple values are **OR**.
 
@@ -181,6 +285,37 @@ first request fall through to whatever rule sits below it.
 - **Try an ASN without a file.** `blink check -policy policy.yaml -asn 16509 -ip 203.0.113.1` simulates a client from ASN `16509` (`-asn` overrides `-geoip-asn`). `blink check -validate -geoip-asn /path/GeoLite2-ASN.mmdb` also validates the database file and exits non-zero if it cannot be opened.
 - **Offline replay.** `blink replay -geoip-asn <file>` evaluates `match.asn` against the given database and states this in its `notes:` section; without `-geoip-asn`, replay leaves `asn` conditions unmatched and says so in `notes:`.
 
+### `method` — HTTP request method
+
+`method: ["POST", "PUT"]` matches the HTTP method case-insensitively (values are uppercased and validated as HTTP tokens of at most 64 characters at compile time).
+
+- **Where it comes from:** `X-Original-Method` first (set by your proxy with `proxy_set_header`, which overwrites any client-supplied value — exactly like `X-Original-URI`), else `X-Forwarded-Method` from a `-trusted-proxies` peer (sent by Caddy/Traefik forward-auth), else the subrequest's own HTTP method. Because nginx `auth_request` subrequests are always `GET`, the nginx examples pass `set $blink_method $request_method;` in `location /` and `proxy_set_header X-Original-Method $blink_method;` in `/_blink` so `method` sees the real client method. The OpenResty Lua connector sets `X-Original-Method` explicitly.
+- **Missing method never matches:** during `blink replay` of older log files that predate `http_method`, `req.Method` is empty for those lines and a `method` condition never matches them (the replay report counts them as `missing http_method` and notes this in `notes:`).
+
+### `headers` — request header regexes
+
+`headers: { X-Client: ["^partner$"], User-Agent: ["Mobile"] }` matches request headers. Header names are canonicalized (`X-Client` and `x-client` are the same header; using both spellings in one rule is a validation error). Within one header key, values are OR; across different header keys, all listed keys must match (AND). Regexes are case-sensitive, like `ua` and `path`.
+
+- **Missing header never matches:** a header absent from the request never matches its condition — **not even `^$`** (an empty regex list is a compile error). This avoids the classic trap where a "only match empty header" rule silently matches every bot that omitted the header.
+- **How values arrive:** `/check` reads the incoming subrequest headers (`X-Client` etc. forwarded by nginx `auth_request`, OpenResty capture or forward-auth). For `User-Agent` prefer `match.ua` (`X-Original-UA` handling); `headers` is meant for custom client headers you forward.
+- **Privacy:** header **values are never written to the decision log**. Consequently `blink replay` cannot evaluate `headers` conditions offline — it treats them as unmatched and states this in `notes:`.
+
+### `query` — URL query parameters
+
+`query: { preview: ["^1$"], token: ["^[0-9]+$"] }` matches query parameters of the request URI (`X-Original-URI` or the request URL, sharing the exact same URI source as `match.path`). Keys and values are URL-decoded (`application/x-www-form-urlencoded` rules). Parameter names must be non-empty, at most 128 characters, and contain no `=`, `&`, CR, LF or NUL. Multiple values for the same key are OR'd, and values must be a non-empty list of regexes.
+
+- **Missing key never matches:** a query parameter absent from the URL never matches its condition (again, even a regex that could match an empty string does not match a missing key).
+- **Privacy:** query **strings are never written to the decision log** (`path` in the log has the query string stripped, as before). `blink replay` treats `query` conditions as unmatched and says so in `notes:`. `blink check` can simulate them with `-query "preview=1"` (repeatable) or a `?query` suffix on `-path`.
+
+### `css_load` — stylesheet probe signal
+
+`css_load: true` (or `false`) matches whether the visitor carries a valid `blink_css` cookie issued by blink-gate's optional CSS probe.
+
+- Requires `-css-probe` on `blink serve` (off by default). When enabled, the challenge page links `/challenge/css-probe.css`, and blink-gate serves that tiny stylesheet with `Cache-Control: no-store` plus a separate, HMAC-signed, HttpOnly cookie (`blink_css` by default, `-css-cookie-name` to rename). A browser that loads stylesheets gets the cookie; a script that fetches HTML without fetching linked CSS does not. Reloading `/challenge` refreshes the cookie.
+- **Strictly separate from pass cookies:** `blink_css` uses token method `"css"`, which is **not** accepted by `VerifyCookie` — holding `blink_css` never grants pass-cookie access, and holding a real `blink_pass` cookie does not satisfy `VerifyCSSCookie`. It is also cookie-bound (`ip` prefix by default) and refused if longer than 300 bytes.
+- **CSP change when enabled:** with `-css-probe`, `style-src` in the challenge page's CSP additionally allows `'self'` (so the same-origin stylesheet loads); when disabled, `style-src` stays strictly nonce-only, `/challenge/css-probe.css` returns `404`, and `css_load` is always `false` (so a `css_load: false` rule can match visitors without a CSS cookie, while `css_load: true` never matches).
+- **Threat model and replay:** `css_load` is a *signal*, not proof of personhood — a scripted client can fetch the CSS too. Treat it as a weight or combined factor (`css_load: true` with `method`, `path`, etc.), not as your only line of defence. In the decision log it appears as `css_load` (`true` or omitted when false). Its lifetime defaults to the main pass-cookie lifetime (`-challenge-ttl`, overridable in `challenge.Config` via `CSSCookieTTL`) and its name to `blink_css` (`-css-cookie-name` renames it; it must differ from `blink_pass`).
+
 ## 5. Actions
 
 | action | Status | Effect |
@@ -198,6 +333,7 @@ X-Blink-Verdict: allow | challenge | deny
 X-Blink-Rule:    name of the rule that matched, or "default"
 X-Blink-Mode:    shadow | enforce
 X-Blink-Policy:  first 12 hex characters of the policy file's SHA-256
+X-Blink-Score:   numeric score — present only when thresholds scoring produced the verdict
 ```
 
 ## 6. Validation
@@ -208,7 +344,8 @@ These stop the service at startup:
 2. `default`, `mode` or `action` holds an invalid value;
 3. a rule has no `name`, or two rules share one;
 4. a rule has no `match` condition;
-5. a regex or an address does not parse, or an `asn` number is outside `1..4294967295`;
+5. a regex or an address does not parse, an `asn` number is outside `1..4294967295`, `method` is not a valid HTTP token, or a header/query key or list is invalid;
+   - also rejected: `action` together with `weight`, `weight` without `thresholds`, invalid `thresholds` (`deny <= challenge` when both > 0, negative values, or both zero), a rule without `action` when `thresholds` is set, an entry with `import` that has other keys or a non-existent/conflicting import, `limits` with `rate_per_min < 1`, `burst < 1`, an unknown `key`/`action`, `max_entries < 256` or `ttl < 1s`;
 6. **an unknown field appears** (for example `defualt` instead of `default`).
 
 Item 6 is on purpose: a failed start is better than a typo that quietly disables a rule.
@@ -266,7 +403,7 @@ Note the absence of an `assets` rule. Images, CSS and JS are normally left out o
 ## 8. Versioning
 
 - `version: 1` is the only version today. If the semantics ever change, it becomes 2 and v1 files keep loading.
-- Adding fields (say `country` or `method`) is backward compatible and does not change the version.
+- Adding fields (say `country` or `weight`) is backward compatible and does not change the version.
 - `asn` going from "reserved" to "active" does not change the version either; existing files need no edits.
 
 ## 9. What lands in the decision log
@@ -282,7 +419,11 @@ One JSON object per request the gate judged.
 | `peer` | the address that actually connected; the two differ when a forwarded header was trusted |
 | `ua`, `ua_len` | the first 512 bytes of the User-Agent, and its true length |
 | `path`, `path_len` | the path without query string, its first 1024 bytes, and its true length |
-| `verdict`, `rule`, `note` | what was decided, by which rule |
+| `http_method` | the request's HTTP method (present on entries logged by v0.6.0+); older logs omit it |
+| `css_load` | `true` when the visitor's CSS-probe cookie verified (omitted when false); requires `-css-probe` |
+| `score` | the numeric score when a `thresholds` policy scored the request (omitted otherwise) |
+| `verdict`, `rule`, `note` | what was decided, by which rule (or `rate-limit`, `score-deny`, `score-challenge`, `score-default` for those overrides) |
+| `method` | the pass-cookie method (`pow`, `quiz` or `metarefresh`) on cookie-pass entries — not the HTTP method |
 | `enforced` | whether that verdict was applied to this request: `false` in shadow mode, and in enforce mode for addresses outside `enforce_ratio` |
 | `policy` | the short hash of the policy document that answered |
 | `latency_us` | time spent deciding, in microseconds |

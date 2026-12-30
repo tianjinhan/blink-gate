@@ -24,10 +24,10 @@ nginx 通过 `auth_request` 把每个页面请求发给 `GET /check`，带上访
 
 ## 安装
 
-不想编译可以直接下编译好的静态二进制：每个 [GitHub Release](https://github.com/tianjinhan/blink-gate/releases) 都挂了 Linux 的 amd64 和 arm64 产物与 `SHA256SUMS`（在 `v0.5.0` 之后打的 tag 还会附带 `darwin/arm64` 二进制和逐二进制的 SPDX SBOM）：
+不想编译可以直接下编译好的静态二进制：每个 [GitHub Release](https://github.com/tianjinhan/blink-gate/releases) 都挂了 Linux 的 amd64 和 arm64 产物与 `SHA256SUMS`（`v0.6.0` 及之后的 tag 会附带 `darwin/arm64` 二进制和逐二进制的 SPDX SBOM）：
 
 ```bash
-TAG=v0.5.0
+TAG=v0.6.0
 ARCH=amd64   # arm64 机器改成 arm64
 curl -LO "https://github.com/tianjinhan/blink-gate/releases/download/${TAG}/blink-gate-${TAG}-linux-${ARCH}"
 curl -LO "https://github.com/tianjinhan/blink-gate/releases/download/${TAG}/SHA256SUMS"
@@ -114,7 +114,46 @@ blink check -validate -policy policy.yaml -packs-dir examples/rule-packs
 - 同名规则只在定义完全一致时去重；名字相同但内容不同的规则会直接拒绝加载，并在错误里同时指出两个来源文件，绝不悄悄二选一。
 - `SIGHUP`（`systemctl reload blink`）会一起重读基础文件、片段目录和 `-verifiers` 范围表，不会因为某个片段里写了别的 `mode` 就误改运行模式。
 
-规则从上往下匹配，命中即停，顺序就是优先级。一条规则里的不同字段是「且」，同一字段里的多个值是「或」。除了 `ua`、`ip`、`path`、`verified`，还支持 `match.host` 按请求的域名匹配（如 `host: ["^docs\\.example\\.com$"]`，忽略端口和末尾根点，大小写不敏感）——一台 gate 挡多个虚拟主机站点时，可以用它给不同域名配不同松紧。完整起点见 [`examples/policy.min.yaml`](examples/policy.min.yaml)，字段逐个解释见 [`docs/policy-schema.md`](docs/policy-schema.md)。
+默认规则从上往下匹配，命中即停（配了 `thresholds:` 打分模式见下文），顺序就是优先级。一条规则里的不同字段是「且」，同一字段里的多个值是「或」。除了 `ua`、`ip`、`path`、`host`（按请求域名匹配，忽略端口和末尾根点，大小写不敏感）和 `verified`，`match` 还支持：
+
+- `match.method`：HTTP 方法，如 `["POST", "PUT"]`（大小写不敏感）。注意 nginx 的 `auth_request` 子请求方法固定是 `GET`，仓库里的 nginx 示例已经在 `location /` 用 `set $blink_method $request_method` 捕获真实方法并经 `X-Original-Method` 传给 blink；OpenResty 连接器也会直接传真实方法。
+- `match.headers` 和 `match.query`：对请求头值和 URL query 参数值做正则匹配（如 `headers: { X-Client: ["^partner$"] }`、`query: { preview: ["^1$"] }`）。**请求头的值和 query 串绝不写进决策日志**。如果请求里根本没有这个 header 或 query 键，该条件一律不匹配（哪怕正则写的是 `^$` 也不会匹配缺失键）。
+- `match.css_load`：访客是否持有有效的 CSS 探针 cookie（需开 `-css-probe`）。它和通过验证的 pass cookie 是两套完全独立的签名 token，`blink_css` 本身绝不能用来通过验证。
+
+凡是条件数据缺失（比如没挂 ASN 库、回放旧日志缺 `http_method`、header 或 query 键不存在），一律按「不匹配这条规则」处理。完整起点见 [`examples/policy.min.yaml`](examples/policy.min.yaml)，字段逐个解释见 [`docs/policy-schema.md`](docs/policy-schema.md)。
+
+**内置规则包（`import:`）与本地片段引用。** 不想把通用规则复制到每份策略里，可以用 `import` 原地引入；先用 `blink builtins` 看清内置包里到底写了什么：
+
+```bash
+blink builtins                         # 列出内置包名和用途
+blink builtins ai-training-deny        # 打印这个包完整的 YAML 内容
+```
+
+```yaml
+rules:
+  - import: builtin:keep-internet-working
+  - import: builtin:sensitive-files-deny
+  - import: rules/my-local-overrides.yaml   # 相对基础策略文件所在目录解析
+```
+
+`builtin:` 在 `-packs-dir` 片段里和内存解析策略时也能用。本地相对路径 `import` **只允许出现在从磁盘加载的基础策略文件里**：绝对路径、逃出策略目录的 `..`、指向目录外的符号链接、非 `.yaml`/`.yml` 后缀、片段里夹带 `mode`/`default` 等顶层字段、循环引用和超深嵌套（上限 16 层）都会被直接拒绝。用到 `import` 的策略哈希按展开后的完整 YAML 计算，因此改被引用的片段也会改变日志里的 `policy` 哈希。
+
+**打分模式（`thresholds` + `weight`）和限流（`limits`）。** 加上 `thresholds` 后可以把弱信号累加成分数，同时保留显式 `action` 规则的「硬判决」优先权：
+
+```yaml
+thresholds: { challenge: 20, deny: 50 }
+rules:
+  - { name: owner, match: { ip: ["203.0.113.10"] }, action: allow }  # 硬 allow 依然直接放行
+  - { name: cloud-asn, match: { asn: [16509] }, weight: 25 }
+  - { name: script-ua, match: { ua: ["curl", "python"] }, weight: 15 }
+
+limits:                              # 有界漏桶限速
+  rate_per_min: 60
+  burst: 20
+  action: challenge                  # 或 deny；命中限流时规则名固定为 "rate-limit"
+```
+
+只要命中任何一条带 `action` 的规则就立即按该规则判决（仍按顺序首命中）；没命中硬规则才把命中的 `weight` 相加，按阈值给出 `score-deny` / `score-challenge` / `score-default`（通过 `X-Blink-Score` 响应头和日志 `score` 字段输出）。`limits` 采用 32 分片加条目数硬上限的内存漏桶（`max_entries` 默认 65536，`key` 可选 `ip` 或 `ip_prefix`），支持 `exempt_paths` 豁免路径，并且**已经持有有效 pass cookie 的访客永不被 `limits` 限流**，杜绝「被限流 → 去验证 → 已验证又被限流」的死循环。
 
 字段名写错会直接启动失败，不是警告：`defualt` 拼错时宁可服务起不来，也不要这条规则悄悄没生效。
 
@@ -287,9 +326,10 @@ Traefik 和 Envoy 的接法不一样，抄配置之前先看清差在哪：
 - [`examples/docker/`](examples/docker/) — Docker Compose 跑 nginx + blink-gate：多阶段构建出 distroless 非 root 镜像，启动前先用 `blink check -validate` 把住策略关；签名密钥走 Docker secret 挂载，容器设了 `read_only: true`、`cap_drop: [ALL]`，内置挑战页在固定网桥上跑通。
 - [`examples/k8s/`](examples/k8s/) — Kubernetes 同 Pod sidecar 清单：blink-gate 只监听 Pod 回环 `127.0.0.1:9100`，旁边跑非 root 的 nginx-unprivileged；策略放 ConfigMap、密钥放 Secret，带只读根文件系统和健康探针。
 - [`examples/haproxy/`](examples/haproxy/) — HAProxy Lua 子请求：直接用 HAProxy 自带的 `core.httpclient()`（不需要 luarocks 装第三方库），把 `403` 拒掉、`401` 跳到 `/challenge`，挑战页本身反代给 blink，同时写明超时时的 fail-open / fail-closed 切换位置。
+- [`integrations/openresty/blink_gate.lua`](integrations/openresty/blink_gate.lua) 与 [`examples/openresty/`](examples/openresty/) — OpenResty（ngx_lua）连接器：用 `ngx.location.capture` 请求内部 `/check` location（不依赖任何外部 Lua 库）。相比 `auth_request` 固定发 GET 子请求，它直接传真实的 `X-Original-Method` 和带 query 的 `X-Original-URI`，所以 `match.method` 和 `match.query` 开箱即用；支持 `on_error: "pass"|"deny"` 故障策略、`challenge_url` 和 `skip_uri_patterns`。
 - [`charts/blink-gate/`](charts/blink-gate/) — Helm Chart：把 blink-gate 作为独立 Deployment + ClusterIP Service 部署，供集群内外的 nginx 或 Ingress 通过 `auth_request` 调用。默认 shadow 策略，支持 `packs` 片段、`existingSecret` 或直接给挑战密钥（绝不会在每次 upgrade 时随机换密钥）、ConfigMap 范围表配合 `-verifiers-poll` 热刷新、非 root 只读安全上下文以及可选 `NetworkPolicy`。在 GitHub Actions 手动触发 `Charts` workflow 并勾上 `publish=true` 时，会以 OCI 格式发布到 `oci://ghcr.io/tianjinhan/charts/blink-gate`（安装方式见 [Chart README](charts/blink-gate/README.md)）。CI 里跑 `helm lint`、Go 渲染断言和 `kubeconform -strict` 资源校验。
 
-示例策略和清单都由 `go test ./examples/` 编译校验并测过 `/check`、`/challenge` 的 HTTP 契约；此外 CI 里还有一套用 Playwright 真 Chromium 跑 Docker Compose 全栈的端到端测试（`e2e/` 与 `.github/workflows/e2e.yml`），覆盖普通浏览器 200 直通、`GPTBot` 403、JS PoW 自动通关并带 cookie 回跳、伪造 cookie 被拒、以及无 JS 算术问答兜底通关。K8s 清单和 HAProxy Lua 配置在 CI 中做的是静态检查与 Go handler 契约测试，未在 CI 里连真实 K8s 集群或 HAProxy 进程，部署前请按各目录 README 验证。
+示例策略和清单都由 `go test ./examples/` 编译校验并测过 `/check`、`/challenge` 的 HTTP 契约；此外 CI 的 `e2e.yml` 会同时拉起两套真实服务栈跑端到端测试：一套是 Docker Compose 的 nginx 全栈，用 Playwright 真 Chromium 测普通浏览器直通、`GPTBot` 403、JS PoW 通关回跳、伪造 cookie 被拒、无 JS 问答兜底、禁 JS `metarefresh` 自动跳转与停留时长拦截、CSS 探针隔离和 method/query/header 组合规则；另一套是真实 OpenResty 容器，检查 `nginx -t` 和 Lua 模块加载、方法/query/header 规则、内置 `import:` 规则和突发限流。K8s 清单和 HAProxy Lua 配置在 CI 中做的是静态检查与 Go handler 契约测试，未在 CI 里连真实 K8s 集群或 HAProxy 进程，部署前请按各目录 README 验证。
 
 ## 一份把圈走完的验证页
 
@@ -348,7 +388,7 @@ rules:
     action: allow
 ```
 
-可直接抄的现成文件：[`examples/policy-builtin-challenge.yaml`](examples/policy-builtin-challenge.yaml)（示例策略）和 [`examples/nginx-builtin-challenge.conf`](examples/nginx-builtin-challenge.conf)（nginx 完整接法，重点看 `/challenge` 上的 `auth_request off`）。从发页、出题、PoW/问答到带 cookie 请求 `/check` 放行的整条链路都有 Go 集成测试覆盖（`make check` 会跑 `-race`）；这份 nginx 配置按同一契约编写，本机没有 nginx 所以没有做实机联调，上线前请先在 `shadow` 模式过一遍。
+可直接抄的现成文件：[`examples/policy-builtin-challenge.yaml`](examples/policy-builtin-challenge.yaml)（示例策略）和 [`examples/nginx-builtin-challenge.conf`](examples/nginx-builtin-challenge.conf)（nginx 完整接法，重点看 `/challenge` 上的 `auth_request off`）。从发页、出题、PoW/问答/metarefresh 到带 cookie 请求 `/check` 放行的整条链路都有 Go 集成测试覆盖（`make check` 会跑 `-race`），同时 CI 的 Playwright 工作流会在真实 Chromium 里跑通 `examples/docker` 的 nginx 完整链路（含禁 JS 验证）。
 
 参数默认值和几个值得知道的点：
 
@@ -360,7 +400,9 @@ rules:
 - **页面安全和跳转安全。** 每次响应带独立 nonce 的严格 CSP（`default-src 'none'`，`script-src` / `style-src` 只放行当次 nonce，没有 `unsafe-inline`，外加 `connect-src 'self'`、`form-action 'self'`、`img-src data:`），以及 `Cache-Control: no-store`、`X-Robots-Tag: noindex, nofollow`。跳回的 `next` 只接受 `/` 开头且不以 `//`、`/\` 开头的相对路径（`/challenge` 自身和站外链接一律改写为 `/`），不会被人拿去做开放重定向钓鱼。发票和验票接口各自有按 IP 的令牌桶限速，触发后返回 `429` 并带 `Retry-After`。
 - **已经过了验证的人不再重复算题。** 带着有效 `blink_pass` 再访问 `/challenge`，会直接 302 回 `next`（想手动重测可以带 `?force=1`）。
 - **和上面静态参考页的核心区别。** 内置模式下，拿着 pass cookie 的人**每次页面请求仍然会过 `/check` 策略**：新加或收紧规则立即生效，排在 `challenge-pass` 上面的 `deny` 规则照样拦得住它。代价是已验证访客也要多走一次本地回环子请求（微秒级），换来的是判定权始终在 gate 手里。
-- **观测和排障。** `blink report` 末尾多出一张 `challenge` 表（按 `pow` / `quiz` 分列的签发票数、通过数、失败数和通过率，以及 `/check` 里有效 cookie 放行次数），这些阶段事件不会混进上面按规则和 UA 统计的总数里。某个用户反馈「一直让我验证」时，跑一句 `blink report -explain 203.0.113.5 /var/log/blink/decisions.jsonl`，就能看到这一个 IP 按时间排列的每次判定和验证事件（签票、失败原因、拿到 `pow` 还是 `quiz` 的 cookie、之后访问是否放行），末尾汇总它通过了几次、失败几次；`-explain-limit` 控制最多打印多少行（默认 300，保留最新的）。Prometheus `/metrics` 同步新增 `blink_challenge_events_total{stage="issued|verified|failed"}` 和 `blink_challenge_cookie_passes_total{method="pow|quiz"}`。
+- **meta refresh 自动跳转验证（不用 JS、也不用算题）。** 加 `-challenge-default-method metarefresh` 让 `/challenge` 默认 302 到这个页面，或者让访客自己访问 `/challenge?method=metarefresh&next=/...`。页面没有任何脚本：浏览器按 `<meta http-equiv="refresh">` 在 `-challenge-meta-min-dwell` 秒（默认 `4` 秒）后跳回 `/challenge/metarefresh?ticket=...`，由服务端核对票据签发时间满间隔后才发 pass cookie（有效期 `-challenge-meta-ttl`，默认 `1h`）。脚本瞬间抓页面再立刻请求跳转链接拿不到 cookie，只会拿到重新倒计时的新页面。它适合低成本挡掉不带浏览器的脚本，但不等同于 PoW 工作量证明，建议配合 `limits` 并把硬 `deny` 放在 `challenge-pass` 上面。
+- **可选 CSS 探针（`-css-probe`）。** 开启后验证页会引用 `/challenge/css-probe.css`（此时 CSP 的 `style-src` 在 nonce 之外额外放行 `'self'`；关闭时 `style-src` 仍严格只用 nonce，CSS 接口返回 404）。该接口以 `Cache-Control: no-store` 返回一小段 CSS 并种下独立的 HttpOnly cookie `blink_css`（`-css-cookie-name` 可改名），每次取 CSS 都会刷新有效期。`match.css_load` 读取这个信号；`blink_css` 不能当 pass cookie 用，真 pass cookie 也不能冒充 `blink_css`。它只是弱信号（脚本也能顺手拉 CSS），建议和别的条件一起用，别单独当唯一防线。
+- **观测和排障。** `blink report` 末尾多出一张 `challenge` 表（按 `pow` / `quiz` / `metarefresh` 分列的签发票数、通过数、失败数和通过率，以及 `/check` 里有效 cookie 放行次数），这些阶段事件不会混进上面按规则和 UA 统计的总数里。某个用户反馈「一直让我验证」时，跑一句 `blink report -explain 203.0.113.5 /var/log/blink/decisions.jsonl`，就能看到这一个 IP 按时间排列的每次判定和验证事件（签票、失败原因、拿到 `pow` 还是 `quiz` 的 cookie、之后访问是否放行），末尾汇总它通过了几次、失败几次；`-explain-limit` 控制最多打印多少行（默认 300，保留最新的）。Prometheus `/metrics` 同步提供 `blink_challenge_events_total{stage="issued|verified|failed"}` 和 `blink_challenge_cookie_passes_total{method="pow|quiz|metarefresh"}`。
 
 ## 不起服务也能判一次
 
@@ -369,7 +411,7 @@ $ blink check -policy policy.yaml -ip 20.171.1.2 -ua "GPTBot/1.1" -path /novel/1
 verdict=deny rule=ai-training-crawlers mode=shadow
 ```
 
-加 `-host` 可以测 `match.host` 规则；加 `-pass pow`（或 `-pass quiz`）可以模拟一个已经拿到验证 cookie 的访客，一行命令验证 `verified: [challenge]` 和规则先后顺序对不对。
+加 `-host` 可以测 `match.host` 规则；加 `-pass pow|quiz|metarefresh` 可以模拟一个已经拿到验证 cookie 的访客。测新条件可以加 `-method`（默认 `GET`）、`-css-load`、可重复写的 `-header "Name: value"` 和 `-query key=value`（或者直接在 `-path "/api/x?preview=1"` 里带上 query）。打分策略命中分数计算时还会多打一行 `score=N`。
 
 上线前或放进 CI 里把关时用 `blink check -validate -policy policy.yaml`：只编译校验策略（连同 `-packs-dir`、`-verifiers` 和 `-geoip-asn` 数据库文件一起检查），打印警告和一行摘要，有错就以非零码退出。不需要传 `-ip`，不做 DNS 查询，也不碰网络。
 
@@ -432,6 +474,8 @@ checks
 
 ## 拿真实日志预演新策略
 
+v0.6.0 起的日志多了 `http_method` 和 `css_load` 字段，回放时 `match.method` 和 `match.css_load` 会按记录原值判断；带 `method`（`pow`/`quiz`/`metarefresh`）的通过记录也会恢复 `verified: [challenge]`。回放 `limits` 时按每条日志的 `ts` 时间戳模拟时间流逝；header 值和 query 串因为刻意不落日志、旧版日志又没有 `http_method`，这些缺失条件在回放里不会匹配，回放输出的 `notes:` 里会明确写出这一点。
+
 `blink check` 一次只判一条请求；`blink replay` 会把候选策略放到你已有的决策日志上跑一遍，对比「当时命中的判定」和「现在这套策略会怎么判」：
 
 ```bash
@@ -481,6 +525,7 @@ blink_policy_mode{mode="enforce"} 1
 - ASN 匹配（`match.asn`）需要你自备 MaxMind 的 ASN `.mmdb` 文件并用 `-geoip-asn` 传入，仓库不打包也不自动下载。没挂数据库或库里查不到该 IP 时 `asn` 条件不匹配；GeoIP 国家/城市级匹配目前未内置。
 - 服务端不建会话表、不存状态。内置 pass cookie 是自带 HMAC 签名的票据，gate 每次收到 `/check` 用密钥环现场验签名、有效期和绑定前缀。想让某张票提前失效，做不到精确到单张拉黑（没有服务端黑名单要维护），只能收紧规则或轮换密钥（轮换第一把钥匙不会让老访客失效，删掉旧钥匙会让持旧钥匙签发 cookie 的所有人一起失效——这是用「一键全员下线」换来的无状态）。
 - 图片和静态资源默认不经过判定：一个页面几十个资源，逐个判都要多一次子请求。护页面，不护像素。
+- `limits` 桶和 CSS 探针状态都在单个进程内存里：多副本部署时每个副本各自计数，不共享桶余量。`blink_css` 是粗粒度的浏览器行为信号，不是身份凭证。
 - 大部分判定依据仍是请求自己声称的身份，例外有两处：连接上来的地址对 `-trusted-proxies` 校验，`verified` 拿服务方公布的网段校验声称本身。自称浏览器 UA 的爬虫还是会被当成浏览器；目前支持网络核验的是网段表里的九家（含 `applebot` 和 `duckduckbot`），加上走反向 DNS 的 `baiduspider` 和 `yandexbot`。
 
 ## 路线
@@ -490,8 +535,8 @@ blink_policy_mode{mode="enforce"} 1
 - `v0.2` — `blink report`、`enforce_ratio` 灰度、SIGHUP 热重载、`/metrics`、策略包、Caddy `forward_auth`、按官方网段核验的 `verified`
 - `v0.3` — 给不公布网段的服务方补反向 DNS、`-any-path` 与 Traefik / Envoy 配置、一份参考验证页
 - `v0.4` — `-challenge` 内置挑战页（PoW、能真正提交的免 JS 问答兜底、多密钥轮换、`capybara` / `clean` 两套主题、默认按 `ip` 网段绑 cookie）；`match.host` 域名匹配；`make bench` 基准测试与 README 实测数据；推送 tag 自动发版并注入版本号；`report` 挑战漏斗与 `-explain`；范围表运行期热刷新（`-verifiers-poll`）与快照过期提醒
-- `v0.5` — 可叠加规则片段（`-packs-dir`）、拿历史日志预演策略的 `blink replay`、`blink check -validate` 纯校验模式、Docker Compose / K8s sidecar / HAProxy Lua 三套部署示例与 `examples/rule-packs/` 片段、延迟指标改为固定桶直方图（当前最新 tag）
-- `v0.6`（开发中，在 `main` 分支上，尚未打 tag）— 官方多架构 GHCR 镜像（cosign 签名 + SBOM）、Helm Chart（`charts/blink-gate`）、`match.asn` 配合 `-geoip-asn`、`blink verifiers -update` 原子刷新范围表、Playwright 真浏览器端到端测试
+- `v0.5` — 可叠加规则片段（`-packs-dir`）、拿历史日志预演策略的 `blink replay`、`blink check -validate` 纯校验模式、Docker Compose / K8s sidecar / HAProxy Lua 三套部署示例与 `examples/rule-packs/` 片段、延迟指标改为固定桶直方图
+- `v0.6` — 官方多架构 GHCR 镜像（cosign 签名 + SBOM）与 Helm Chart（`oci://ghcr.io/tianjinhan/charts/blink-gate`）；`match.asn` 配合 `-geoip-asn`；`blink verifiers -update` 原子刷新范围表；`match.method` / `headers` / `query` / `css_load`；`import:` 内置规则包（`blink builtins`）与本地安全引用；`thresholds`/`weight` 打分与有界 `limits` 漏桶限流；免 JS 自动跳转的 `metarefresh` 挑战与可选 `-css-probe`；OpenResty Lua 连接器（`integrations/openresty/blink_gate.lua`）；Playwright 真浏览器 E2E（含禁 JS 跳转与方法条件用例）（当前最新 tag）
 - `wink-sakura` — 验证页的可换肤主题包：几个 CSS 变量加三张图，套在已有验证页上，而不是替换它
 
 ## 开发

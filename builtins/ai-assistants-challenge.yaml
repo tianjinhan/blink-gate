@@ -1,0 +1,7 @@
+# On-demand AI assistant fetchers (user-triggered browsing agents) by User-Agent.
+version: 1
+rules:
+  - name: bi-ai-assistants-challenge
+    match:
+      ua: ["ChatGPT-User", "Claude-User", "Claude-Web", "Perplexity-User", "PerplexityBot", "DuckAssistBot", "YouBot", "MistralAI-User"]
+    action: challenge

@@ -15,6 +15,8 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -89,17 +91,24 @@ func handleCheck(c Config, w http.ResponseWriter, r *http.Request) {
 	client, peer := clientIP(r, c.TrustedProxies)
 	// Only a trusted peer's headers are believed: a visitor can write any of them.
 	forwarded := isTrusted(peer, c.TrustedProxies)
+	queryValues, _ := url.ParseQuery(rawQueryOf(r, forwarded, c.AnyPath))
 	req := policy.Request{
-		IP:   client,
-		UA:   headerOr(r, "X-Original-UA", r.UserAgent()),
-		Path: pathOf(r, forwarded, c.AnyPath),
-		Host: hostOf(r, forwarded),
+		IP:      client,
+		UA:      headerOr(r, "X-Original-UA", r.UserAgent()),
+		Path:    pathOf(r, forwarded, c.AnyPath),
+		Host:    hostOf(r, forwarded),
+		Method:  methodOf(r, forwarded),
+		Headers: r.Header,
+		Query:   queryValues,
 	}
 	var passMethod string
 	if c.Challenge != nil {
 		if method, ok := c.Challenge.VerifyCookie(r, client, req.UA); ok {
 			passMethod = method
 			req.Passed = append(req.Passed, "challenge")
+		}
+		if c.Challenge.CSSProbeEnabled() {
+			req.CSSLoad = c.Challenge.VerifyCSSCookie(r, client, req.UA)
 		}
 	}
 
@@ -117,6 +126,9 @@ func handleCheck(c Config, w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Blink-Verdict", string(v.Action))
 	w.Header().Set("X-Blink-Enforced", boolString(enforced))
 	w.Header().Set("X-Blink-Rule", v.Rule)
+	if v.Scored {
+		w.Header().Set("X-Blink-Score", strconv.Itoa(v.Score))
+	}
 	if passMethod != "" {
 		w.Header().Set("X-Blink-Pass", passMethod)
 	}
@@ -146,6 +158,12 @@ func handleCheck(c Config, w http.ResponseWriter, r *http.Request) {
 			Note:      v.Note,
 			Policy:    p.ShortHash(),
 			LatencyUS: time.Since(start).Microseconds(),
+		}
+		entry.HTTPMethod = req.Method
+		entry.CSSLoad = req.CSSLoad
+		if v.Scored {
+			score := v.Score
+			entry.Score = &score
 		}
 		if passMethod != "" {
 			entry.Method = passMethod
@@ -288,31 +306,61 @@ func hostOf(r *http.Request, trustedPeer bool) string {
 // "/check" that Envoy's path_prefix (or a proxy pointed at /check) added is
 // stripped back off, so path rules see the page and not the gate's own route.
 func pathOf(r *http.Request, trustedPeer, anyPath bool) string {
-	p := r.Header.Get("X-Original-URI")
-	if p == "" && trustedPeer {
-		p = r.Header.Get("X-Forwarded-Uri")
+	uri := requestURIOf(r, trustedPeer, anyPath)
+	if i := strings.IndexByte(uri, '?'); i >= 0 {
+		uri = uri[:i]
 	}
-	if p == "" {
-		p = r.URL.RequestURI()
+	if uri == "" {
+		return "/"
+	}
+	return uri
+}
+
+// rawQueryOf returns the query string from the exact same URI source pathOf
+// uses, so path rules and query rules never disagree on which URL they saw.
+func rawQueryOf(r *http.Request, trustedPeer, anyPath bool) string {
+	uri := requestURIOf(r, trustedPeer, anyPath)
+	if i := strings.IndexByte(uri, '?'); i >= 0 {
+		return uri[i+1:]
+	}
+	return ""
+}
+
+func requestURIOf(r *http.Request, trustedPeer, anyPath bool) string {
+	uri := r.Header.Get("X-Original-URI")
+	if uri == "" && trustedPeer {
+		uri = r.Header.Get("X-Forwarded-Uri")
+	}
+	if uri == "" {
+		uri = r.URL.RequestURI()
 		if anyPath {
 			if rest, ok := strings.CutPrefix(r.URL.Path, "/check"); ok && (rest == "" || strings.HasPrefix(rest, "/")) {
-				p = rest
-				if p == "" {
-					p = "/"
+				if rest == "" {
+					rest = "/"
 				}
 				if r.URL.RawQuery != "" {
-					p += "?" + r.URL.RawQuery
+					rest += "?" + r.URL.RawQuery
 				}
+				uri = rest
 			}
 		}
 	}
-	if i := strings.IndexByte(p, '?'); i >= 0 {
-		p = p[:i]
+	return uri
+}
+
+// methodOf finds the visitor's original HTTP method. nginx auth_request
+// subrequests use GET by default, so nginx passes X-Original-Method (which
+// `proxy_set_header` overwrites even if the client sent a spoofed one).
+func methodOf(r *http.Request, trustedPeer bool) string {
+	if m := strings.TrimSpace(r.Header.Get("X-Original-Method")); m != "" {
+		return strings.ToUpper(m)
 	}
-	if p == "" {
-		p = "/"
+	if trustedPeer {
+		if m := strings.TrimSpace(r.Header.Get("X-Forwarded-Method")); m != "" {
+			return strings.ToUpper(m)
+		}
 	}
-	return p
+	return strings.ToUpper(r.Method)
 }
 
 func headerOr(r *http.Request, key, fallback string) string {

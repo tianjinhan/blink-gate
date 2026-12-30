@@ -47,6 +47,7 @@ type Registry struct {
 	chalFailed   atomic.Uint64
 	chalPassHits atomic.Uint64
 	chalQuizHits atomic.Uint64
+	chalMetaHits atomic.Uint64
 
 	rules atomic.Int64
 	mode  atomic.Value // string
@@ -134,11 +135,16 @@ func (r *Registry) ObserveChallengeCookie(method string) {
 	if r == nil {
 		return
 	}
-	if method == "quiz" {
+	switch method {
+	case "quiz":
 		r.chalQuizHits.Add(1)
+	case "metarefresh":
+		r.chalMetaHits.Add(1)
+	case "css":
 		return
+	default:
+		r.chalPassHits.Add(1)
 	}
-	r.chalPassHits.Add(1)
 }
 
 // SetPolicy records what is in force, so a dashboard can tell a reload happened.
@@ -292,6 +298,7 @@ func (r *Registry) Write(w io.Writer) error {
 	b.WriteString("# TYPE blink_challenge_cookie_passes_total counter\n")
 	fmt.Fprintf(&b, "blink_challenge_cookie_passes_total{method=\"pow\"} %d\n", r.chalPassHits.Load())
 	fmt.Fprintf(&b, "blink_challenge_cookie_passes_total{method=\"quiz\"} %d\n", r.chalQuizHits.Load())
+	fmt.Fprintf(&b, "blink_challenge_cookie_passes_total{method=\"metarefresh\"} %d\n", r.chalMetaHits.Load())
 
 	b.WriteString("# HELP blink_policy_rules Rules in the policy currently in force.\n")
 	b.WriteString("# TYPE blink_policy_rules gauge\n")

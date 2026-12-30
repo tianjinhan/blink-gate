@@ -1,0 +1,38 @@
+version: 1
+default: allow
+mode: enforce
+enforce_ratio: 1.0
+
+rules:
+  - import: builtin:keep-internet-working
+
+  - import: builtin:ai-training-deny
+
+  - name: challenge-pass
+    match:
+      verified: ["challenge"]
+    action: allow
+
+  # Method + query + header rule: POST /api/preview with preview=1 and
+  # X-Preview-Key: partner-demo is refused outright.
+  - name: deny-preview-post
+    match:
+      method: ["POST"]
+      path: ["^/api/preview$"]
+      query: { preview: ["^1$"] }
+      headers: { X-Preview-Key: ["^partner-demo$"] }
+    action: deny
+
+  # Bounded leaky-bucket limit on a burst-prone path: the first 4 requests
+  # pass immediately, later requests without a pass cookie get challenged.
+  - name: challenge-limited
+    match:
+      path: ["^/limited"]
+    action: allow
+
+limits:
+  rate_per_min: 60
+  burst: 4
+  key: ip
+  action: challenge
+  exempt_paths: ["^/robots\\.txt$", "^/sitemap", "^/$", "^/api/"]

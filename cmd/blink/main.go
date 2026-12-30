@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/tianjinhan/blink-gate/builtins"
 	"github.com/tianjinhan/blink-gate/internal/asn"
 	"github.com/tianjinhan/blink-gate/internal/challenge"
 	"github.com/tianjinhan/blink-gate/internal/checklog"
@@ -40,7 +42,7 @@ import (
 )
 
 // version is injected at build time: -ldflags "-X main.version=v0.1.0"
-var version = "0.5.0"
+var version = "0.6.0"
 
 // defaultVerifiersMaxAge is how old a range-table snapshot may get before
 // `serve` and `verifiers` suggest running `make verifiers`.
@@ -63,6 +65,8 @@ func main() {
 		err = cmdReport(os.Args[2:])
 	case "verifiers":
 		err = cmdVerifiers(os.Args[2:])
+	case "builtins":
+		err = cmdBuiltins(os.Args[2:])
 	case "replay":
 		err = cmdReplay(os.Args[2:])
 	case "version":
@@ -90,6 +94,7 @@ Subcommands:
   report    summarise a decision log: what would have happened, and to whom
   replay    run a candidate policy against a past decision log and diff the verdicts
   verifiers list providers usable in verified rules (range table and reverse DNS)
+  builtins  list built-in rule fragments, or print one by name (blink builtins ai-training-deny)
   version   print the version
 
 Examples:
@@ -124,19 +129,24 @@ func cmdServe(args []string) error {
 		verbose      = fs.Bool("verbose", false, "echo each decision to stderr")
 		anyPath      = fs.Bool("any-path", false,
 			"treat every path except /healthz and /metrics as a check, for proxies that append the original path (Traefik, Envoy)")
-		chalEnabled  = fs.Bool("challenge", false, "serve the built-in challenge page on /challenge and accept its pass cookies")
-		chalKey      = fs.String("challenge-key", "", "HMAC signing key (32+ bytes, base64 or hex); prefer -challenge-key-file or BLINK_CHALLENGE_KEY so it stays out of process listings")
-		chalKeyFile  = fs.String("challenge-key-file", "", "file containing the HMAC signing key, or several lines (first line signs, the rest still verify old tickets/cookies for smooth rotation)")
-		chalBits     = fs.Int("challenge-bits", 19, "proof-of-work difficulty in leading zero bits (default 19)")
-		chalMobileB  = fs.Int("challenge-bits-mobile", 16, "difficulty for mobile browsers (0 = use -challenge-bits for everyone)")
-		cookieBind   = fs.String("cookie-bind", "ip", "what a pass cookie binds to: ip (/24 for IPv4, /48 for IPv6), ip+ua, or none")
-		cookieName   = fs.String("cookie-name", "blink_pass", "name of the pass cookie")
-		cookieSecure = fs.String("cookie-secure", "auto", "Secure flag on the pass cookie: auto (HTTPS requests only), always, or never")
-		chalTTL      = fs.Duration("challenge-ttl", 24*time.Hour, "lifetime of a proof-of-work pass cookie")
-		chalQuizTTL  = fs.Duration("challenge-quiz-ttl", 2*time.Hour, "lifetime of a quiz pass cookie (shorter because answers can be guessed)")
-		chalTktTTL   = fs.Duration("challenge-ticket-ttl", 90*time.Second, "lifetime of a challenge ticket")
-		chalTheme    = fs.String("challenge-theme", "capybara", "built-in page theme: capybara or clean")
-		chalSite     = fs.String("challenge-site-name", "", "site name printed on the challenge page (default: the request's Host)")
+		chalEnabled       = fs.Bool("challenge", false, "serve the built-in challenge page on /challenge and accept its pass cookies")
+		chalKey           = fs.String("challenge-key", "", "HMAC signing key (32+ bytes, base64 or hex); prefer -challenge-key-file or BLINK_CHALLENGE_KEY so it stays out of process listings")
+		chalKeyFile       = fs.String("challenge-key-file", "", "file containing the HMAC signing key, or several lines (first line signs, the rest still verify old tickets/cookies for smooth rotation)")
+		chalBits          = fs.Int("challenge-bits", 19, "proof-of-work difficulty in leading zero bits (default 19)")
+		chalMobileB       = fs.Int("challenge-bits-mobile", 16, "difficulty for mobile browsers (0 = use -challenge-bits for everyone)")
+		cookieBind        = fs.String("cookie-bind", "ip", "what a pass cookie binds to: ip (/24 for IPv4, /48 for IPv6), ip+ua, or none")
+		cookieName        = fs.String("cookie-name", "blink_pass", "name of the pass cookie")
+		cookieSecure      = fs.String("cookie-secure", "auto", "Secure flag on the pass cookie: auto (HTTPS requests only), always, or never")
+		chalTTL           = fs.Duration("challenge-ttl", 24*time.Hour, "lifetime of a proof-of-work pass cookie")
+		chalQuizTTL       = fs.Duration("challenge-quiz-ttl", 2*time.Hour, "lifetime of a quiz pass cookie (shorter because answers can be guessed)")
+		chalTktTTL        = fs.Duration("challenge-ticket-ttl", 90*time.Second, "lifetime of a challenge ticket")
+		chalTheme         = fs.String("challenge-theme", "capybara", "built-in page theme: capybara or clean")
+		chalSite          = fs.String("challenge-site-name", "", "site name printed on the challenge page (default: the request's Host)")
+		chalDefaultMethod = fs.String("challenge-default-method", "pow", "default challenge flow on GET /challenge: pow (PoW + quiz fallback) or metarefresh (no-JS meta refresh, also reachable via ?method=metarefresh)")
+		chalMetaTTL       = fs.Duration("challenge-meta-ttl", time.Hour, "lifetime of a metarefresh pass cookie (shorter than PoW/quiz because no active puzzle is solved)")
+		chalMetaDwell     = fs.Duration("challenge-meta-min-dwell", 4*time.Second, "minimum wall-clock seconds a metarefresh ticket must exist before it is exchanged for a cookie")
+		cssProbe          = fs.Bool("css-probe", false, "embed a stylesheet probe link on the challenge page and set a signal cookie (default name blink_css) for match.css_load; never counts as passing a challenge")
+		cssCookieName     = fs.String("css-cookie-name", "blink_css", "name of the CSS-probe signal cookie (only used with -css-probe)")
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -248,6 +258,11 @@ func cmdServe(args []string) error {
 			CookieBind:    *cookieBind,
 			CookieName:    *cookieName,
 			CookieSecure:  *cookieSecure,
+			DefaultMethod: *chalDefaultMethod,
+			MetaCookieTTL: *chalMetaTTL,
+			MetaMinDwell:  *chalMetaDwell,
+			CSSProbe:      *cssProbe,
+			CSSCookieName: *cssCookieName,
 			Theme:         *chalTheme,
 			SiteName:      *chalSite,
 			ClientIP:      func(r *http.Request) netip.Addr { return server.ClientIP(r, trusted) },
@@ -268,8 +283,8 @@ func cmdServe(args []string) error {
 		}
 		log.Printf("built-in challenge enabled on /challenge: bits=%d mobile=%s cookie-bind=%s cookie=%q ttl=%s theme=%s (policy rules mentioning verified: [challenge]: %t)",
 			*chalBits, mobileLabel, *cookieBind, *cookieName, chalTTL.String(), *chalTheme, usesChallenge)
-		if !usesChallenge {
-			log.Printf("note: no rule in %s mentions verified: [challenge]; challenge cookies will only pass once a rule matches them", *policyPath)
+		if !usesChallenge && !p.UsesCSSLoad() {
+			log.Printf("note: no rule in %s mentions verified: [challenge] or css_load; challenge cookies and CSS probe signals will only affect requests once a rule matches them", *policyPath)
 		}
 	}
 
@@ -331,6 +346,9 @@ func logPolicy(p *policy.Policy, path string) {
 	}
 	if p.UsesASN() && p.ASN() == nil {
 		log.Printf("policy warning: policy uses match.asn but no -geoip-asn database is loaded; rules with asn conditions will not match")
+	}
+	if p.ImportsResolved() > 0 || p.HasLimits() || p.ScoringEnabled() || p.UsesCSSLoad() {
+		log.Printf("policy features: imports=%d limits=%t thresholds=%t css_load=%t", p.ImportsResolved(), p.HasLimits(), p.ScoringEnabled(), p.UsesCSSLoad())
 	}
 	log.Printf("policy loaded: %s — %d rules, default=%s, mode=%s, enforce_ratio=%v, sha256=%s",
 		path, len(p.Rules), p.Default, p.Mode, p.EnforceRatio, p.ShortHash())
@@ -530,15 +548,20 @@ func cmdCheck(args []string) error {
 		policyPath    = fs.String("policy", "policy.yaml", "path to the policy file")
 		ipStr         = fs.String("ip", "", "client address")
 		ua            = fs.String("ua", "", "User-Agent")
-		path          = fs.String("path", "/", "request path")
+		method        = fs.String("method", "GET", "HTTP method for match.method rules (GET, POST, ...)")
+		cssLoad       = fs.Bool("css-load", false, "simulate a valid CSS-probe cookie (css_load: true) for match.css_load rules")
+		path          = fs.String("path", "/", "request path (without query string; or include ?query)")
 		host          = fs.String("host", "", "Host header the visitor asked for (for match.host rules)")
-		pass          = fs.String("pass", "", "simulate a valid challenge cookie earned by this method: pow or quiz (for verified: [challenge] rules)")
+		pass          = fs.String("pass", "", "simulate a valid challenge cookie earned by this method: pow, quiz or metarefresh (for verified: [challenge] rules)")
 		verifiersPath = fs.String("verifiers", "", "range table JSON file to check against instead of the compiled-in snapshot")
 		packsDir      = fs.String("packs-dir", "", "directory of YAML rule packs to merge with -policy")
 		geoipASNPath  = fs.String("geoip-asn", "", "MaxMind ASN .mmdb file to evaluate match.asn rules against")
 		asnNum        = fs.Int("asn", 0, "simulate a client from this ASN (1..4294967295) for match.asn rules; overrides -geoip-asn")
 		validate      = fs.Bool("validate", false, "only validate the policy (plus -packs-dir, -verifiers and -geoip-asn) and exit: no request decision and no DNS lookups")
 	)
+	var headerFlags, queryFlags stringListFlag
+	fs.Var(&headerFlags, "header", "header value to simulate for match.headers, repeatable: -header \"X-Client: mobile\"")
+	fs.Var(&queryFlags, "query", "query parameter for match.query, repeatable: -query preview=1")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -586,10 +609,40 @@ func cmdCheck(args []string) error {
 		return nil
 	}
 
-	req := policy.Request{UA: *ua, Path: *path, Host: *host}
+	ckPath := *path
+	ckQuery := url.Values{}
+	if i := strings.IndexByte(*path, '?'); i >= 0 {
+		ckPath = (*path)[:i]
+		parsedQ, _ := url.ParseQuery((*path)[i+1:])
+		for k, vs := range parsedQ {
+			for _, v := range vs {
+				ckQuery.Add(k, v)
+			}
+		}
+	}
+	for _, q := range queryFlags {
+		k, v, ok := strings.Cut(q, "=")
+		if !ok || k == "" {
+			return fmt.Errorf("invalid -query %q: want key=value", q)
+		}
+		ckQuery.Add(k, v)
+	}
+	ckHeaders := make(map[string][]string)
+	for _, h := range headerFlags {
+		k, v, ok := strings.Cut(h, ":")
+		k = strings.TrimSpace(k)
+		if !ok || k == "" {
+			return fmt.Errorf("invalid -header %q: want \"Name: value\"", h)
+		}
+		ckHeaders[k] = append(ckHeaders[k], strings.TrimSpace(v))
+	}
+	req := policy.Request{
+		UA: *ua, Path: ckPath, Host: *host, Method: strings.ToUpper(strings.TrimSpace(*method)),
+		Headers: ckHeaders, Query: ckQuery, CSSLoad: *cssLoad,
+	}
 	if *pass != "" {
-		if *pass != "pow" && *pass != "quiz" {
-			return fmt.Errorf("-pass must be pow or quiz, got %q", *pass)
+		if *pass != "pow" && *pass != "quiz" && *pass != "metarefresh" {
+			return fmt.Errorf("-pass must be pow, quiz or metarefresh, got %q", *pass)
 		}
 		req.Passed = append(req.Passed, "challenge")
 	}
@@ -620,6 +673,9 @@ func cmdCheck(args []string) error {
 
 	v := p.Decide(req)
 	fmt.Printf("verdict=%s rule=%s mode=%s\n", v.Action, v.Rule, p.Mode)
+	if v.Scored {
+		fmt.Printf("score=%d\n", v.Score)
+	}
 	if v.Note != "" {
 		fmt.Printf("note=%s\n", v.Note)
 	}
@@ -808,4 +864,34 @@ func isTrustedAddr(r *http.Request, trusted []netip.Prefix) bool {
 		}
 	}
 	return false
+}
+
+type stringListFlag []string
+
+func (l *stringListFlag) String() string { return strings.Join(*l, ",") }
+func (l *stringListFlag) Set(v string) error {
+	*l = append(*l, v)
+	return nil
+}
+
+func cmdBuiltins(args []string) error {
+	if len(args) == 0 || args[0] == "list" {
+		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "builtin\tsummary")
+		for _, b := range builtins.List() {
+			fmt.Fprintf(tw, "%s\t%s\n", b.Name, b.Summary)
+		}
+		tw.Flush()
+		fmt.Fprintln(os.Stdout, "\nUse in policy rules: - import: builtin:<name> (or run `blink builtins <name>` to print the YAML).")
+		return nil
+	}
+	if len(args) != 1 {
+		return fmt.Errorf("usage: blink builtins [list | <name>]")
+	}
+	data, err := builtins.Read(args[0])
+	if err != nil {
+		return err
+	}
+	_, err = os.Stdout.Write(data)
+	return err
 }

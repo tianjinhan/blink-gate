@@ -19,6 +19,7 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 
@@ -30,6 +31,9 @@ var pageHTML string
 
 //go:embed web/pow.js
 var powJS string
+
+//go:embed web/metarefresh.html
+var metarefreshHTML string
 
 //go:embed web/themes/capybara.css
 var cssCapybara string
@@ -72,7 +76,13 @@ type Config struct {
 	VerifyRatePerMin int
 	// QuizMinDwell is how long a quiz page must exist before its answer is
 	// accepted (default 2s), which blunts instant scripted guesses.
-	QuizMinDwell time.Duration
+	QuizMinDwell  time.Duration
+	MetaMinDwell  time.Duration
+	MetaCookieTTL time.Duration
+	DefaultMethod string
+	CSSProbe      bool
+	CSSCookieName string
+	CSSCookieTTL  time.Duration
 
 	// ClientIP resolves the visitor address from a request. When nil,
 	// r.RemoteAddr is used without trusting any forwarding header.
@@ -90,12 +100,13 @@ type Config struct {
 
 // Handler serves /challenge and /challenge/verify and verifies cookies.
 type Handler struct {
-	cfg      Config
-	template *template.Template
-	themeCSS string
-	mascot   template.URL
-	issuer   *limiter
-	verifier *limiter
+	cfg          Config
+	template     *template.Template
+	metaTemplate *template.Template
+	themeCSS     string
+	mascot       template.URL
+	issuer       *limiter
+	verifier     *limiter
 }
 
 type stringsUI struct {
@@ -205,6 +216,40 @@ func New(cfg Config) (*Handler, error) {
 	if cfg.QuizMinDwell <= 0 {
 		cfg.QuizMinDwell = 2 * time.Second
 	}
+	if cfg.MetaMinDwell < 0 {
+		return nil, fmt.Errorf("challenge: -challenge-meta-min-dwell cannot be negative")
+	}
+	if cfg.MetaMinDwell == 0 {
+		cfg.MetaMinDwell = 4 * time.Second
+	}
+	if cfg.MetaCookieTTL < 0 {
+		return nil, fmt.Errorf("challenge: -challenge-meta-ttl cannot be negative")
+	}
+	if cfg.MetaCookieTTL == 0 {
+		cfg.MetaCookieTTL = time.Hour
+	}
+	switch cfg.DefaultMethod {
+	case "":
+		cfg.DefaultMethod = "pow"
+	case "pow", "metarefresh":
+	default:
+		return nil, fmt.Errorf("challenge: -challenge-default-method must be pow or metarefresh, got %q", cfg.DefaultMethod)
+	}
+	if cfg.CSSCookieName == "" {
+		cfg.CSSCookieName = "blink_css"
+	}
+	if strings.ContainsAny(cfg.CSSCookieName, " \t\r\n;=") || cfg.CSSCookieName == "" {
+		return nil, fmt.Errorf("challenge: invalid CSS cookie name %q", cfg.CSSCookieName)
+	}
+	if cfg.CSSCookieName == cfg.CookieName {
+		return nil, fmt.Errorf("challenge: CSS cookie name %q must differ from the pass cookie name", cfg.CSSCookieName)
+	}
+	if cfg.CSSCookieTTL < 0 {
+		return nil, fmt.Errorf("challenge: CSS cookie TTL cannot be negative")
+	}
+	if cfg.CSSCookieTTL == 0 {
+		cfg.CSSCookieTTL = cfg.CookieTTL
+	}
 	issueRate := cfg.IssueRatePerMin
 	if issueRate == 0 {
 		issueRate = 30
@@ -218,16 +263,21 @@ func New(cfg Config) (*Handler, error) {
 	if err != nil {
 		return nil, fmt.Errorf("challenge: parsing page template: %w", err)
 	}
+	metaTmpl, err := template.New("metarefresh").Parse(metarefreshHTML)
+	if err != nil {
+		return nil, fmt.Errorf("challenge: parsing metarefresh template: %w", err)
+	}
 
 	// PNG data URIs require standard (not URL-safe) base64.
 	mascotURI := template.URL("data:image/png;base64," + base64.StdEncoding.EncodeToString(mascotPNG))
 	return &Handler{
-		cfg:      cfg,
-		template: tmpl,
-		themeCSS: css,
-		mascot:   mascotURI,
-		issuer:   newLimiter(issueRate, minInt(10, issueRate)),
-		verifier: newLimiter(verifyRate, minInt(20, verifyRate)),
+		cfg:          cfg,
+		template:     tmpl,
+		metaTemplate: metaTmpl,
+		themeCSS:     css,
+		mascot:       mascotURI,
+		issuer:       newLimiter(issueRate, minInt(10, issueRate)),
+		verifier:     newLimiter(verifyRate, minInt(20, verifyRate)),
 	}, nil
 }
 
@@ -270,6 +320,7 @@ type pageData struct {
 	Theme        string
 	ShowMascot   bool
 	Mascot       template.URL
+	CSSProbe     bool
 	Ticket       string
 	PowJS        template.JS
 	QuizTicket   string
@@ -301,6 +352,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.serveVerify(w, r)
+	case "/challenge/metarefresh", "/challenge/metarefresh/":
+		h.serveMetaRefresh(w, r)
+	case "/challenge/css-probe.css", "/challenge/css-probe":
+		h.serveCSSProbe(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -312,8 +367,12 @@ func (h *Handler) secureHeaders(w http.ResponseWriter, nonce string) {
 	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	styleSrc := "'nonce-" + nonce + "'"
+	if h.cfg.CSSProbe {
+		styleSrc += " 'self'"
+	}
 	w.Header().Set("Content-Security-Policy",
-		"default-src 'none'; img-src data:; style-src 'nonce-"+nonce+"'; script-src 'nonce-"+nonce+"'; connect-src 'self'; form-action 'self'; base-uri 'none'")
+		"default-src 'none'; img-src data:; style-src "+styleSrc+"; script-src 'nonce-"+nonce+"'; connect-src 'self'; form-action 'self'; base-uri 'none'")
 }
 
 func newNonce() (string, error) {
@@ -372,6 +431,15 @@ func (h *Handler) servePage(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, sanitizeNext(r.URL.Query().Get("next")), http.StatusFound)
 			return
 		}
+	}
+	methodParam := r.URL.Query().Get("method")
+	if methodParam == "" {
+		methodParam = h.cfg.DefaultMethod
+	}
+	if methodParam == "metarefresh" {
+		w.Header().Set("Cache-Control", "no-store")
+		http.Redirect(w, r, "/challenge/metarefresh?"+url.Values{"next": {sanitizeNext(r.URL.Query().Get("next"))}}.Encode(), http.StatusFound)
+		return
 	}
 	if !h.issuer.allow(ip.String(), time.Now()) {
 		h.emit("failed", "rate", r, ip, "")
@@ -453,7 +521,7 @@ func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, status int,
 	pd := pageData{
 		Lang: lang, SiteName: h.siteName(r), Nonce: nonce,
 		CSS: template.CSS(h.themeCSS), Theme: h.cfg.Theme,
-		ShowMascot: h.cfg.Theme == "capybara", Mascot: h.mascot,
+		ShowMascot: h.cfg.Theme == "capybara", Mascot: h.mascot, CSSProbe: h.cfg.CSSProbe,
 		Ticket: powTok, PowJS: template.JS(powJS), QuizTicket: quizTok, Next: next,
 		Bits: h.bitsFor(ua), QuizQuestion: q.Question, Error: errText, ForceQuiz: forceQuiz,
 		VerifyPath: "/challenge/verify",

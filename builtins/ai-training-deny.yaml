@@ -1,0 +1,8 @@
+# Well-known AI model-training crawlers by User-Agent. OAI-SearchBot is
+# deliberately left out: search indexing is not model training.
+version: 1
+rules:
+  - name: bi-ai-training-deny
+    match:
+      ua: ["GPTBot", "ClaudeBot", "anthropic-ai", "CCBot", "Bytespider", "Amazonbot", "Google-Extended", "meta-externalagent", "Applebot-Extended", "cohere-ai", "Diffbot", "Omgilibot", "Timpibot"]
+    action: deny

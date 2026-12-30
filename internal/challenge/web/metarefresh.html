@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="{{.Lang}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta http-equiv="refresh" content="{{.RefreshContent}}">
+<title>{{.S.Title}}</title>
+<style nonce="{{.Nonce}}">{{.CSS}}</style>
+</head>
+<body>
+<main class="card">
+  {{if .ShowMascot}}<img class="mascot" src="{{.Mascot}}" alt="" width="84" height="84">{{end}}
+  <div class="eyebrow">blink-gate</div>
+  <h1>{{.S.Heading}}</h1>
+  {{if .ErrText}}<div class="alert" role="alert">{{.ErrText}}</div>{{end}}
+  <p class="muted">{{.S.Lead}}</p>
+  <p class="muted">{{.S.Hint}}</p>
+  <p><a href="{{.MetaHref}}">{{.S.Fallback}}</a></p>
+</main>
+</body>
+</html>

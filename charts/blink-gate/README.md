@@ -9,16 +9,16 @@ Charts are published to GHCR as OCI artifacts (no `helm repo add` step):
 ```bash
 helm install blink-gate oci://ghcr.io/tianjinhan/charts/blink-gate \
   --namespace blink-gate --create-namespace \
-  --version 0.1.1
+  --version 0.2.0
 ```
 
-With `image.tag` left empty the chart uses its `appVersion` (`edge`), which is rebuilt on every push to `main`: fine for a first look, not for production. Set `image.tag` to a release tag (the `Image` workflow publishes `v0.6.0` and later, plus every `sha-<short>`), and pin the exact chart `--version`. Verify the image signature before you trust it:
+With `image.tag` left empty the chart uses its `appVersion` (`v0.6.0` for chart `0.2.0`). Set `image.tag` to a release tag or `sha-<short>` to pin a different build, and pin the exact chart `--version`. Verify the image signature before you trust it:
 
 ```bash
 cosign verify \
   --certificate-identity-regexp '^https://github.com/tianjinhan/blink-gate/\.github/workflows/image\.yml@' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  ghcr.io/tianjinhan/blink-gate:edge
+  ghcr.io/tianjinhan/blink-gate:v0.6.0
 ```
 
 ## Install from a checkout

@@ -1,0 +1,11 @@
+# Keep core internet plumbing reachable before stricter rules run.
+version: 1
+rules:
+  - name: bi-robots-and-sitemaps
+    match:
+      path: ["^/robots\\.txt$", "^/sitemap[^/]*\\.xml$", "^/sitemap/"]
+    action: allow
+  - name: bi-well-known
+    match:
+      path: ["^/\\.well-known/"]
+    action: allow

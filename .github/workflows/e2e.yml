@@ -77,3 +77,78 @@ jobs:
       - name: Stop Docker Compose stack
         if: always()
         run: docker compose -f examples/docker/docker-compose.yml down -v
+
+  openresty:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Write demo challenge key
+        run: |
+          mkdir -p examples/openresty/secrets
+          openssl rand -hex 32 > examples/openresty/secrets/challenge-key
+          chmod 644 examples/openresty/secrets/challenge-key
+
+      - name: Build and start OpenResty demo stack
+        run: |
+          set -euo pipefail
+          trap 'docker compose -f examples/openresty/docker-compose.yml ps >&2; docker compose -f examples/openresty/docker-compose.yml logs --no-color --tail=150 >&2' ERR
+          docker compose -f examples/openresty/docker-compose.yml up --build -d
+          for i in $(seq 1 60); do
+            if curl --max-time 5 -fsS http://127.0.0.1:8081/healthz >/dev/null 2>&1; then
+              echo "openresty stack is up after ${i}s"
+              break
+            fi
+            if [ "$i" = 60 ]; then
+              echo "openresty stack did not become healthy in time" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+
+      - name: Validate nginx config and Lua module loading
+        run: |
+          docker compose -f examples/openresty/docker-compose.yml exec -T openresty /usr/local/openresty/nginx/sbin/nginx -t
+          docker compose -f examples/openresty/docker-compose.yml exec -T openresty resty -I /opt/blink -e 'local b = require("blink_gate"); assert(type(b.access) == "function"); print("blink_gate version: " .. b._VERSION)'
+
+      - name: Verify method/query/header rules and limits through Lua connector
+        run: |
+          set -euo pipefail
+          base="http://127.0.0.1:8081"
+          root_code="$(curl -s -o /dev/null -w '%{http_code}' "$base/")"
+          echo "GET / -> $root_code"
+          test "$root_code" = "200"
+
+          deny_code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$base/api/preview?preview=1" -H 'X-Preview-Key: partner-demo')"
+          echo "POST /api/preview?preview=1 with header -> $deny_code"
+          test "$deny_code" = "403"
+
+          wrong_q="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$base/api/preview?preview=2" -H 'X-Preview-Key: partner-demo')"
+          echo "POST wrong query -> $wrong_q (must not be 403)"
+          test "$wrong_q" != "403"
+
+          wrong_h="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$base/api/preview?preview=1" -H 'X-Preview-Key: other')"
+          echo "POST wrong header -> $wrong_h (must not be 403)"
+          test "$wrong_h" != "403"
+
+          bot_code="$(curl -s -o /dev/null -w '%{http_code}' -A 'GPTBot/1.2' "$base/")"
+          echo "GPTBot via builtin:ai-training-deny -> $bot_code"
+          test "$bot_code" = "403"
+
+          # Burst limiter (burst=4, 60/min): burst of 12 on /limited must yield 302 challenges.
+          codes=""
+          for i in $(seq 1 12); do
+            c="$(curl -s -o /dev/null -w '%{http_code}' "$base/limited/$i")"
+            codes="$codes $c"
+          done
+          echo "burst codes:$codes"
+          echo "$codes" | grep -q '302'
+
+      - name: Collect OpenResty logs on failure
+        if: failure()
+        run: docker compose -f examples/openresty/docker-compose.yml logs --no-color
+
+      - name: Stop OpenResty stack
+        if: always()
+        run: docker compose -f examples/openresty/docker-compose.yml down -v

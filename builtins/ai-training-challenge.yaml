@@ -1,0 +1,8 @@
+# AI training crawlers by User-Agent: challenge instead of hard-deny so
+# browsers in shadow/tolerant deployments can still prove themselves.
+version: 1
+rules:
+  - name: bi-ai-training-challenge
+    match:
+      ua: ["GPTBot", "ClaudeBot", "anthropic-ai", "CCBot", "Bytespider", "Amazonbot", "Google-Extended", "meta-externalagent", "Applebot-Extended", "cohere-ai", "Diffbot", "Omgilibot", "Timpibot"]
+    action: challenge

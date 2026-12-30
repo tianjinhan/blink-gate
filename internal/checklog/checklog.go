@@ -74,8 +74,16 @@ type Entry struct {
 	// "issued" (a ticket was handed out), "verified" (a pass cookie was issued)
 	// or "failed" (a bad answer, expired ticket or rate limit).
 	Stage string `json:"stage,omitempty"`
-	// Method names the challenge method: "pow" or "quiz".
+	// Method names the challenge method: "pow", "quiz" or "metarefresh".
+	// On /check entries it is set only when the request carried a valid pass
+	// cookie earned by that method. The request's own HTTP method is in HTTPMethod.
 	Method string `json:"method,omitempty"`
+	// HTTPMethod is the visitor's HTTP method (GET, POST, ...), when known.
+	HTTPMethod string `json:"http_method,omitempty"`
+	// CSSLoad is true when the request carried a valid CSS-probe cookie.
+	CSSLoad bool `json:"css_load,omitempty"`
+	// Score is the weight sum when the policy uses `thresholds` scoring.
+	Score *int `json:"score,omitempty"`
 }
 
 // Logger is a concurrency-safe JSONL writer with a bounded queue.

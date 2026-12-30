@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/tianjinhan/blink-gate/internal/checklog"
 	"github.com/tianjinhan/blink-gate/internal/policy"
@@ -35,16 +36,18 @@ type Transition struct {
 
 // Summary holds replay totals and tables.
 type Summary struct {
-	Replayed        int
-	Skipped         int
-	ChallengeEvents int
-	Changed         int
-	NewlyRestricted int // logged allow -> candidate challenge or deny
-	NowAllowed      int // logged challenge or deny -> candidate allow
-	Matrix          map[string]map[string]int
-	Transitions     []Transition
-	PolicyHashes    map[string]int
-	LoggedModes     map[string]int
+	Replayed          int
+	Skipped           int
+	ChallengeEvents   int
+	Changed           int
+	NewlyRestricted   int // logged allow -> candidate challenge or deny
+	NowAllowed        int // logged challenge or deny -> candidate allow
+	Matrix            map[string]map[string]int
+	Transitions       []Transition
+	PolicyHashes      map[string]int
+	LoggedModes       map[string]int
+	MissingHTTPMethod int
+	BadTimestamps     int
 }
 
 // Summarize reads JSONL from r and evaluates every /check decision against p.
@@ -85,13 +88,23 @@ func Summarize(r io.Reader, opt Options, p *policy.Policy) (*Summary, error) {
 		if addr, err := netip.ParseAddr(strings.TrimSpace(e.IP)); err == nil {
 			ip = addr.Unmap()
 		}
-		req := policy.Request{IP: ip, UA: e.UA, Path: e.Path, Host: e.Host}
-		// server.go records Method ("pow" or "quiz") on a /check entry when the
-		// visitor arrived with a valid pass cookie, so replay can restore it.
-		if e.Method == "pow" || e.Method == "quiz" {
+		req := policy.Request{
+			IP: ip, UA: e.UA, Path: e.Path, Host: e.Host,
+			Method: e.HTTPMethod, CSSLoad: e.CSSLoad,
+		}
+		if e.HTTPMethod == "" {
+			s.MissingHTTPMethod++
+		}
+		if e.Method == "pow" || e.Method == "quiz" || e.Method == "metarefresh" {
 			req.Passed = []string{"challenge"}
 		}
-		v := p.Decide(req)
+		var v policy.Verdict
+		if ts, err := time.Parse(time.RFC3339, e.Time); err == nil {
+			v = p.DecideAt(req, ts)
+		} else {
+			s.BadTimestamps++
+			v = p.Decide(req)
+		}
 
 		fromV := e.Verdict
 		if fromV == "" {
@@ -274,7 +287,7 @@ func render(w io.Writer, source string, s *Summary, opt Options, p *policy.Polic
 	}
 	tw.Flush()
 
-	notes := replayNotes(p)
+	notes := replayNotes(p, s)
 	if len(notes) > 0 {
 		fmt.Fprintln(w, "\nnotes:")
 		for _, n := range notes {
@@ -283,7 +296,7 @@ func render(w io.Writer, source string, s *Summary, opt Options, p *policy.Polic
 	}
 }
 
-func replayNotes(p *policy.Policy) []string {
+func replayNotes(p *policy.Policy, s *Summary) []string {
 	var notes []string
 	if names := p.RDNSProviders(); len(names) > 0 {
 		notes = append(notes, fmt.Sprintf("policy uses reverse DNS (%s): replay never queries DNS on historical addresses, so those verified checks evaluate as unverified", strings.Join(names, ", ")))
@@ -295,9 +308,18 @@ func replayNotes(p *policy.Policy) []string {
 			notes = append(notes, "match.asn uses the -geoip-asn database given to replay, which may differ from the database in force when the log was written")
 		}
 	}
+	if p.UsesMethod() && s.MissingHTTPMethod > 0 {
+		notes = append(notes, fmt.Sprintf("%d replayed decision(s) have no http_method field (recorded by an older blink-gate); rules with match.method never match those entries", s.MissingHTTPMethod))
+	}
+	if p.UsesHeadersOrQuery() {
+		notes = append(notes, "header and query values are deliberately not written to decision logs (they can carry cookies, tokens or personal data), so match.headers / match.query conditions never match during replay")
+	}
+	if p.HasLimits() {
+		notes = append(notes, "limits buckets are simulated sequentially from each record's ts timestamp (second resolution); sub-second bursts and real arrival timing differ from live traffic, and state starts empty at the beginning of the log")
+	}
 	if p.Mode != policy.ModeEnforce {
 		notes = append(notes, fmt.Sprintf("candidate policy mode is %s: the candidate verdicts above are computed actions, not enforced responses", p.Mode))
 	}
-	notes = append(notes, "requests logged with a pass cookie (method pow/quiz) are replayed with verified: [challenge] satisfied; enforcement ratios are not simulated")
+	notes = append(notes, "requests logged with a pass cookie (method pow/quiz/metarefresh) are replayed with verified: [challenge] satisfied; css_load is replayed from the logged css_load flag; enforcement ratios are not simulated")
 	return notes
 }

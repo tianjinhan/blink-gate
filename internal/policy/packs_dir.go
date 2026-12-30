@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -54,6 +55,21 @@ func LoadWithPacks(path, packsDir string, set *verify.Set) (*Policy, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 
+	if err := checkDirectDuplicates(base.Rules); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	originDir, realPath, rootDir := resolveBaseDirs(path)
+	importCount := 0
+	if hasImportRule(base.Rules) {
+		ctx := newImportContext(rootDir)
+		expanded, err := resolveImports(base.Rules, originDir, realPath, ctx, true)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		base.Rules = expanded
+		importCount = ctx.count
+	}
+
 	entries, err := os.ReadDir(packsDir)
 	if err != nil {
 		return nil, fmt.Errorf("reading packs dir %s: %w", packsDir, err)
@@ -84,15 +100,25 @@ func LoadWithPacks(path, packsDir string, set *verify.Set) (*Policy, error) {
 		if err != nil {
 			return nil, fmt.Errorf("reading pack %s: %w", full, err)
 		}
-		pf, err := decodeStrict(data)
+		pf, err := decodePackFragment(data)
 		if err != nil {
 			return nil, fmt.Errorf("pack %s: %w", full, err)
 		}
-		if pf.Version != 0 && pf.Version != 1 {
-			return nil, fmt.Errorf("pack %s: version must be 1 (or omitted for a rules-only pack), got %d", full, pf.Version)
+		if pf.Version != nil && *pf.Version != 1 {
+			return nil, fmt.Errorf("pack %s: version must be 1 (or omitted for a rules-only pack), got %d", full, *pf.Version)
+		}
+		packRules := pf.Rules
+		if hasImportRule(packRules) {
+			ctx := newImportContext("")
+			expanded, err := resolveImports(packRules, "", full, ctx, false)
+			if err != nil {
+				return nil, fmt.Errorf("pack %s: %w", full, err)
+			}
+			packRules = expanded
+			importCount += ctx.count
 		}
 		mergedPacks++
-		for _, r := range pf.Rules {
+		for _, r := range packRules {
 			if prev, ok := byName[r.Name]; ok {
 				if canonicalRule(prev) != canonicalRule(r) {
 					return nil, fmt.Errorf("packs: rule %q in %s is defined differently in %s", r.Name, full, origin[r.Name])
@@ -110,12 +136,31 @@ func LoadWithPacks(path, packsDir string, set *verify.Set) (*Policy, error) {
 	if err != nil {
 		return nil, fmt.Errorf("merging packs: %w", err)
 	}
-	p, err := ParseWith(mergedData, set)
+	p, err := compileFile(base, mergedData, set)
 	if err != nil {
 		return nil, fmt.Errorf("%s + packs %s: %w", path, packsDir, err)
 	}
+	p.importCount = importCount
 	if mergedPacks == 0 {
 		p.warnings = append(p.warnings, fmt.Sprintf("packs-dir %s has no .yaml or .yml files; using %s alone", packsDir, path))
 	}
 	return p, nil
+}
+
+type packFragment struct {
+	Version      *int     `yaml:"version"`
+	Default      Action   `yaml:"default"`
+	Mode         Mode     `yaml:"mode"`
+	EnforceRatio *float64 `yaml:"enforce_ratio"`
+	Rules        []Rule   `yaml:"rules"`
+}
+
+func decodePackFragment(data []byte) (packFragment, error) {
+	var pf packFragment
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&pf); err != nil {
+		return packFragment{}, fmt.Errorf("parsing YAML: %w", err)
+	}
+	return pf, nil
 }
