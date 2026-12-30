@@ -15,6 +15,10 @@ Notable changes to blink-gate are recorded here. Entries follow the release tags
 
 ### Changed
 
+### Fixed
+- The built-in challenge page shipped without its proof-of-work script: the `/*__BLINK_POW_JS__*/` marker was stripped by `html/template` before the post-render `strings.Replace` ran, so `window.BlinkPoW` was undefined and every JavaScript-enabled visitor stalled on "Working…" instead of solving the puzzle. The script is now inlined through the template itself (`{{.PowJS}}`), and `TestPoWEndToEndAndCookieAttributes` asserts it is present.
+- The challenge mascot was encoded with URL-safe base64 (no `+` or `/`), which browsers rejected as `ERR_INVALID_URL`, so the capybara image never rendered. The data URI now uses standard base64, checked by `TestThemesAndRateLimit`.
+
 ## [0.5.0] - 2026-12-30
 
 ### Added

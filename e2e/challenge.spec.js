@@ -127,6 +127,8 @@ test.describe('Docker Compose end-to-end security net', () => {
       const question = await form.locator('.question').innerText();
       const answer = solveEnglishQuiz(question);
 
+      await form.locator('#answer').fill(String(answer));
+
       // Server refuses answers submitted faster than QuizMinDwell (2s default).
       await page.waitForTimeout(2500);
       await Promise.all([

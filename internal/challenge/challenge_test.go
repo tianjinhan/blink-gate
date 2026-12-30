@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -227,6 +229,9 @@ func TestPoWEndToEndAndCookieAttributes(t *testing.T) {
 	if !strings.Contains(body, "Checking your browser") {
 		t.Fatalf("expected English copy in page: %s", body[:200])
 	}
+	if !strings.Contains(body, "window.BlinkPoW") || !strings.Contains(body, "sha256Hex") {
+		t.Fatal("proof-of-work script was not inlined into challenge page")
+	}
 	csp := rr.Header().Get("Content-Security-Policy")
 	nonce := extractNonce(csp)
 	if nonce == "" || strings.Contains(csp, "unsafe-inline") {
@@ -407,6 +412,12 @@ func TestThemesAndRateLimit(t *testing.T) {
 	capTheme.ServeHTTP(rr2, httptest.NewRequest("GET", "/challenge", nil))
 	if !strings.Contains(rr2.Body.String(), `class="mascot"`) || !strings.Contains(rr2.Body.String(), "data:image/png;base64,") {
 		t.Fatal("capybara theme should embed the mascot")
+	}
+	b0 := strings.Index(rr2.Body.String(), "data:image/png;base64,")
+	rest := rr2.Body.String()[b0+len("data:image/png;base64,"):]
+	b64str := rest[:strings.IndexByte(rest, '"')]
+	if _, err := base64.StdEncoding.DecodeString(html.UnescapeString(b64str)); err != nil {
+		t.Fatalf("mascot data URI must use standard base64: %v", err)
 	}
 
 	// Tight issue limit (2/min, burst 2): third immediate request from same IP is 429.

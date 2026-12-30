@@ -12,6 +12,7 @@ package challenge
 import (
 	"bytes"
 	_ "embed"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -218,7 +219,8 @@ func New(cfg Config) (*Handler, error) {
 		return nil, fmt.Errorf("challenge: parsing page template: %w", err)
 	}
 
-	mascotURI := template.URL("data:image/png;base64," + b64(mascotPNG))
+	// PNG data URIs require standard (not URL-safe) base64.
+	mascotURI := template.URL("data:image/png;base64," + base64.StdEncoding.EncodeToString(mascotPNG))
 	return &Handler{
 		cfg:      cfg,
 		template: tmpl,
@@ -269,6 +271,7 @@ type pageData struct {
 	ShowMascot   bool
 	Mascot       template.URL
 	Ticket       string
+	PowJS        template.JS
 	QuizTicket   string
 	Next         string
 	Bits         int
@@ -451,7 +454,7 @@ func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, status int,
 		Lang: lang, SiteName: h.siteName(r), Nonce: nonce,
 		CSS: template.CSS(h.themeCSS), Theme: h.cfg.Theme,
 		ShowMascot: h.cfg.Theme == "capybara", Mascot: h.mascot,
-		Ticket: powTok, QuizTicket: quizTok, Next: next,
+		Ticket: powTok, PowJS: template.JS(powJS), QuizTicket: quizTok, Next: next,
 		Bits: h.bitsFor(ua), QuizQuestion: q.Question, Error: errText, ForceQuiz: forceQuiz,
 		VerifyPath: "/challenge/verify",
 		VerifyURL:  template.JS(`"/challenge/verify"`),
@@ -464,11 +467,9 @@ func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, status int,
 		http.Error(w, "template error", http.StatusInternalServerError)
 		return
 	}
-	body := strings.Replace(buf.String(), "/*__BLINK_POW_JS__*/", powJS, 1)
-
 	h.secureHeaders(w, nonce)
 	w.WriteHeader(status)
-	_, _ = io.WriteString(w, body)
+	_, _ = io.WriteString(w, buf.String())
 	h.emit("issued", "pow", r, ip, next)
 }
 
