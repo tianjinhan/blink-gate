@@ -145,6 +145,32 @@ func (p *Policy) UsesVerifiedProvider(name string) bool {
 	return false
 }
 
+// MissingRangeProviders lists, sorted, the range-table providers referenced by
+// the policy's `verified` conditions that s does not carry. Reverse-DNS
+// providers and the built-in challenge pass do not live in the range table, so
+// they are never reported. Callers that swap range tables without recompiling
+// the policy use this to refuse a table that would silently break a rule.
+func (p *Policy) MissingRangeProviders(s *verify.Set) []string {
+	if p == nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var missing []string
+	for _, cr := range p.Rules {
+		for _, name := range cr.verified {
+			if seen[name] || name == "challenge" || rdns.Supported(name) {
+				continue
+			}
+			seen[name] = true
+			if !s.Has(name) {
+				missing = append(missing, name)
+			}
+		}
+	}
+	sort.Strings(missing)
+	return missing
+}
+
 // RDNSVerifier answers whether an address belongs to a DNS-verified provider.
 // Implementations must answer from memory (a cache), never block on DNS.
 type RDNSVerifier interface {

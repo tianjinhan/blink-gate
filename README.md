@@ -122,8 +122,9 @@ The first rule wins, so the verified allow sits above the catch-all: a real Goog
 
 ```
 $ blink verifiers
-snapshot   2026-12-29
-providers  9
+snapshot      2026-12-29
+snapshot age  1 day
+providers     9
 
 provider        ranges
 applebot        24
@@ -146,6 +147,23 @@ Refresh the snapshot with `make verifiers`.
 ```
 
 The table is a snapshot compiled into the binary — a decision never waits on a DNS or HTTP call, and the binary still runs on a machine with no outbound network. `make verifiers` rebuilds it from the providers' own URLs, and a weekly workflow runs the same fetch and reports whether anything moved — it does not commit, because a snapshot only ships inside a release and a bot pushing it would leave a bot in the repository's contributor list. A provider that stops answering fails that run rather than quietly dropping out of the table. `-verifiers <file>` swaps in a table you maintain yourself.
+
+#### Range table refresh
+
+Point `-verifiers` at a JSON range-table file to replace the compiled-in snapshot, and update that file on your own schedule (cron, config management, or an init container). `blink` keeps a policy's `verified` rules working without a restart:
+
+- **Hot reload.** `-verifiers-poll` (default `1m`, `0` disables polling) checks the file for content changes and swaps the table with one atomic pointer store. Requests already in flight finish on the table they started with; the policy itself is not recompiled, and no network call happens on the request path. `SIGHUP` (`systemctl reload blink`) also reloads the range table first and then `policy.yaml`.
+- **Safe swaps only.** A candidate table replaces the live one only when it parses and still contains every range-table provider referenced by a policy `verified` rule. If a rule needs `gptbot` and the new file drops `gptbot`, the swap is **refused** and the old table stays in force — otherwise the rule would keep compiling in memory yet silently stop matching. Reverse-DNS providers and `challenge` are not range-table entries and never trigger a refusal. Unreadable or malformed JSON files are recorded as `failed` once per distinct content and keep the old table in force; fix the file to trigger a new attempt, or run `systemctl reload blink` to force a re-check.
+- **Staleness warnings.** At startup, after a successful swap, and once a day after that, `blink` warns in the log when the snapshot's `generated` date is older than `-verifiers-max-age` (default `2160h`, 90 days; `0` disables). `blink verifiers` also prints the snapshot age and appends the same warning past 90 days.
+- **Metrics.** `/metrics` exposes `blink_verifiers_snapshot_timestamp_seconds` (alert with `time() - blink_verifiers_snapshot_timestamp_seconds > 90 * 86400`), `blink_verifiers_providers`, and `blink_verifiers_reloads_total{result="ok|refused|failed"}`.
+
+Example systemd override for a self-maintained table, kept under `/etc` so the unit's `ProtectSystem=strict` and `ProtectHome=yes` do not block reads:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/blink serve -policy /etc/blink/policy.yaml -listen 127.0.0.1:9100 -log /var/log/blink/decisions.jsonl -verifiers /etc/blink/verifiers.json -verifiers-poll 1m
+
 
 What it proves is narrow, and worth stating plainly: the connection came from an address the provider says is theirs. It does not prove intent.
 
@@ -289,7 +307,7 @@ The defaults and knobs worth knowing:
 - **PoW difficulty is 19 bits on desktop and 16 on mobile.** 19 bits averages ~524k hashes — a fraction of a second on a laptop (measured at ~0.2s in our JS solver under Node) and roughly a couple of seconds on a phone, which is why phones get `-challenge-bits-mobile` (16 bits by default; set it to `0` to use 19 bits everywhere, or pass `-challenge-bits` to change desktop). Tickets carry the bits they were issued with, so a client cannot lower its own difficulty.
 - **No-JavaScript visitors actually get through, not a "turn JS on" wall.** Every page embeds a second form: a server-generated arithmetic or word puzzle derived from the ticket seed. `<noscript>` hides the PoW card and shows the quiz automatically; if JS is enabled but something goes wrong (or the visitor just prefers the question), a visible "JavaScript off? Answer a quick question instead" button switches to the same form. Quiz submissions must be at least 2 seconds old, are rate-limited per address, and earn a shorter-lived cookie (2h by default via `-challenge-quiz-ttl`, versus 24h for PoW) because integer answers are cheaper to guess than PoW.
 - **Cookie binding is `ip` by default.** Cookies bind to an address prefix — `/24` for IPv4 and `/48` for IPv6 — so mobile networks that reshuffle the bottom bits mid-session do not kick a reader out. `-cookie-bind ip+ua` also binds the exact User-Agent; `-cookie-bind none` binds nothing. Binding never happens by accepting headers from untrusted peers: `-trusted-proxies` applies to the challenge endpoints just like `/check`.
-- **Keys fail closed, and rotate cleanly.** Without `-challenge-key-file`, `-challenge-key` or `BLINK_CHALLENGE_KEY` of at least 32 bytes, `-challenge` refuses to start — it never falls back to an embedded shared key. Key files list one key per line (bare value or `name=value`, base64 or hex, `#` comments allowed). The **first** key signs new tickets and cookies; **every** key in the file verifies old ones. To rotate, prepend the new key, run `sudo systemctl restart blink` (challenge keys are read at process start; `SIGHUP` reloads only `policy.yaml`), and remove the old line after one cookie lifetime — nobody gets logged out mid-day. Prefer `-challenge-key-file` over `-challenge-key` on a shared host so the key does not show up in `ps`.
+- **Keys fail closed, and rotate cleanly.** Without `-challenge-key-file`, `-challenge-key` or `BLINK_CHALLENGE_KEY` of at least 32 bytes, `-challenge` refuses to start — it never falls back to an embedded shared key. Key files list one key per line (bare value or `name=value`, base64 or hex, `#` comments allowed). The **first** key signs new tickets and cookies; **every** key in the file verifies old ones. To rotate, prepend the new key, run `sudo systemctl restart blink` (challenge keys are read at process start; `SIGHUP` reloads `policy.yaml` and the `-verifiers` file), and remove the old line after one cookie lifetime — nobody gets logged out mid-day. Prefer `-challenge-key-file` over `-challenge-key` on a shared host so the key does not show up in `ps`.
 - **Themes and language.** `-challenge-theme capybara` (default: warm cream palette with an inline base64 capybara mascot) or `-challenge-theme clean` (no mascot, light/dark system colors, plain borders). `-challenge-site-name` overrides the site label in the header. Copy and quiz text switch automatically to Simplified Chinese when `Accept-Language` starts with `zh`, and English otherwise.
 - **Browser security headers and safe redirects.** Pages carry a per-response `Content-Security-Policy` using nonces for its inline script and styles (`default-src 'none'`, `img-src data:`, `connect-src 'self'`, `form-action 'self'`, no `unsafe-inline`), `Cache-Control: no-store` and `X-Robots-Tag: noindex, nofollow`. `next` accepts only same-origin relative paths starting with `/` (rejecting `//host`, `/\\host`, `/challenge` itself and absolute URLs), which blocks open-redirect phishing off your domain. Ticket issue and verify endpoints each have their own per-IP token-bucket rate limits; hitting them returns `429` with `Retry-After`.
 - **Already-passed visitors skip the page.** Visiting `/challenge` with a still-valid pass cookie redirects straight to `next` instead of making a reader solve twice (`?force=1` overrides this if you ever want to re-test).
@@ -401,7 +419,7 @@ Before enforcing anything, one last check that the challenge endpoint is real: a
 - `v0.1.1` — trusted-proxy boundary for forwarded headers, log backpressure, policy hash in every record, default rules that keep `robots.txt` reachable
 - `v0.2` — `blink report`, `enforce_ratio` rollout, SIGHUP reload, `/metrics`, policy packs, Caddy `forward_auth`, `verified` matcher on official ranges
 - `v0.3` — reverse DNS for providers without published ranges, `-any-path` with Traefik and Envoy configs, a reference challenge page *(current release)*
-- `unreleased` (on `main`) — `match.host`, built-in challenge page (`-challenge`) with PoW, a working no-JS question fallback, key rotation, two themes and cookie binding; benchmark suite and measured README figures; tag-triggered GitHub Releases with version injection; `report` challenge funnel and `report -explain`
+- `unreleased` (on `main`) — `match.host`, built-in challenge page (`-challenge`) with PoW, a working no-JS question fallback, key rotation, two themes and cookie binding; benchmark suite and measured README figures; tag-triggered GitHub Releases with version injection; `report` challenge funnel and `report -explain`; range-table hot reload (`-verifiers-poll`) and staleness warnings
 - `wink-sakura` — a theme pack for the challenge page: a few CSS variables and three images, applied over an existing challenge rather than replacing it
 
 ## Development
@@ -409,7 +427,9 @@ Before enforcing anything, one last check that the challenge endpoint is real: a
 ```bash
 make build      # ./blink with version stamped from git describe
 make test       # go test ./...
-make check      # gofmt check + go vet + go test -race ./... (what CI runs)
+make check      # gofmt + go vet + staticcheck + go test -race ./... (what CI runs)
+make lint       # gofmt + go vet + staticcheck (install: go install honnef.co/go/tools/cmd/staticcheck@v0.8.2)
+make vuln       # govulncheck ./... (needs network; CI runs it on main and weekly)
 make bench      # run benchmarks (internal/policy and internal/server)
 ```
 
@@ -417,6 +437,7 @@ make bench      # run benchmarks (internal/policy and internal/server)
 cmd/blink/          CLI: serve, check, report, version
 internal/policy/    policy parsing, validation, matching, sampling, hot swap
 internal/server/    /check, /healthz, /metrics
+internal/refresh/   range-table hot reload and staleness checks
 internal/checklog/  JSONL writer
 internal/metrics/   Prometheus text
 internal/verify/    official crawler ranges, compiled in

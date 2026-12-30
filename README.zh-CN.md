@@ -104,8 +104,9 @@ UA 是「声称」，任何人都能填任何值。`verified` 拿去核对的是
 
 ```
 $ blink verifiers
-snapshot   2026-12-29
-providers  9
+snapshot      2026-12-29
+snapshot age  1 day
+providers     9
 
 provider        ranges
 applebot        24
@@ -124,10 +125,27 @@ baiduspider  .baidu.com, .baidu.jp                 https://ziyuan.baidu.com/coll
 yandexbot    .yandex.ru, .yandex.net, .yandex.com  https://yandex.com/support/webmaster/en/robot-workings/check-yandex-robots
 
 Use these names in a rule: match: { verified: ["googlebot"] } or verified: ["baiduspider"].
-Refresh the snapshot with `make verifiers`. 每周一次的 workflow 会跑同一套抓取，有变化就报出来，但不替你提交：快照跟着发布走，让一个 bot 把提交推上去，仓库的贡献者列表里就永远留着它。
+Refresh the snapshot with `make verifiers`.
 ```
 
-这张表是编译进二进制的快照——判定不等 DNS、不等 HTTP，机器不出网也能跑。`make verifiers` 会按服务方自己的地址重新拉一遍，每周还有一个工作流自动刷新并提交结果；某个服务方拉不到时那次刷新直接失败，而不是让它悄悄从表里消失。`-verifiers <file>` 可以换成你自己维护的表。
+这张表是编译进二进制的快照——判定不等 DNS、不等 HTTP，机器不出网也能跑。`make verifiers` 会按服务方自己的地址重新拉一遍；每周一次的 workflow 会跑同一套抓取，有变化就报出来，但不替你提交（快照跟着发布走，让一个 bot 把提交推上去，仓库的贡献者列表里就永远留着它）。某个服务方拉不到时那次刷新直接失败，而不是让它悄悄从表里消失。`-verifiers <file>` 可以换成你自己维护的表。
+
+#### 范围表热刷新
+
+用 `-verifiers` 指向一份 JSON 范围表，就可以不依赖内置快照、按自己的节奏（cron、配置管理或 init 容器）更新文件，而 `blink` 不用重启就能让策略里的 `verified` 规则用上新表：
+
+- **热刷新。** `-verifiers-poll`（默认 `1m`，设为 `0` 关闭轮询）检查文件内容有没有变，变了就通过一次原子指针替换换上新表：正在处理中的请求仍用旧表判完，策略文件本身不会重新编译，判定路径上也不产生任何网络请求。`SIGHUP`（`systemctl reload blink`）会先重读范围表、再重读 `policy.yaml`。
+- **只换安全的表。** 候选表必须解析合法、且仍然包含当前策略 `verified` 规则引用到的每一个范围表 provider，才会被换上。比如某条规则依赖 `gptbot`，新表却把 `gptbot` 删了，这次替换会被**拒绝**（`refused`）并继续用旧表——否则那条规则在内存里照样存在，却永远匹配不到。反向 DNS 的 provider 和 `challenge` 本来就不在范围表里，不会触发误拒绝。文件读不到或 JSON 格式损坏记为 `failed` 并保留旧表，同一份损坏内容不会每个周期重复刷日志；改一下文件会触发下一次尝试，`systemctl reload blink` 也可以强制重查当前文件。
+- **过期提醒。** 启动时、每次换上新表后，以及此后每天一次，只要快照的 `generated` 日期比 `-verifiers-max-age`（默认 `2160h`，即 90 天；设为 `0` 关闭提醒）还老，日志就会打一条 `WARNING`。`blink verifiers` 也会打印 `snapshot age`，超过 90 天时附上同一句提醒。
+- **指标。** `/metrics` 提供 `blink_verifiers_snapshot_timestamp_seconds`（可直接配告警：`time() - blink_verifiers_snapshot_timestamp_seconds > 90 * 86400`）、`blink_verifiers_providers` 和 `blink_verifiers_reloads_total{result="ok|refused|failed"}`。
+
+如果用 systemd 自带的 `deploy/blink.service` 管外置表，建议放在 `/etc` 下，避开单元文件里 `ProtectSystem=strict` 和 `ProtectHome=yes` 的限制：
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/blink serve -policy /etc/blink/policy.yaml -listen 127.0.0.1:9100 -log /var/log/blink/decisions.jsonl -verifiers /etc/blink/verifiers.json -verifiers-poll 1m
+
 
 它能证明的范围很窄，值得说清：这条连接来自服务方声明的地址。它不证明意图。
 
@@ -269,7 +287,7 @@ rules:
 - **PoW 难度默认 19 bit，移动端自动降到 16 bit。** 19 bit 平均算约 52 万次 SHA-256，笔记本上不到半秒（我们的 JS 求解器在 Node 里实测约 0.2 秒），手机上要一两秒，所以手机默认走 `-challenge-bits-mobile` 16 bit（设成 `0` 表示手机也用 `-challenge-bits` 的难度，不加覆盖）。票据里签了它签发时的难度位数，客户端自己改低没用。
 - **没开 JavaScript 的访客真的能通过，而不是收到一句「请开启 JS」。** 页面里同时内嵌了一个服务端出题、表单提交的问答卡：纯加减法、单词字母计数之类的小题，答案由票据里的随机种子确定性地算出来，服务端不用记状态。浏览器禁了 JS 时 `<noscript>` 会自动收起 PoW 卡片、只显示问答表单；JS 开着但脚本没跑完（或者访客不想等）也可以点页面上那颗「没有开启 JavaScript？点这里答题验证」按钮切过去。问答必须提交前至少停留 2 秒、按 IP 限流，通过后发的 cookie 有效期更短（默认 2 小时，`-challenge-quiz-ttl` 可调，PoW 默认 24 小时）——因为整数答案比算力哈希更容易被穷举。
 - **cookie 绑定默认用 `ip`（按网段前缀容忍漂移）。** IPv4 绑 `/24`、IPv6 绑 `/48`：移动网络或者运营商 CGNAT 把地址末几位换掉时，读者不会被踢回验证页。想更严可以用 `-cookie-bind ip+ua`（连 User-Agent 一起绑），想放开跨网段就 `-cookie-bind none`。所有验证页的取 IP 逻辑和 `/check` 共用一套 `-trusted-proxies` 规则，不信陌生 peer 发来的 `X-Real-IP`。
-- **密钥必须配，换钥匙也不把在线读者踢下线。** 只要加了 `-challenge`，就必须通过 `-challenge-key-file`、`-challenge-key` 或环境变量 `BLINK_CHALLENGE_KEY` 提供至少 32 字节的密钥，缺了直接拒绝启动，绝不退回内置共享 token。密钥文件一行一把（裸值或 `kid=value`，支持 base64 或 hex，`#` 开头是注释）。**第一把**负责签新票，**文件里所有钥匙**都用来验旧票。轮换时把新钥匙加到第一行，重启 `blink` 服务（钥匙只在进程启动时读；`SIGHUP` 只重读 `policy.yaml`），等超过一个 cookie 生命周期后再删掉旧行，访客全程无感。多用户机器上优先用 `-challenge-key-file`，避免密钥出现在 `ps` 命令行里。
+- **密钥必须配，换钥匙也不把在线读者踢下线。** 只要加了 `-challenge`，就必须通过 `-challenge-key-file`、`-challenge-key` 或环境变量 `BLINK_CHALLENGE_KEY` 提供至少 32 字节的密钥，缺了直接拒绝启动，绝不退回内置共享 token。密钥文件一行一把（裸值或 `kid=value`，支持 base64 或 hex，`#` 开头是注释）。**第一把**负责签新票，**文件里所有钥匙**都用来验旧票。轮换时把新钥匙加到第一行，重启 `blink` 服务（钥匙只在进程启动时读；`SIGHUP` 重读 `policy.yaml` 和 `-verifiers` 范围表），等超过一个 cookie 生命周期后再删掉旧行，访客全程无感。多用户机器上优先用 `-challenge-key-file`，避免密钥出现在 `ps` 命令行里。
 - **两套主题，文案自动中英切换。** `-challenge-theme capybara`（默认：暖奶油色底 + 内嵌 base64 水豚头像，不额外发图片请求）或 `-challenge-theme clean`（干净卡片、无吉祥物、跟随系统深浅色）。`-challenge-site-name` 可自定义页面顶部显示的站名。浏览器 `Accept-Language` 以 `zh` 开头时整页文案和题目是中文，否则是英文。
 - **页面安全和跳转安全。** 每次响应带独立 nonce 的严格 CSP（`default-src 'none'`，`script-src` / `style-src` 只放行当次 nonce，没有 `unsafe-inline`，外加 `connect-src 'self'`、`form-action 'self'`、`img-src data:`），以及 `Cache-Control: no-store`、`X-Robots-Tag: noindex, nofollow`。跳回的 `next` 只接受 `/` 开头且不以 `//`、`/\` 开头的相对路径（`/challenge` 自身和站外链接一律改写为 `/`），不会被人拿去做开放重定向钓鱼。发票和验票接口各自有按 IP 的令牌桶限速，触发后返回 `429` 并带 `Retry-After`。
 - **已经过了验证的人不再重复算题。** 带着有效 `blink_pass` 再访问 `/challenge`，会直接 302 回 `next`（想手动重测可以带 `?force=1`）。
@@ -381,7 +399,7 @@ blink_policy_mode{mode="enforce"} 1
 - `v0.1.1` — 转发头的可信边界、日志背压、每条记录带策略哈希、默认规则保证 `robots.txt` 可达
 - `v0.2` — `blink report`、`enforce_ratio` 灰度、SIGHUP 热重载、`/metrics`、策略包、Caddy `forward_auth`、按官方网段核验的 `verified`
 - `v0.3` — 给不公布网段的服务方补反向 DNS、`-any-path` 与 Traefik / Envoy 配置、一份参考验证页（当前最新 tag）
-- 未发布（在 `main` 上开发中）— `match.host` 域名匹配；`-challenge` 内置挑战页（PoW、能真正提交的免 JS 问答兜底、多密钥轮换、`capybara` / `clean` 两套主题、默认按 `ip` 网段绑 cookie）；`make bench` 基准测试与 README 实测数据；推送 tag 自动发版并注入版本号；`report` 挑战漏斗与 `report -explain`
+- 未发布（在 `main` 上开发中）— `match.host` 域名匹配；`-challenge` 内置挑战页（PoW、能真正提交的免 JS 问答兜底、多密钥轮换、`capybara` / `clean` 两套主题、默认按 `ip` 网段绑 cookie）；`make bench` 基准测试与 README 实测数据；推送 tag 自动发版并注入版本号；`report` 挑战漏斗与 `report -explain`；范围表运行期热刷新（`-verifiers-poll`）与快照过期提醒
 - `wink-sakura` — 验证页的可换肤主题包：几个 CSS 变量加三张图，套在已有验证页上，而不是替换它
 
 ## 开发
@@ -389,7 +407,9 @@ blink_policy_mode{mode="enforce"} 1
 ```bash
 make build      # 生成 ./blink，并从 git tag 注入版本号
 make test       # go test ./...
-make check      # gofmt + go vet + go test -race ./...（CI 跑的就是它）
+make check      # gofmt + go vet + staticcheck + go test -race ./...（CI 跑的就是它）
+make lint       # gofmt + go vet + staticcheck（安装：go install honnef.co/go/tools/cmd/staticcheck@v0.8.2）
+make vuln       # govulncheck ./...（需要联网，CI 在推 main 和每周一定时跑）
 make bench      # 跑基准测试
 ```
 

@@ -20,13 +20,16 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.22'
+          go-version: '1.26'
 
       - name: verify version injection
         run: |
           got="$(go run -ldflags "-X main.version=${GITHUB_REF_NAME}" ./cmd/blink version)"
           echo "$got"
           test "$got" = "blink-gate ${GITHUB_REF_NAME}"
+
+      - name: install staticcheck
+        run: go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
 
       - name: test
         run: make check

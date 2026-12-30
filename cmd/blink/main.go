@@ -30,6 +30,7 @@ import (
 	"github.com/tianjinhan/blink-gate/internal/metrics"
 	"github.com/tianjinhan/blink-gate/internal/policy"
 	"github.com/tianjinhan/blink-gate/internal/rdns"
+	"github.com/tianjinhan/blink-gate/internal/refresh"
 	"github.com/tianjinhan/blink-gate/internal/report"
 	"github.com/tianjinhan/blink-gate/internal/server"
 	"github.com/tianjinhan/blink-gate/internal/verify"
@@ -37,6 +38,10 @@ import (
 
 // version is injected at build time: -ldflags "-X main.version=v0.1.0"
 var version = "0.3.0-dev"
+
+// defaultVerifiersMaxAge is how old a range-table snapshot may get before
+// `serve` and `verifiers` suggest running `make verifiers`.
+const defaultVerifiersMaxAge = 90 * 24 * time.Hour
 
 func main() {
 	log.SetFlags(log.LstdFlags)
@@ -99,6 +104,10 @@ func cmdServe(args []string) error {
 			"comma-separated addresses/CIDRs whose X-Real-IP and X-Forwarded-For are believed; none trusts no peer")
 		verifiersPath = fs.String("verifiers", "",
 			"range table for `verified` conditions; empty uses the snapshot compiled into the binary")
+		verifiersPoll = fs.Duration("verifiers-poll", time.Minute,
+			"when -verifiers is set, how often to check the file for changes and hot-swap it (0 disables polling; SIGHUP still reloads)")
+		verifiersMaxAge = fs.Duration("verifiers-max-age", defaultVerifiersMaxAge,
+			"warn when the range table snapshot is older than this (0 disables the staleness warning)")
 		rdnsTTL    = fs.Duration("rdns-ttl", 12*time.Hour, "how long a confirmed reverse-DNS check is cached")
 		rdnsNegTTL = fs.Duration("rdns-negative-ttl", time.Hour, "how long a non-matching reverse-DNS answer is cached")
 		verbose    = fs.Bool("verbose", false, "echo each decision to stderr")
@@ -128,8 +137,12 @@ func cmdServe(args []string) error {
 	}
 
 	set := verify.Default()
+	var rawVerifiers []byte
 	if *verifiersPath != "" {
-		if set, err = verify.Load(*verifiersPath); err != nil {
+		if rawVerifiers, err = os.ReadFile(*verifiersPath); err != nil {
+			return fmt.Errorf("%s: %w", *verifiersPath, err)
+		}
+		if set, err = verify.Parse(rawVerifiers); err != nil {
 			return fmt.Errorf("%s: %w", *verifiersPath, err)
 		}
 	}
@@ -173,6 +186,29 @@ func cmdServe(args []string) error {
 		return lg.Dropped(), lg.WriteErrors()
 	}
 	reg.RdnsStats = rdCache.Stats
+	reg.VerifiersStats = func() (time.Time, int) {
+		cur := store.Get()
+		if cur == nil || cur.Verifiers() == nil {
+			return time.Time{}, 0
+		}
+		v := cur.Verifiers()
+		return v.Generated(), len(v.Providers())
+	}
+
+	vrel := &refresh.Verifiers{
+		Store:    store,
+		OnResult: reg.VerifiersReload,
+	}
+	if len(rawVerifiers) > 0 {
+		vrel.Path = *verifiersPath
+		vrel.Seed(rawVerifiers)
+		switch {
+		case *verifiersPoll > 0:
+			log.Printf("range table file: %s, checking for changes every %s (SIGHUP also reloads it)", *verifiersPath, *verifiersPoll)
+		default:
+			log.Printf("range table file: %s, periodic polling disabled, SIGHUP reloads it", *verifiersPath)
+		}
+	}
 
 	var chalHandler *challenge.Handler
 	if *chalEnabled {
@@ -241,8 +277,15 @@ func cmdServe(args []string) error {
 	// invisible until the numbers stop making sense.
 	go reportLogHealth(ctx, lg)
 
-	// SIGHUP reloads the policy; a bad file keeps the old one running.
-	go reloadOnSignal(ctx, *policyPath, set, rdCache, store, reg)
+	// SIGHUP reloads the policy (and the range table file, if one is set); a bad
+	// file keeps the old one running.
+	go reloadOnSignal(ctx, *policyPath, vrel, rdCache, store, reg)
+
+	// Range table polling and staleness warnings run on their own schedule.
+	if w := refresh.StaleWarning(p.Verifiers(), *verifiersMaxAge, time.Now()); w != "" {
+		log.Printf("WARNING: %s", w)
+	}
+	go runVerifiersMaintenance(ctx, vrel, *verifiersPoll, store, *verifiersMaxAge)
 
 	go func() {
 		log.Printf("listening on %s", *listen)
@@ -271,9 +314,11 @@ func logPolicy(p *policy.Policy, path string) {
 		p.Verifiers().Generated().Format("2006-01-02"))
 }
 
-// reloadOnSignal replaces the policy on SIGHUP. Nothing is swapped unless the
-// new file parses: a typo reloads into the old policy, not into an outage.
-func reloadOnSignal(ctx context.Context, path string, set *verify.Set, rdCache *rdns.Cache, store *policy.Store, reg *metrics.Registry) {
+// reloadOnSignal reloads the range table (when -verifiers is set) and the policy
+// on SIGHUP. Nothing is swapped unless the new file parses, and a policy rule
+// referencing a missing provider refuses the policy, so a typo reloads into the
+// old configuration rather than an outage.
+func reloadOnSignal(ctx context.Context, path string, vrel *refresh.Verifiers, rdCache *rdns.Cache, store *policy.Store, reg *metrics.Registry) {
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGHUP)
 	defer signal.Stop(ch)
@@ -283,9 +328,13 @@ func reloadOnSignal(ctx context.Context, path string, set *verify.Set, rdCache *
 		case <-ctx.Done():
 			return
 		case <-ch:
-			// Re-read the current set rather than the startup snapshot: `blink verifiers`
-			// hot-reloads may have replaced it while the process was running.
-			cur := set
+			// Refresh the range table first so the policy compiles against the
+			// table in force. A broken range table is refused by vrel without
+			// blocking a policy edit in the same reload.
+			if vrel != nil {
+				vrel.Reload(true)
+			}
+			cur := verify.Default()
 			if inForce := store.Get(); inForce != nil && inForce.Verifiers() != nil {
 				cur = inForce.Verifiers()
 			}
@@ -301,6 +350,41 @@ func reloadOnSignal(ctx context.Context, path string, set *verify.Set, rdCache *
 			reg.SetPolicy(len(next.Rules), string(next.Mode))
 			logPolicy(next, path)
 			log.Printf("reloaded")
+		}
+	}
+}
+
+// runVerifiersMaintenance polls the -verifiers file (when polling is enabled)
+// and re-checks snapshot staleness once a day.
+func runVerifiersMaintenance(ctx context.Context, vrel *refresh.Verifiers, poll time.Duration, store *policy.Store, maxAge time.Duration) {
+	var pollC <-chan time.Time
+	if vrel != nil && vrel.Path != "" && poll > 0 {
+		t := time.NewTicker(poll)
+		defer t.Stop()
+		pollC = t.C
+	}
+	ageTicker := time.NewTicker(24 * time.Hour)
+	defer ageTicker.Stop()
+
+	warnStale := func() {
+		if store == nil || store.Get() == nil {
+			return
+		}
+		if w := refresh.StaleWarning(store.Get().Verifiers(), maxAge, time.Now()); w != "" {
+			log.Printf("WARNING: %s", w)
+		}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-pollC:
+			if vrel.Reload(false) {
+				warnStale()
+			}
+		case <-ageTicker.C:
+			warnStale()
 		}
 	}
 }
@@ -483,6 +567,16 @@ func cmdVerifiers(args []string) error {
 
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintf(tw, "snapshot\t%s\n", set.Generated().Format("2006-01-02"))
+	if age, ok := refresh.SnapshotAge(set, time.Now()); ok {
+		days := int(age.Hours() / 24)
+		unit := "days"
+		if days == 1 {
+			unit = "day"
+		}
+		fmt.Fprintf(tw, "snapshot age\t%d %s\n", days, unit)
+	} else {
+		fmt.Fprintf(tw, "snapshot age\tunknown (no generated date)\n")
+	}
 	fmt.Fprintf(tw, "providers\t%d\n\n", len(set.Providers()))
 	fmt.Fprintf(tw, "provider\tranges\n")
 	for _, name := range set.Providers() {
@@ -503,6 +597,9 @@ func cmdVerifiers(args []string) error {
 
 	fmt.Fprintln(os.Stdout, "\nUse these names in a rule: match: { verified: [\"googlebot\"] } or verified: [\"baiduspider\"].")
 	fmt.Fprintln(os.Stdout, "Refresh the snapshot with `make verifiers`.")
+	if w := refresh.StaleWarning(set, defaultVerifiersMaxAge, time.Now()); w != "" {
+		fmt.Fprintf(os.Stdout, "\nwarning: %s\n", w)
+	}
 	return nil
 }
 

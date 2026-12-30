@@ -7,10 +7,11 @@ Bug reports, crawler signatures and policy ideas are all useful. A few things to
 ```bash
 make build      # ./blink
 make test       # go test ./...
-make check      # gofmt + vet + test, what CI runs
+make check      # gofmt + vet + staticcheck + test, what CI runs
+make vuln       # govulncheck ./... (needs network; CI runs it on main and weekly)
 ```
 
-Run `make check` before pushing; the CI job is the same commands and will fail on unformatted code.
+Run `make check` before pushing; the CI job runs the same `make check` (with `staticcheck@v0.8.2` installed) and will fail on unformatted code or staticcheck findings.
 
 ## What a good change looks like
 

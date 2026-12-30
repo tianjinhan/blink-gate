@@ -5,6 +5,12 @@ Notable changes to blink-gate are recorded here. Entries follow the release tags
 ## [Unreleased]
 
 ### Added
+- Range-table hot reload and freshness checks for `-verifiers`:
+  - `-verifiers-poll` (default `1m`, `0` disables) polls the file for content changes and atomically swaps the table via `Policy.UseVerifiers` without recompiling or replacing the policy; `SIGHUP` reloads the range table before reloading `policy.yaml`.
+  - A candidate table is refused unless it parses and still contains every range-table provider referenced by the policy's `verified` rules (reverse-DNS providers and `challenge` are exempt), so a broken table can never silently disable a rule. Identical broken or refused content is reported once instead of on every poll tick.
+  - Staleness warnings at startup, after a swap and once a day when the snapshot is older than `-verifiers-max-age` (default `2160h` = 90 days, `0` disables); `blink verifiers` now prints `snapshot age`.
+  - Prometheus metrics: `blink_verifiers_snapshot_timestamp_seconds`, `blink_verifiers_providers` and `blink_verifiers_reloads_total{result="ok|refused|failed"}`.
+- Lint and vulnerability gates: `staticcheck` joins `make check` (now `make lint` + `go test -race`) and CI, plus a separate `govulncheck` CI job running on pushes to `main` and weekly (`make vuln` locally).
 - Built-in challenge page (opt-in with `serve -challenge`), served from the same binary on `/challenge` and `/challenge/verify`:
   - Browser proof of work (`SHA-256(ticket + ":" + nonce)`) with pure-JS hashing that works on plain HTTP as well as HTTPS, chunked on `setTimeout` so the page stays responsive. Default difficulty is 19 leading zero bits, with 16 for mobile user agents (`-challenge-bits-mobile`, `0` disables the override).
   - Signed, expiring HMAC tickets (90s default) and pass cookies (`blink_pass`, 24h default) — the gate keeps no per-visitor state and scales horizontally by sharing a key file.
@@ -26,6 +32,9 @@ Notable changes to blink-gate are recorded here. Entries follow the release tags
 ### Fixed
 - `SIGHUP` policy reload now loads against the current verifier range table held by the policy store instead of the table captured at startup.
 - Hex-encoded 64-character signing keys are decoded as hex before base64 is attempted (hex is also a subset of base64 and previously decoded into different bytes).
+
+### Changed
+- CI and release builds compile with Go `1.26` instead of the end-of-life Go `1.22` toolchain, so published binaries and `govulncheck` runs include current standard-library security fixes (`go.mod` keeps `go 1.22` as the minimum language version).
 
 ## [0.3.0] - 2026-12-30
 

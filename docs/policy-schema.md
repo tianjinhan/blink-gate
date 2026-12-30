@@ -125,7 +125,12 @@ Providers come from two sources, and `blink verifiers` lists both:
   `google-user`, `bingbot`, `gptbot`, `oai-searchbot`, `chatgpt-user`, `applebot`,
   `duckduckbot`. `-verifiers <file>` points the gate at a table you build
   yourself, and `make verifiers` refreshes the bundled one from the providers'
-  own URLs.
+  own URLs. When `-verifiers` is set, the file is reloaded on `SIGHUP` and polled
+  for content changes every `-verifiers-poll` (default `1m`, `0` disables).
+  A candidate table is refused if it fails to parse or drops a range-table
+  provider referenced by any policy `verified` rule, leaving the previous table
+  in force. `-verifiers-max-age` (default `2160h`, 90 days, `0` disables) controls
+  staleness warnings in the log and on `blink verifiers`.
 - **Reverse DNS** (forward-confirmed, cached): `baiduspider` (`.baidu.com`,
   `.baidu.jp`) and `yandexbot` (`.yandex.ru`, `.yandex.net`, `.yandex.com`).
   These operators publish no range file and document reverse DNS plus a forward

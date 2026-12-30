@@ -37,6 +37,10 @@ type Registry struct {
 	reloadsOK     atomic.Uint64
 	reloadsFailed atomic.Uint64
 
+	verReloadsOK      atomic.Uint64
+	verReloadsRefused atomic.Uint64
+	verReloadsFailed  atomic.Uint64
+
 	chalIssued   atomic.Uint64
 	chalVerified atomic.Uint64
 	chalFailed   atomic.Uint64
@@ -51,6 +55,9 @@ type Registry struct {
 	LogStats func() (dropped, writeErrors uint64)
 	// RdnsStats, when set, is called at scrape time to report the reverse-DNS cache.
 	RdnsStats func() rdns.Stats
+	// VerifiersStats, when set, is called at scrape time to report the range
+	// table snapshot date and provider count currently in force.
+	VerifiersStats func() (generated time.Time, providers int)
 }
 
 // New returns an empty registry.
@@ -127,6 +134,22 @@ func (r *Registry) ReloadFailed() {
 	}
 }
 
+// VerifiersReload counts range-table reload attempts by result:
+// "ok", "refused" (missing a provider the policy needs) or "failed" (bad file).
+func (r *Registry) VerifiersReload(result string) {
+	if r == nil {
+		return
+	}
+	switch result {
+	case "ok":
+		r.verReloadsOK.Add(1)
+	case "refused":
+		r.verReloadsRefused.Add(1)
+	case "failed":
+		r.verReloadsFailed.Add(1)
+	}
+}
+
 // Handler serves the registry.
 func (r *Registry) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -182,6 +205,25 @@ func (r *Registry) Write(w io.Writer) error {
 	b.WriteString("# TYPE blink_policy_reloads_total counter\n")
 	fmt.Fprintf(&b, "blink_policy_reloads_total{result=\"ok\"} %d\n", r.reloadsOK.Load())
 	fmt.Fprintf(&b, "blink_policy_reloads_total{result=\"failed\"} %d\n", r.reloadsFailed.Load())
+
+	b.WriteString("# HELP blink_verifiers_reloads_total Range table reload attempts by result.\n")
+	b.WriteString("# TYPE blink_verifiers_reloads_total counter\n")
+	fmt.Fprintf(&b, "blink_verifiers_reloads_total{result=\"ok\"} %d\n", r.verReloadsOK.Load())
+	fmt.Fprintf(&b, "blink_verifiers_reloads_total{result=\"refused\"} %d\n", r.verReloadsRefused.Load())
+	fmt.Fprintf(&b, "blink_verifiers_reloads_total{result=\"failed\"} %d\n", r.verReloadsFailed.Load())
+	if r.VerifiersStats != nil {
+		gen, providers := r.VerifiersStats()
+		var ts int64
+		if !gen.IsZero() {
+			ts = gen.Unix()
+		}
+		b.WriteString("# HELP blink_verifiers_snapshot_timestamp_seconds Unix timestamp of the range table snapshot date in force (0 if undated).\n")
+		b.WriteString("# TYPE blink_verifiers_snapshot_timestamp_seconds gauge\n")
+		fmt.Fprintf(&b, "blink_verifiers_snapshot_timestamp_seconds %d\n", ts)
+		b.WriteString("# HELP blink_verifiers_providers Number of crawler providers in the range table in force.\n")
+		b.WriteString("# TYPE blink_verifiers_providers gauge\n")
+		fmt.Fprintf(&b, "blink_verifiers_providers %d\n", providers)
+	}
 
 	if r.RdnsStats != nil {
 		st := r.RdnsStats()

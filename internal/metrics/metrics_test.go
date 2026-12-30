@@ -33,6 +33,9 @@ func TestWriteRendersCounters(t *testing.T) {
 		`blink_log_write_errors_total 2`,
 		`blink_policy_reloads_total{result="ok"} 1`,
 		`blink_policy_reloads_total{result="failed"} 1`,
+		`blink_verifiers_reloads_total{result="ok"} 0`,
+		`blink_verifiers_reloads_total{result="refused"} 0`,
+		`blink_verifiers_reloads_total{result="failed"} 0`,
 		`blink_policy_rules 3`,
 		`blink_policy_mode{mode="enforce"} 1`,
 	}
@@ -76,6 +79,33 @@ func TestRdnsMetricsAreRenderedWhenConfigured(t *testing.T) {
 	} {
 		if !strings.Contains(b.String(), want) {
 			t.Errorf("missing %q in metrics output", want)
+		}
+	}
+}
+
+func TestVerifiersMetricsRendered(t *testing.T) {
+	r := New()
+	gen := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	r.VerifiersStats = func() (time.Time, int) { return gen, 9 }
+	r.VerifiersReload("ok")
+	r.VerifiersReload("ok")
+	r.VerifiersReload("refused")
+	r.VerifiersReload("failed")
+
+	var b strings.Builder
+	if err := r.Write(&b); err != nil {
+		t.Fatal(err)
+	}
+	out := b.String()
+	for _, want := range []string{
+		`blink_verifiers_reloads_total{result="ok"} 2`,
+		`blink_verifiers_reloads_total{result="refused"} 1`,
+		`blink_verifiers_reloads_total{result="failed"} 1`,
+		`blink_verifiers_snapshot_timestamp_seconds 1796083200`,
+		`blink_verifiers_providers 9`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in metrics output:\n%s", want, out)
 		}
 	}
 }
