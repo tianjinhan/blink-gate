@@ -17,7 +17,7 @@
 -- X-Original-Host and X-Original-UA. See examples/openresty/nginx.conf.
 
 local ngx = ngx
-local http = ngx.HTTP
+local http_get = ngx.HTTP_GET
 
 local M = {
     _VERSION = "0.6.0",
@@ -65,7 +65,7 @@ function M.access(opts)
     ngx.var.blink_original_uri = uri
 
     local res, err = ngx.location.capture(capture_location, {
-        method = http.GET,
+        method = http_get,
         body = nil,
         always_ignore_body = true,
         share_all_vars = false,
