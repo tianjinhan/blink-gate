@@ -2,10 +2,20 @@ apiVersion: v2
 name: blink-gate
 description: Policy gate (allow / challenge / deny) with a built-in proof-of-work challenge, designed to run alongside nginx or a reverse proxy.
 type: application
-version: 0.1.0
+version: 0.1.1
 appVersion: "edge"
 home: https://github.com/tianjinhan/blink-gate
+icon: https://raw.githubusercontent.com/tianjinhan/blink-gate/main/internal/challenge/web/mascot.png
 sources:
   - https://github.com/tianjinhan/blink-gate
 maintainers:
   - name: JinhanTian
+keywords:
+  - bot-mitigation
+  - proof-of-work
+  - nginx
+  - auth-request
+  - ai-crawlers
+annotations:
+  artifacthub.io/category: security
+  artifacthub.io/license: MIT

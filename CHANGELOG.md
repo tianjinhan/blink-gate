@@ -14,6 +14,8 @@ Notable changes to blink-gate are recorded here. Entries follow the release tags
 - Playwright real-browser E2E suite in `e2e/` and `.github/workflows/e2e.yml` running the `examples/docker` Compose stack in GitHub Actions: normal browser 200, `GPTBot` 403, `robots.txt` reachable, PoW challenge solved in Chromium JS with cookie and reload verification, forged cookie rejected, and the no-JS quiz fallback with a real form submission.
 
 ### Changed
+- Chart `0.1.1`: adds an icon, keywords and Artifact Hub annotations, so `helm lint` no longer reports a missing icon. The install snippet in the chart README now defaults to `appVersion` (`edge`) instead of `--set image.tag=v0.6.0`, which pointed at a tag that does not exist yet and would have failed with `ImagePullBackOff`.
+- Every workflow moved to the current GitHub Actions majors (`checkout@v7`, `setup-go@v7`, `setup-node@v7`, `upload-artifact@v7`, `setup-helm@v5`), all running on Node 24; the "Node.js 20 is deprecated" annotation no longer appears.
 
 ### Fixed
 - The built-in challenge page shipped without its proof-of-work script: the `/*__BLINK_POW_JS__*/` marker was stripped by `html/template` before the post-render `strings.Replace` ran, so `window.BlinkPoW` was undefined and every JavaScript-enabled visitor stalled on "Working…" instead of solving the puzzle. The script is now inlined through the template itself (`{{.PowJS}}`), and `TestPoWEndToEndAndCookieAttributes` asserts it is present.
