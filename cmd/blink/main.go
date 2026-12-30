@@ -25,6 +25,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/tianjinhan/blink-gate/internal/challenge"
 	"github.com/tianjinhan/blink-gate/internal/checklog"
 	"github.com/tianjinhan/blink-gate/internal/metrics"
 	"github.com/tianjinhan/blink-gate/internal/policy"
@@ -103,6 +104,19 @@ func cmdServe(args []string) error {
 		verbose    = fs.Bool("verbose", false, "echo each decision to stderr")
 		anyPath    = fs.Bool("any-path", false,
 			"treat every path except /healthz and /metrics as a check, for proxies that append the original path (Traefik, Envoy)")
+		chalEnabled  = fs.Bool("challenge", false, "serve the built-in challenge page on /challenge and accept its pass cookies")
+		chalKey      = fs.String("challenge-key", "", "HMAC signing key (32+ bytes, base64 or hex); prefer -challenge-key-file or BLINK_CHALLENGE_KEY so it stays out of process listings")
+		chalKeyFile  = fs.String("challenge-key-file", "", "file containing the HMAC signing key, or several lines (first line signs, the rest still verify old tickets/cookies for smooth rotation)")
+		chalBits     = fs.Int("challenge-bits", 19, "proof-of-work difficulty in leading zero bits (default 19)")
+		chalMobileB  = fs.Int("challenge-bits-mobile", 16, "difficulty for mobile browsers (0 = use -challenge-bits for everyone)")
+		cookieBind   = fs.String("cookie-bind", "ip", "what a pass cookie binds to: ip (/24 for IPv4, /48 for IPv6), ip+ua, or none")
+		cookieName   = fs.String("cookie-name", "blink_pass", "name of the pass cookie")
+		cookieSecure = fs.String("cookie-secure", "auto", "Secure flag on the pass cookie: auto (HTTPS requests only), always, or never")
+		chalTTL      = fs.Duration("challenge-ttl", 24*time.Hour, "lifetime of a proof-of-work pass cookie")
+		chalQuizTTL  = fs.Duration("challenge-quiz-ttl", 2*time.Hour, "lifetime of a quiz pass cookie (shorter because answers can be guessed)")
+		chalTktTTL   = fs.Duration("challenge-ticket-ttl", 90*time.Second, "lifetime of a challenge ticket")
+		chalTheme    = fs.String("challenge-theme", "capybara", "built-in page theme: capybara or clean")
+		chalSite     = fs.String("challenge-site-name", "", "site name printed on the challenge page (default: the request's Host)")
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -160,6 +174,47 @@ func cmdServe(args []string) error {
 	}
 	reg.RdnsStats = rdCache.Stats
 
+	var chalHandler *challenge.Handler
+	if *chalEnabled {
+		kr, err := loadChallengeKeys(*chalKey, *chalKeyFile)
+		if err != nil {
+			return err
+		}
+		chalHandler, err = challenge.New(challenge.Config{
+			Keys:          kr,
+			Bits:          *chalBits,
+			MobileBits:    *chalMobileB,
+			TicketTTL:     *chalTktTTL,
+			CookieTTL:     *chalTTL,
+			QuizCookieTTL: *chalQuizTTL,
+			CookieBind:    *cookieBind,
+			CookieName:    *cookieName,
+			CookieSecure:  *cookieSecure,
+			Theme:         *chalTheme,
+			SiteName:      *chalSite,
+			ClientIP:      func(r *http.Request) netip.Addr { return server.ClientIP(r, trusted) },
+			IsHTTPS: func(r *http.Request) bool {
+				proto := r.Header.Get("X-Forwarded-Proto")
+				return isTrustedAddr(r, trusted) && proto == "https"
+			},
+			Log:     lg,
+			OnEvent: reg.ObserveChallenge,
+		})
+		if err != nil {
+			return err
+		}
+		usesChallenge := policyUsesChallenge(p)
+		mobileLabel := fmt.Sprintf("%d", *chalMobileB)
+		if *chalMobileB == 0 {
+			mobileLabel = fmt.Sprintf("%d (no mobile override)", *chalBits)
+		}
+		log.Printf("built-in challenge enabled on /challenge: bits=%d mobile=%s cookie-bind=%s cookie=%q ttl=%s theme=%s (policy rules mentioning verified: [challenge]: %t)",
+			*chalBits, mobileLabel, *cookieBind, *cookieName, chalTTL.String(), *chalTheme, usesChallenge)
+		if !usesChallenge {
+			log.Printf("note: no rule in %s mentions verified: [challenge]; challenge cookies will only pass once a rule matches them", *policyPath)
+		}
+	}
+
 	srv := &http.Server{
 		Addr: *listen,
 		Handler: server.Handler(server.Config{
@@ -169,6 +224,7 @@ func cmdServe(args []string) error {
 			Metrics:        reg,
 			Verbose:        *verbose,
 			AnyPath:        *anyPath,
+			Challenge:      chalHandler,
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       30 * time.Second,
@@ -227,7 +283,13 @@ func reloadOnSignal(ctx context.Context, path string, set *verify.Set, rdCache *
 		case <-ctx.Done():
 			return
 		case <-ch:
-			next, err := policy.LoadWith(path, set)
+			// Re-read the current set rather than the startup snapshot: `blink verifiers`
+			// hot-reloads may have replaced it while the process was running.
+			cur := set
+			if inForce := store.Get(); inForce != nil && inForce.Verifiers() != nil {
+				cur = inForce.Verifiers()
+			}
+			next, err := policy.LoadWith(path, cur)
 			if err != nil {
 				reg.ReloadFailed()
 				log.Printf("reload refused, the policy in force is unchanged: %v", err)
@@ -334,6 +396,8 @@ func cmdCheck(args []string) error {
 		ipStr      = fs.String("ip", "", "client address")
 		ua         = fs.String("ua", "", "User-Agent")
 		path       = fs.String("path", "/", "request path")
+		host       = fs.String("host", "", "Host header the visitor asked for (for match.host rules)")
+		pass       = fs.String("pass", "", "simulate a valid challenge cookie earned by this method: pow or quiz (for verified: [challenge] rules)")
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -347,7 +411,13 @@ func cmdCheck(args []string) error {
 		fmt.Fprintf(os.Stderr, "policy warning: %s\n", w)
 	}
 
-	req := policy.Request{UA: *ua, Path: *path}
+	req := policy.Request{UA: *ua, Path: *path, Host: *host}
+	if *pass != "" {
+		if *pass != "pow" && *pass != "quiz" {
+			return fmt.Errorf("-pass must be pow or quiz, got %q", *pass)
+		}
+		req.Passed = append(req.Passed, "challenge")
+	}
 	if *ipStr != "" {
 		addr, err := netip.ParseAddr(*ipStr)
 		if err != nil {
@@ -385,13 +455,15 @@ func cmdReport(args []string) error {
 	fs := flag.NewFlagSet("report", flag.ContinueOnError)
 	logPath := fs.String("log", "decisions.jsonl", "decision log to read; - reads stdin")
 	top := fs.Int("top", 8, "rows kept in each ranking")
+	explain := fs.String("explain", "", "print the timeline for one IP address instead of the site-wide report")
+	exLimit := fs.Int("explain-limit", 300, "maximum timeline rows printed by -explain (the newest are kept)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() > 0 {
 		*logPath = fs.Arg(0)
 	}
-	return report.Run(os.Stdout, *logPath, report.Options{Top: *top})
+	return report.Run(os.Stdout, *logPath, report.Options{Top: *top, ExplainIP: *explain, ExplainLimit: *exLimit})
 }
 
 func cmdVerifiers(args []string) error {
@@ -432,4 +504,42 @@ func cmdVerifiers(args []string) error {
 	fmt.Fprintln(os.Stdout, "\nUse these names in a rule: match: { verified: [\"googlebot\"] } or verified: [\"baiduspider\"].")
 	fmt.Fprintln(os.Stdout, "Refresh the snapshot with `make verifiers`.")
 	return nil
+}
+
+func loadChallengeKeys(keyFlag, keyFile string) (*challenge.Keyring, error) {
+	if keyFile != "" {
+		b, err := os.ReadFile(keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("reading -challenge-key-file: %w", err)
+		}
+		return challenge.ParseKeys(b)
+	}
+	if strings.TrimSpace(keyFlag) != "" {
+		return challenge.ParseKeys([]byte(keyFlag))
+	}
+	if env := os.Getenv("BLINK_CHALLENGE_KEY"); strings.TrimSpace(env) != "" {
+		return challenge.ParseKeys([]byte(env))
+	}
+	return nil, errors.New("the built-in challenge needs a signing key: pass -challenge-key-file (recommended), -challenge-key, or set BLINK_CHALLENGE_KEY")
+}
+
+func policyUsesChallenge(p *policy.Policy) bool {
+	return p.UsesVerifiedProvider("challenge")
+}
+
+func isTrustedAddr(r *http.Request, trusted []netip.Prefix) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	for _, p := range trusted {
+		if p.Contains(addr.Unmap()) {
+			return true
+		}
+	}
+	return false
 }

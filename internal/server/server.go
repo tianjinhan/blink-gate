@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tianjinhan/blink-gate/internal/challenge"
 	"github.com/tianjinhan/blink-gate/internal/checklog"
 	"github.com/tianjinhan/blink-gate/internal/metrics"
 	"github.com/tianjinhan/blink-gate/internal/policy"
@@ -37,6 +38,9 @@ type Config struct {
 	Metrics *metrics.Registry
 	// Verbose also prints each decision to stderr, for local debugging.
 	Verbose bool
+	// Challenge, when non-nil, serves the built-in challenge page on
+	// /challenge and /challenge/verify, and accepts its pass cookies on checks.
+	Challenge *challenge.Handler
 	// AnyPath treats every path except the reserved ones (/healthz, /metrics)
 	// as a check, not just /check. Traefik and Envoy both append the original
 	// path to whatever address they are given, so the gate has to answer on
@@ -55,6 +59,10 @@ func Handler(c Config) http.Handler {
 	})
 	if c.Metrics != nil {
 		mux.Handle("/metrics", c.Metrics.Handler())
+	}
+	if c.Challenge != nil {
+		mux.Handle("/challenge", c.Challenge)
+		mux.Handle("/challenge/", c.Challenge)
 	}
 	// "/" is the catch-all: it covers the exact /check as well as
 	// /check/<path> and, in any-path mode, every other path. The two exact
@@ -85,6 +93,14 @@ func handleCheck(c Config, w http.ResponseWriter, r *http.Request) {
 		IP:   client,
 		UA:   headerOr(r, "X-Original-UA", r.UserAgent()),
 		Path: pathOf(r, forwarded, c.AnyPath),
+		Host: hostOf(r, forwarded),
+	}
+	var passMethod string
+	if c.Challenge != nil {
+		if method, ok := c.Challenge.VerifyCookie(r, client, req.UA); ok {
+			passMethod = method
+			req.Passed = append(req.Passed, "challenge")
+		}
 	}
 
 	v := p.Decide(req)
@@ -101,6 +117,9 @@ func handleCheck(c Config, w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Blink-Verdict", string(v.Action))
 	w.Header().Set("X-Blink-Enforced", boolString(enforced))
 	w.Header().Set("X-Blink-Rule", v.Rule)
+	if passMethod != "" {
+		w.Header().Set("X-Blink-Pass", passMethod)
+	}
 	if h := p.ShortHash(); h != "" {
 		w.Header().Set("X-Blink-Policy", h)
 	}
@@ -108,6 +127,9 @@ func handleCheck(c Config, w http.ResponseWriter, r *http.Request) {
 
 	if c.Metrics != nil {
 		c.Metrics.Observe(string(v.Action), v.Rule, enforced, time.Since(start))
+		if passMethod != "" {
+			c.Metrics.ObserveChallengeCookie(passMethod)
+		}
 	}
 
 	if c.Log != nil {
@@ -124,6 +146,9 @@ func handleCheck(c Config, w http.ResponseWriter, r *http.Request) {
 			Note:      v.Note,
 			Policy:    p.ShortHash(),
 			LatencyUS: time.Since(start).Microseconds(),
+		}
+		if passMethod != "" {
+			entry.Method = passMethod
 		}
 		if err := c.Log.Log(entry); err != nil {
 			// A dropped entry is already counted by the logger; do not print one
@@ -302,4 +327,11 @@ func cut(s string, n int) string {
 		return s
 	}
 	return s[:n] + "…"
+}
+
+// ClientIP resolves the visitor's address using the same trusted-proxy rule
+// /check uses, so cookie binding on challenge pages matches decision requests.
+func ClientIP(r *http.Request, trusted []netip.Prefix) netip.Addr {
+	client, _ := clientIP(r, trusted)
+	return client
 }

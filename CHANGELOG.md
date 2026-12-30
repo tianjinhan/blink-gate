@@ -1,0 +1,65 @@
+# Changelog
+
+Notable changes to blink-gate are recorded here. Entries follow the release tags on GitHub. Tag-triggered releases read their notes from `docs/releases/<tag>.md` when that file exists, and fall back to GitHub-generated notes otherwise.
+
+## [Unreleased]
+
+### Added
+- Built-in challenge page (opt-in with `serve -challenge`), served from the same binary on `/challenge` and `/challenge/verify`:
+  - Browser proof of work (`SHA-256(ticket + ":" + nonce)`) with pure-JS hashing that works on plain HTTP as well as HTTPS, chunked on `setTimeout` so the page stays responsive. Default difficulty is 19 leading zero bits, with 16 for mobile user agents (`-challenge-bits-mobile`, `0` disables the override).
+  - Signed, expiring HMAC tickets (90s default) and pass cookies (`blink_pass`, 24h default) — the gate keeps no per-visitor state and scales horizontally by sharing a key file.
+  - Cookie binding defaults to `ip` (`/24` for IPv4, `/48` for IPv6 so mobile prefix changes do not break a session); `-cookie-bind` also accepts `ip+ua` and `none`.
+  - No-JavaScript verification that actually answers: the page also carries a server-graded question form. `<noscript>` displays it when JS is off, and a visible toggle on the page switches to it if JS is present but the script cannot finish. Quiz cookies default to 2h (`-challenge-quiz-ttl`) and answers require a minimum dwell time.
+  - Two built-in themes via `-challenge-theme`: `capybara` (warm palette with the embedded capybara mark, default) and `clean`. UI text follows the visitor's `Accept-Language` (English and Simplified Chinese).
+  - Per-response CSP nonces (`script-src`/`style-src` without `unsafe-inline`), `Cache-Control: no-store`, `X-Robots-Tag: noindex, nofollow`, `HttpOnly` + `SameSite=Lax` cookies with `Secure` on HTTPS, relative-path-only `next` validation, and per-IP token-bucket limits on ticket issue and verification.
+  - Key rotation without logging everyone out: list several keys in `-challenge-key-file`; the first signs new tokens and all listed keys verify old ones.
+- `verified: [challenge]` is accepted in policy rules to match visitors holding a valid pass cookie. Unlike the static-cookie nginx snippet, a visitor holding a pass cookie still walks your rule list from the top, so hard `deny` rules placed above the pass rule still win.
+- `match.host` condition: regexes (case-insensitive) matched against the requested hostname, ignoring port, trailing dot and IPv6 brackets. Uses `X-Original-Host` or `Host`, and `X-Forwarded-Host` from trusted peers.
+- CLI inspection helpers:
+  - `blink check` gained `-host` and `-pass pow|quiz` (simulate a visitor holding a valid challenge cookie).
+  - `blink report` gained a challenge funnel (tickets issued, verified, failed and pass rates by method, plus `/check` cookie pass counts) that is kept separate from rule and verdict totals.
+  - `blink report -explain <ip>` prints one address's chronological timeline of decisions and challenge stages (`-explain-limit`, default 300).
+- Prometheus counters for the built-in challenge: `blink_challenge_events_total{stage="issued|verified|failed"}` and `blink_challenge_cookie_passes_total{method="pow|quiz"}`.
+- Benchmarks in `internal/policy` and `internal/server` (`make bench`), plus measured memory and latency figures in the READMEs.
+- Tag-triggered release workflow (`.github/workflows/release.yml`): pushing `v*.*.*` runs `make check`, builds static `linux/amd64` and `linux/arm64` binaries with the tag injected into `main.version`, writes `SHA256SUMS`, and publishes the GitHub Release using `docs/releases/<tag>.md` when present (falling back to GitHub-generated notes). The workflow never commits to git.
+
+### Fixed
+- `SIGHUP` policy reload now loads against the current verifier range table held by the policy store instead of the table captured at startup.
+- Hex-encoded 64-character signing keys are decoded as hex before base64 is attempted (hex is also a subset of base64 and previously decoded into different bytes).
+
+## [0.3.0] - 2026-12-30
+
+### Added
+- Forward-confirmed reverse DNS for `baiduspider` and `yandexbot`, cached with separate positive and negative TTLs so a lookup never blocks the request path.
+- `-any-path` mode for proxies that append the original path to the auth URL (Envoy `ext_authz`), with `examples/forward-auth/envoy.yaml` and Traefik `forwardAuth` config.
+- Reference challenge page and nginx wiring (`examples/forward-auth/challenge.html`, `examples/nginx-auth-request.conf`) closing the 401 → challenge → cookie loop.
+
+## [0.2.0] - 2026-12-29
+
+### Added
+- `blink report` summarising a decision log: verdicts, rules, top addresses, hourly distribution and sanity checks (`robots.txt` blocked, untrusted proxy divergence, shadow-only policy).
+- `enforce_ratio` for gradual rollout, pinned per address so a visitor stays inside or outside the sample.
+- SIGHUP reload (`systemctl reload blink`) that keeps the previous policy when the new file fails to parse.
+- Prometheus `/metrics` endpoint, policy packs in `examples/packs/`, and `verified` matching against official crawler range tables (`googlebot`, `bingbot`, `duckduckbot`, and others).
+
+## [0.1.1] - 2026-12-29
+
+### Changed
+- Forwarded headers (`X-Real-IP`, `X-Forwarded-For`) are believed only from `-trusted-proxies`; requests from other peers are judged by their connection address.
+- Decision log writes are queued asynchronously with a bounded queue and drop/write-error counters, so a slow disk cannot stall request handling.
+
+### Added
+- Policy SHA-256 hash (`X-Blink-Policy` and `policy` in the log) on every response and record.
+
+## [0.1.0] - 2026-12-29
+
+### Added
+- YAML policy engine with `allow`/`challenge`/`deny` verdicts, ordered rules and `shadow`/`enforce` modes.
+- `/check` and `/healthz` HTTP endpoints designed for nginx `auth_request`, returning `200`/`401`/`403` in enforce mode.
+- JSONL decision log and single static Go binary with no runtime dependencies.
+
+[Unreleased]: https://github.com/tianjinhan/blink-gate/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.3.0
+[0.2.0]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.2.0
+[0.1.1]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.1.1
+[0.1.0]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.1.0

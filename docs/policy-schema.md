@@ -18,7 +18,8 @@ rules:
       ip:       [<address or CIDR>, ...]
       asn:      [<number>, ...]        # reserved in v0.1, see §6
       path:     [<regex>, ...]
-      verified: [<provider>, ...]      # official ranges or reverse DNS, see §4
+      host:     [<regex>, ...]         # hostname (port, trailing dot stripped), see §4
+      verified: [<provider>, ...]      # official ranges, reverse DNS or "challenge", see §4
 ```
 
 ## 2. Top-level fields
@@ -89,7 +90,14 @@ match:
 - Matched against the path **without** the query string: `/novel/1?utm=x` is matched as `/novel/1`.
 - Case-sensitive, as paths are.
 
-### `verified` — the address is inside the crawler's own network
+### `host` — the requested hostname
+
+- Case-insensitive regex (compiled with `(?i)`).
+- Matched against the hostname after dropping the port (`:443`), a trailing root dot and square brackets around IPv6 addresses, so `^example\.com$` matches both `example.com` and `example.com:8080`.
+- Read from `X-Original-Host` (set by nginx), then `X-Forwarded-Host` when the peer is in `-trusted-proxies`, then the request's `Host` header.
+- Useful when one gate serves several virtual hosts on different policies: match `^docs\.example\.com$` and combine with `path`, `ua` or `verified: ["challenge"]` to keep one host protected and another open.
+
+### `verified` — the address is inside the crawler's own network, or a passed challenge
 
 A User-Agent is a claim, and any client can make it. `verified` checks the claim
 against the range file the provider publishes about itself:
@@ -123,9 +131,16 @@ Providers come from two sources, and `blink verifiers` lists both:
   These operators publish no range file and document reverse DNS plus a forward
   lookup as the check. The PTR name must end in one of the dotted suffixes and
   resolve back to the connecting address.
+- **Built-in challenge pass** (`challenge`): matches when the request carries a
+  valid `blink_pass` cookie issued by blink-gate itself after a proof of work or
+  quiz answer (`serve -challenge`). It checks the cookie's HMAC signature,
+  expiry and binding (`ip` by default). Combine with `host`, `path` or `ua` as
+  usual, and place hard `deny` rules *above* the `challenge` pass rule so a bot
+  that solves a challenge still cannot reach refused paths. With `serve -challenge`
+  off, `verified: [challenge]` simply matches nothing.
 
-A name that belongs to neither group is a load error, so a typo cannot silently
-disable the rule.
+A name that belongs to neither group (other than the built-in `challenge`
+keyword) is a load error, so a typo cannot silently disable the rule.
 
 **Reverse DNS never blocks a request.** In `serve`, `verified` reads a TTL cache
 in memory. A cold or expired address is treated as not verified for that single

@@ -25,6 +25,11 @@ import (
 type Options struct {
 	// Top is how many rows each ranking keeps. Default 8.
 	Top int
+	// ExplainIP, when non-empty, prints a single address's timeline instead
+	// of the site-wide tables.
+	ExplainIP string
+	// ExplainLimit caps timeline rows (default 300, newest kept last).
+	ExplainLimit int
 }
 
 type ruleStat struct {
@@ -57,6 +62,12 @@ type summary struct {
 	// infraNotAllowed counts requests for robots.txt, sitemaps, feeds or
 	// /.well-known/ that a rule other than allow claimed.
 	infraNotAllowed map[string]int
+
+	chEvents    int
+	chIssued    map[string]int
+	chVerified  map[string]int
+	chFailed    map[string]int
+	passCookies map[string]int
 }
 
 func newSummary() *summary {
@@ -66,6 +77,10 @@ func newSummary() *summary {
 		ips:             map[string]int{},
 		peers:           map[string]int{},
 		infraNotAllowed: map[string]int{},
+		chIssued:        map[string]int{},
+		chVerified:      map[string]int{},
+		chFailed:        map[string]int{},
+		passCookies:     map[string]int{},
 	}
 }
 
@@ -74,6 +89,9 @@ func newSummary() *summary {
 func Run(w io.Writer, path string, opt Options) error {
 	if opt.Top <= 0 {
 		opt.Top = 8
+	}
+	if opt.ExplainLimit <= 0 {
+		opt.ExplainLimit = 300
 	}
 
 	var r io.Reader
@@ -91,6 +109,8 @@ func Run(w io.Writer, path string, opt Options) error {
 	}
 
 	s := newSummary()
+	var explain []checklog.Entry
+	var explainSkipped int
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 1<<20)
 	for sc.Scan() {
@@ -103,10 +123,25 @@ func Run(w io.Writer, path string, opt Options) error {
 			s.skipped++
 			continue
 		}
+		if opt.ExplainIP != "" {
+			if e.IP == opt.ExplainIP {
+				explain = append(explain, e)
+			}
+			continue
+		}
 		s.add(e)
 	}
 	if err := sc.Err(); err != nil {
 		return err
+	}
+	if opt.ExplainIP != "" {
+		explainSkipped = 0
+		if len(explain) > opt.ExplainLimit {
+			explainSkipped = len(explain) - opt.ExplainLimit
+			explain = explain[explainSkipped:]
+		}
+		renderExplain(w, name, opt.ExplainIP, explain, explainSkipped)
+		return nil
 	}
 
 	render(w, name, s, opt)
@@ -114,6 +149,25 @@ func Run(w io.Writer, path string, opt Options) error {
 }
 
 func (s *summary) add(e checklog.Entry) {
+	if e.Stage != "" {
+		s.chEvents++
+		m := e.Method
+		if m == "" {
+			m = "pow"
+		}
+		switch e.Stage {
+		case "issued":
+			s.chIssued[m]++
+		case "verified":
+			s.chVerified[m]++
+		case "failed":
+			s.chFailed[m]++
+		}
+		return
+	}
+	if e.Method != "" {
+		s.passCookies[e.Method]++
+	}
 	s.total++
 	switch e.Mode {
 	case "shadow":
@@ -192,6 +246,9 @@ func isInfrastructure(path string) bool {
 func render(w io.Writer, name string, s *summary, opt Options) {
 	if s.total == 0 {
 		fmt.Fprintf(w, "%s: no decisions yet\n", name)
+		if s.chEvents > 0 {
+			writeChallenge(w, s)
+		}
 		return
 	}
 
@@ -226,6 +283,11 @@ func render(w io.Writer, name string, s *summary, opt Options) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "hours")
 	writeHours(w, s)
+
+	if s.chEvents > 0 || len(s.passCookies) > 0 {
+		fmt.Fprintln(w)
+		writeChallenge(w, s)
+	}
 
 	checks := s.checks()
 	fmt.Fprintln(w)
@@ -438,4 +500,69 @@ func sum(m map[string]int) int {
 		total += n
 	}
 	return total
+}
+
+func writeChallenge(w io.Writer, s *summary) {
+	fmt.Fprintln(w, "challenge")
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "  stage	pow	quiz	total")
+	for _, row := range []struct {
+		label string
+		m     map[string]int
+	}{{"tickets issued", s.chIssued}, {"verified (passed)", s.chVerified}, {"failed (rejected)", s.chFailed}} {
+		fmt.Fprintf(tw, "  %s	%d	%d	%d\n", row.label, row.m["pow"], row.m["quiz"], row.m["pow"]+row.m["quiz"])
+	}
+	attPow := s.chVerified["pow"] + s.chFailed["pow"]
+	attQuiz := s.chVerified["quiz"] + s.chFailed["quiz"]
+	if attPow+attQuiz > 0 {
+		fmt.Fprintf(tw, "  pass rate (verified / attempts)\t%.1f%%\t%.1f%%\t%.1f%%\n",
+			percent(s.chVerified["pow"], attPow),
+			percent(s.chVerified["quiz"], attQuiz),
+			percent(s.chVerified["pow"]+s.chVerified["quiz"], attPow+attQuiz))
+	}
+	if len(s.passCookies) > 0 {
+		fmt.Fprintf(tw, "  /check requests with valid pass cookie	%d	%d	%d\n",
+			s.passCookies["pow"], s.passCookies["quiz"], sum(s.passCookies))
+	}
+	tw.Flush()
+}
+
+func renderExplain(w io.Writer, name, ip string, rows []checklog.Entry, omitted int) {
+	fmt.Fprintf(w, "timeline for %s (%s)\n", ip, name)
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "  time\tevent\tresult\tmethod\trule\tenforced\tpath\tuser-agent")
+	passSeen := map[string]int{}
+	failures := 0
+	for _, e := range rows {
+		ts := e.Time
+		if len(ts) > 19 {
+			ts = ts[11:19]
+		}
+		event, result := "decision", e.Verdict
+		if e.Stage != "" {
+			event, result = "challenge", e.Stage
+		}
+		method := e.Method
+		if event == "challenge" && method == "" {
+			method = "pow"
+		}
+		if event == "challenge" && e.Stage == "verified" {
+			passSeen[method]++
+		}
+		if event == "challenge" && e.Stage == "failed" {
+			failures++
+		}
+		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%v\t%s\t%s\n",
+			ts, event, result, method, e.Rule, e.Enforced, e.Path, truncate(e.UA, 40))
+	}
+	tw.Flush()
+	if omitted > 0 {
+		fmt.Fprintf(w, "  … %d earlier record(s) omitted (raise with -explain-limit)\n", omitted)
+	}
+	fmt.Fprintln(w)
+	fmt.Fprintf(w, "summary: %d challenge pass(es) (%d via pow, %d via quiz), %d failed attempt(s)\n",
+		passSeen["pow"]+passSeen["quiz"], passSeen["pow"], passSeen["quiz"], failures)
+	if len(rows) == 0 {
+		fmt.Fprintln(w, "no log records for this address")
+	}
 }

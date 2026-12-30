@@ -18,13 +18,26 @@ nginx 通过 `auth_request` 把每个页面请求发给 `GET /check`，带上访
 访客 → nginx → /check → 200 放行 | 401 去验证 | 403 拒绝
 ```
 
-单个静态二进制，没有运行时依赖，也没有数据库。在 1.6G 内存的小机器上常驻约 5MB，一次判定 5–200 微秒（中位 13 微秒）。
+单个静态二进制（strip 后约 7.4 MB），没有运行时依赖，也没有数据库。在 Apple Silicon MacBook Air（darwin/arm64，Go 1.22.12）上用一份 8 条规则的混合策略实测：单协程一次判定约 2.7 微秒（多协程并行摊销约 0.51 微秒/次，`0 allocs/op`），`/check` 完整 HTTP 处理函数在进程内平均约 1.5 微秒/次；空闲 RSS 实测约 10 MB。跑 `make bench` 可以在你自己的机器上复现；nginx 回环转发本身的往返耗时要另算在这之上。
 
 `shadow` 模式下三种结论都返回 200，什么都不拦，真实判定放在响应头和日志里。新部署都从这个模式开始。
 
 ## 安装
 
-需要 Go 1.22 或更新：
+不想编译可以直接下编译好的静态二进制：每个 [GitHub Release](https://github.com/tianjinhan/blink-gate/releases) 都挂了 Linux 的 amd64 和 arm64 产物和 `SHA256SUMS`（以下以已发布的 `v0.3.0` 为例）：
+
+```bash
+TAG=v0.3.0
+ARCH=amd64   # arm64 机器改成 arm64
+curl -LO "https://github.com/tianjinhan/blink-gate/releases/download/${TAG}/blink-gate-${TAG}-linux-${ARCH}"
+curl -LO "https://github.com/tianjinhan/blink-gate/releases/download/${TAG}/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS
+sudo install -m 0755 "blink-gate-${TAG}-linux-${ARCH}" /usr/local/bin/blink
+```
+
+`v0.3.0` 之后的版本在推送 `v*.*.*` 标签时会由 GitHub Actions 自动构建发布。更新记录见 [`CHANGELOG.md`](CHANGELOG.md)。
+
+从源码构建需要 Go 1.22 或更新：
 
 ```bash
 git clone https://github.com/tianjinhan/blink-gate
@@ -69,7 +82,7 @@ rules:
     action: challenge
 ```
 
-规则从上往下匹配，命中即停，顺序就是优先级。一条规则里的不同字段是「且」，同一字段里的多个值是「或」。完整起点见 [`examples/policy.min.yaml`](examples/policy.min.yaml)，字段逐个解释见 [`docs/policy-schema.md`](docs/policy-schema.md)。
+规则从上往下匹配，命中即停，顺序就是优先级。一条规则里的不同字段是「且」，同一字段里的多个值是「或」。除了 `ua`、`ip`、`path`、`verified`，还支持 `match.host` 按请求的域名匹配（如 `host: ["^docs\\.example\\.com$"]`，忽略端口和末尾根点，大小写不敏感）——一台 gate 挡多个虚拟主机站点时，可以用它给不同域名配不同松紧。完整起点见 [`examples/policy.min.yaml`](examples/policy.min.yaml)，字段逐个解释见 [`docs/policy-schema.md`](docs/policy-schema.md)。
 
 字段名写错会直接启动失败，不是警告：`defualt` 拼错时宁可服务起不来，也不要这条规则悄悄没生效。
 
@@ -215,12 +228,62 @@ gate 回一个 401 就把这次请求忘了。后面发生什么归入口那一�
 
 页面和 nginx 的接法在 nginx 1.18 上真跑过：401 变成页面、allow 与 deny 各自照常、带 cookie 时 gate 一次都没被调用、cookie 值不对会重新拦、gate 停掉站点照常开。
 
+## 内置挑战页（Anubis 式体验，默认关闭，`-challenge` 开启）
+
+加一个 `-challenge` 参数，同一个二进制就会自己托管验证页、验答案、签 cookie，不需要额外装服务，也不需要数据库。不加 `-challenge` 时，它的行为和上面完全一样。
+
+```bash
+# 生成一把 32 字节随机密钥，放进只有 blink 用户可读的文件
+openssl rand -base64 32 | sudo tee /etc/blink/challenge.key >/dev/null
+sudo chown root:blink /etc/blink/challenge.key
+sudo chmod 0640 /etc/blink/challenge.key
+
+blink serve -policy /etc/blink/policy.yaml -listen 127.0.0.1:9100 \
+  -log /var/log/blink/decisions.jsonl \
+  -challenge -challenge-key-file /etc/blink/challenge.key
+```
+
+在 nginx 里整个闭环是这样走通的：
+
+1. 策略规则（或 `default: challenge`）给出 `challenge`，nginx 把 `401` 内部重定向到 `/challenge?next=$uri`。
+2. `/challenge` 直接反代给 blink-gate（这个 location 上写 `auth_request off`，别再套判定）。访客拿到一张带 HMAC 签名的**票据 ticket**（默认 90 秒有效）和一个在浏览器里算 `SHA-256(ticket + ":" + nonce)` 的页面。
+3. 浏览器把算出来的 nonce 发到 `/challenge/verify`。服务端验票据签名、有效期、客户端网段前缀和哈希前导零位数，通过后种一个签名 cookie（默认名 `blink_pass`，`HttpOnly`、`SameSite=Lax`，原始请求是 HTTPS 时自动带 `Secure`）。
+4. 页面跳回 `next`。nginx 照常把页面请求发给 `/check`，gate 自己验这个 cookie，并在规则写了 `verified: [challenge]` 的地方把它当成「已通过验证」。
+
+把 `verified: [challenge]` 写进规则，放行已经验证过的访客：
+
+```yaml
+rules:
+  - name: ai-training-bots       # 放在放行规则上面的 deny 规则，对拿着 cookie 的人也照样生效
+    match: { ua: ["GPTBot", "ClaudeBot"] }
+    action: deny
+  - name: challenge-pass
+    match: { verified: ["challenge"] }
+    action: allow
+```
+
+可直接抄的现成文件：[`examples/policy-builtin-challenge.yaml`](examples/policy-builtin-challenge.yaml)（示例策略）和 [`examples/nginx-builtin-challenge.conf`](examples/nginx-builtin-challenge.conf)（nginx 完整接法，重点看 `/challenge` 上的 `auth_request off`）。从发页、出题、PoW/问答到带 cookie 请求 `/check` 放行的整条链路都有 Go 集成测试覆盖（`make check` 会跑 `-race`）；这份 nginx 配置按同一契约编写，本机没有 nginx 所以没有做实机联调，上线前请先在 `shadow` 模式过一遍。
+
+参数默认值和几个值得知道的点：
+
+- **PoW 难度默认 19 bit，移动端自动降到 16 bit。** 19 bit 平均算约 52 万次 SHA-256，笔记本上不到半秒（我们的 JS 求解器在 Node 里实测约 0.2 秒），手机上要一两秒，所以手机默认走 `-challenge-bits-mobile` 16 bit（设成 `0` 表示手机也用 `-challenge-bits` 的难度，不加覆盖）。票据里签了它签发时的难度位数，客户端自己改低没用。
+- **没开 JavaScript 的访客真的能通过，而不是收到一句「请开启 JS」。** 页面里同时内嵌了一个服务端出题、表单提交的问答卡：纯加减法、单词字母计数之类的小题，答案由票据里的随机种子确定性地算出来，服务端不用记状态。浏览器禁了 JS 时 `<noscript>` 会自动收起 PoW 卡片、只显示问答表单；JS 开着但脚本没跑完（或者访客不想等）也可以点页面上那颗「没有开启 JavaScript？点这里答题验证」按钮切过去。问答必须提交前至少停留 2 秒、按 IP 限流，通过后发的 cookie 有效期更短（默认 2 小时，`-challenge-quiz-ttl` 可调，PoW 默认 24 小时）——因为整数答案比算力哈希更容易被穷举。
+- **cookie 绑定默认用 `ip`（按网段前缀容忍漂移）。** IPv4 绑 `/24`、IPv6 绑 `/48`：移动网络或者运营商 CGNAT 把地址末几位换掉时，读者不会被踢回验证页。想更严可以用 `-cookie-bind ip+ua`（连 User-Agent 一起绑），想放开跨网段就 `-cookie-bind none`。所有验证页的取 IP 逻辑和 `/check` 共用一套 `-trusted-proxies` 规则，不信陌生 peer 发来的 `X-Real-IP`。
+- **密钥必须配，换钥匙也不把在线读者踢下线。** 只要加了 `-challenge`，就必须通过 `-challenge-key-file`、`-challenge-key` 或环境变量 `BLINK_CHALLENGE_KEY` 提供至少 32 字节的密钥，缺了直接拒绝启动，绝不退回内置共享 token。密钥文件一行一把（裸值或 `kid=value`，支持 base64 或 hex，`#` 开头是注释）。**第一把**负责签新票，**文件里所有钥匙**都用来验旧票。轮换时把新钥匙加到第一行，重启 `blink` 服务（钥匙只在进程启动时读；`SIGHUP` 只重读 `policy.yaml`），等超过一个 cookie 生命周期后再删掉旧行，访客全程无感。多用户机器上优先用 `-challenge-key-file`，避免密钥出现在 `ps` 命令行里。
+- **两套主题，文案自动中英切换。** `-challenge-theme capybara`（默认：暖奶油色底 + 内嵌 base64 水豚头像，不额外发图片请求）或 `-challenge-theme clean`（干净卡片、无吉祥物、跟随系统深浅色）。`-challenge-site-name` 可自定义页面顶部显示的站名。浏览器 `Accept-Language` 以 `zh` 开头时整页文案和题目是中文，否则是英文。
+- **页面安全和跳转安全。** 每次响应带独立 nonce 的严格 CSP（`default-src 'none'`，`script-src` / `style-src` 只放行当次 nonce，没有 `unsafe-inline`，外加 `connect-src 'self'`、`form-action 'self'`、`img-src data:`），以及 `Cache-Control: no-store`、`X-Robots-Tag: noindex, nofollow`。跳回的 `next` 只接受 `/` 开头且不以 `//`、`/\` 开头的相对路径（`/challenge` 自身和站外链接一律改写为 `/`），不会被人拿去做开放重定向钓鱼。发票和验票接口各自有按 IP 的令牌桶限速，触发后返回 `429` 并带 `Retry-After`。
+- **已经过了验证的人不再重复算题。** 带着有效 `blink_pass` 再访问 `/challenge`，会直接 302 回 `next`（想手动重测可以带 `?force=1`）。
+- **和上面静态参考页的核心区别。** 内置模式下，拿着 pass cookie 的人**每次页面请求仍然会过 `/check` 策略**：新加或收紧规则立即生效，排在 `challenge-pass` 上面的 `deny` 规则照样拦得住它。代价是已验证访客也要多走一次本地回环子请求（微秒级），换来的是判定权始终在 gate 手里。
+- **观测和排障。** `blink report` 末尾多出一张 `challenge` 表（按 `pow` / `quiz` 分列的签发票数、通过数、失败数和通过率，以及 `/check` 里有效 cookie 放行次数），这些阶段事件不会混进上面按规则和 UA 统计的总数里。某个用户反馈「一直让我验证」时，跑一句 `blink report -explain 203.0.113.5 /var/log/blink/decisions.jsonl`，就能看到这一个 IP 按时间排列的每次判定和验证事件（签票、失败原因、拿到 `pow` 还是 `quiz` 的 cookie、之后访问是否放行），末尾汇总它通过了几次、失败几次；`-explain-limit` 控制最多打印多少行（默认 300，保留最新的）。Prometheus `/metrics` 同步新增 `blink_challenge_events_total{stage="issued|verified|failed"}` 和 `blink_challenge_cookie_passes_total{method="pow|quiz"}`。
+
 ## 不起服务也能判一次
 
 ```bash
 $ blink check -policy policy.yaml -ip 20.171.1.2 -ua "GPTBot/1.1" -path /novel/1
 verdict=deny rule=ai-training-crawlers mode=shadow
 ```
+
+加 `-host` 可以测 `match.host` 规则；加 `-pass pow`（或 `-pass quiz`）可以模拟一个已经拿到验证 cookie 的访客，一行命令验证 `verified: [challenge]` 和规则先后顺序对不对。
 
 ## 日志
 
@@ -275,6 +338,8 @@ checks
   · This log is shadow-only: nothing was blocked. ...
 ```
 
+`blink report -explain <ip>` 用来排单 IP 问题：把这一个地址每次的判定结果和每次挑战阶段（签票、验证成功、失败原因）按时间排成一列，末尾汇总它拿到了几张 pass cookie、失败过几次，排查「一直循环弹验证」时比肉眼 grep 快得多。
+
 `blink report -` 从标准输入读，日志可以直接 ssh 管道过来。最该看的是末尾的 checks：那几条都不是攻击，而是「看起来在正常工作」的配置错误——某条 deny 规则顺手把 `robots.txt` 也拒了、反向代理其实没在链路里、所有抓取都来自一个空 UA。
 
 ## 慢慢开闸
@@ -304,9 +369,9 @@ blink_policy_mode{mode="enforce"} 1
 
 ## 限制
 
-- 这一层只负责判定，自己不出验证页。401 交给已经在跑的那个入口；`examples/forward-auth/` 里那份是给人抄的示例，不是二进制会顺手起一个服务。
+- 内置验证页默认不开。不加 `-challenge` 时，401 仍然交给你原本在跑的验证入口（`examples/forward-auth/` 那份静态示例页照常可用）；加了 `-challenge`，gate 在同一个端口上顺便服务 `/challenge`，nginx 侧把 `error_page 401` 指过去就行。
 - 还没有 ASN 和 GeoIP 匹配。`asn` 能被解析、校验，但标为未生效，今天写的策略以后会自动开始起作用。
-- 没有 cookie，也不记访客状态。「他验过了」这件事记在入口那一层：示例页的 cookie 是在 nginx 里查的，查在问 gate 之前，所以 gate 从头到尾不知道有这回事，也没法让它过期。
+- 服务端不建会话表、不存状态。内置 pass cookie 是自带 HMAC 签名的票据，gate 每次收到 `/check` 用密钥环现场验签名、有效期和绑定前缀。想让某张票提前失效，做不到精确到单张拉黑（没有服务端黑名单要维护），只能收紧规则或轮换密钥（轮换第一把钥匙不会让老访客失效，删掉旧钥匙会让持旧钥匙签发 cookie 的所有人一起失效——这是用「一键全员下线」换来的无状态）。
 - 图片和静态资源默认不经过判定：一个页面几十个资源，逐个判都要多一次子请求。护页面，不护像素。
 - 大部分判定依据仍是请求自己声称的身份，例外有两处：连接上来的地址对 `-trusted-proxies` 校验，`verified` 拿服务方公布的网段校验声称本身。自称浏览器 UA 的爬虫还是会被当成浏览器；目前支持网络核验的是网段表里的九家（含 `applebot` 和 `duckduckbot`），加上走反向 DNS 的 `baiduspider` 和 `yandexbot`。
 
@@ -315,16 +380,17 @@ blink_policy_mode{mode="enforce"} 1
 - `v0.1` — 策略引擎、`/check`、JSONL 决策日志、shadow 模式
 - `v0.1.1` — 转发头的可信边界、日志背压、每条记录带策略哈希、默认规则保证 `robots.txt` 可达
 - `v0.2` — `blink report`、`enforce_ratio` 灰度、SIGHUP 热重载、`/metrics`、策略包、Caddy `forward_auth`、按官方网段核验的 `verified`
-- `v0.3` — 给不公布网段的服务方补反向 DNS、`-any-path` 与 Traefik / Envoy 配置、一份参考验证页（当前）
+- `v0.3` — 给不公布网段的服务方补反向 DNS、`-any-path` 与 Traefik / Envoy 配置、一份参考验证页（当前最新 tag）
+- 未发布（在 `main` 上开发中）— `match.host` 域名匹配；`-challenge` 内置挑战页（PoW、能真正提交的免 JS 问答兜底、多密钥轮换、`capybara` / `clean` 两套主题、默认按 `ip` 网段绑 cookie）；`make bench` 基准测试与 README 实测数据；推送 tag 自动发版并注入版本号；`report` 挑战漏斗与 `report -explain`
 - `wink-sakura` — 验证页的可换肤主题包：几个 CSS 变量加三张图，套在已有验证页上，而不是替换它
 
 ## 开发
 
 ```bash
-make build      # ./blink
+make build      # 生成 ./blink，并从 git tag 注入版本号
 make test       # go test ./...
-make vet        # go vet ./...
-make fmt        # gofmt -l -w .
+make check      # gofmt + go vet + go test -race ./...（CI 跑的就是它）
+make bench      # 跑基准测试
 ```
 
 代码有四条自我约束：配置写坏了宁可起不来、不放过；未知字段一律报错，让拼写错误无处可藏；只信连接、不信转发头；新部署先跑 shadow，读完日志再动手。

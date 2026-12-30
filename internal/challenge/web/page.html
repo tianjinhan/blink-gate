@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="{{.Lang}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>{{.S.Title}}</title>
+<style nonce="{{.Nonce}}">{{.CSS}}</style>
+</head>
+<body>
+<main class="card">
+  {{if .ShowMascot}}<img class="mascot" src="{{.Mascot}}" alt="" width="84" height="84">{{end}}
+  <div class="eyebrow">{{.SiteName}}</div>
+
+  <section id="pow-box">
+    <h1>{{.S.Heading}}</h1>
+    <p class="muted">{{.S.Lead}}</p>
+    <progress id="bar" max="100" value="0" aria-label="{{.S.Heading}}"></progress>
+    <p id="status" class="muted" aria-live="polite">{{.S.Starting}}</p>
+  </section>
+
+  <div class="actions">
+    <button type="button" class="linkbtn" id="toggle-quiz">{{.S.QuizToggle}}</button>
+  </div>
+
+  <section id="quiz-box" {{if not .ForceQuiz}}hidden{{end}}>
+    <hr class="sep">
+    <h1>{{.S.QuizHeading}}</h1>
+    <p class="muted">{{.S.QuizLead}}</p>
+    {{if .Error}}<div class="alert" role="alert">{{.Error}}</div>{{end}}
+    <form method="post" action="{{.VerifyPath}}" id="quiz-form">
+      <input type="hidden" name="ticket" value="{{.QuizTicket}}">
+      <input type="hidden" name="next" value="{{.Next}}">
+      <div class="question">{{.QuizQuestion}}</div>
+      <label for="answer" class="muted">{{.S.QuizLabel}}</label>
+      <input type="text" id="answer" name="answer" inputmode="numeric" pattern="[0-9]*" autocomplete="off" required autofocus>
+      <button type="submit">{{.S.QuizSubmit}}</button>
+    </form>
+  </section>
+
+  <noscript>
+    <style nonce="{{.Nonce}}">
+      #pow-box { display: none !important; }
+      #toggle-quiz { display: none !important; }
+      #quiz-box { display: block !important; }
+    </style>
+  </noscript>
+</main>
+
+<script nonce="{{.Nonce}}">
+/*__BLINK_POW_JS__*/
+(function () {
+  "use strict";
+  var config = {
+    ticket: {{.Ticket}},
+    bits: {{.Bits}},
+    next: {{.Next}},
+    verifyURL: {{.VerifyURL}},
+    refreshURL: {{.RefreshURL}},
+    s: {{.SStrings}}
+  };
+
+  var bar = document.getElementById("bar");
+  var status = document.getElementById("status");
+  var powBox = document.getElementById("pow-box");
+  var quizBox = document.getElementById("quiz-box");
+  var toggle = document.getElementById("toggle-quiz");
+
+  if (toggle) {
+    toggle.addEventListener("click", function () {
+      var showQuiz = quizBox.hidden;
+      quizBox.hidden = !showQuiz;
+      powBox.hidden = showQuiz;
+      if (showQuiz) {
+        document.getElementById("answer").focus();
+      }
+    });
+  }
+
+  function postJSON(payload) {
+    return fetch(config.verifyURL, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload)
+    });
+  }
+
+  function refreshTicket() {
+    return fetch(config.refreshURL + "?format=json", {credentials: "same-origin", cache: "no-store"})
+      .then(function (r) { return r.json(); });
+  }
+
+  function run(cfg) {
+    var started = Date.now();
+    window.BlinkPoW.solve({ticket: cfg.ticket, bits: cfg.bits}, {
+      onProgress: function (ratio) {
+        bar.value = Math.round(ratio * 100);
+      },
+      onDone: function (nonce) {
+        bar.value = 100;
+        status.textContent = config.s.verifying;
+        var elapsed = Date.now() - started;
+        var wait = elapsed < 600 ? 600 - elapsed : 0;
+        window.setTimeout(function () {
+          postJSON({ticket: cfg.ticket, nonce: nonce, next: config.next}).then(function (resp) {
+            if (resp.ok) return resp.json();
+            throw new Error("verify failed (" + resp.status + ")");
+          }).then(function (data) {
+            if (data && data.ok) {
+              window.location.replace(data.next || config.next || "/");
+              return;
+            }
+            throw new Error("rejected");
+          }).catch(function () {
+            status.textContent = config.s.retrying;
+            bar.value = 0;
+            refreshTicket().then(function (fresh) {
+              if (fresh && fresh.ticket) {
+                config.ticket = fresh.ticket;
+                config.bits = fresh.bits || config.bits;
+                run(config);
+              }
+            }).catch(function () {
+              status.textContent = config.s.manualHint;
+            });
+          });
+        }, wait);
+      }
+    });
+  }
+
+  run(config);
+})();
+</script>
+</body>
+</html>

@@ -70,6 +70,12 @@ type Entry struct {
 	// a week of records can be attributed to the policy that was loaded then.
 	Policy    string `json:"policy,omitempty"`
 	LatencyUS int64  `json:"latency_us"`
+	// Stage is empty on normal decisions. For built-in challenge pages it is
+	// "issued" (a ticket was handed out), "verified" (a pass cookie was issued)
+	// or "failed" (a bad answer, expired ticket or rate limit).
+	Stage string `json:"stage,omitempty"`
+	// Method names the challenge method: "pow" or "quiz".
+	Method string `json:"method,omitempty"`
 }
 
 // Logger is a concurrency-safe JSONL writer with a bounded queue.

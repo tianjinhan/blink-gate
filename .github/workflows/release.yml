@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: verify version injection
+        run: |
+          got="$(go run -ldflags "-X main.version=${GITHUB_REF_NAME}" ./cmd/blink version)"
+          echo "$got"
+          test "$got" = "blink-gate ${GITHUB_REF_NAME}"
+
+      - name: test
+        run: make check
+
+      - name: build linux release binaries and checksums
+        run: |
+          rm -rf dist
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build \
+              -trimpath \
+              -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" \
+              -o "dist/blink-gate-${GITHUB_REF_NAME}-linux-${arch}" \
+              ./cmd/blink
+          done
+          cd dist
+          sha256sum blink-gate-* > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      # `gh release create` talks to the GitHub API only: it makes no git
+      # commit, so no bot ever appears in the repository's contributor list.
+      # The Release entry's publisher badge shows github-actions, which is
+      # expected for workflow-published releases.
+      - name: publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="docs/releases/${GITHUB_REF_NAME}.md"
+          if [ -f "$notes" ]; then
+            gh release create "$GITHUB_REF_NAME" \
+              --verify-tag \
+              --title "blink-gate ${GITHUB_REF_NAME}" \
+              --notes-file "$notes" \
+              dist/*
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --verify-tag \
+              --title "blink-gate ${GITHUB_REF_NAME}" \
+              --generate-notes \
+              dist/*
+          fi

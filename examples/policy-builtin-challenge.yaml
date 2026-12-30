@@ -1,0 +1,40 @@
+version: 1
+default: allow
+mode: shadow              # switch to enforce only after reading `blink report`
+
+# Built-in challenge mode: start blink-gate with `-challenge -challenge-key-file /etc/blink/challenge.key`
+# and point nginx at examples/nginx-builtin-challenge.conf.
+# Visitors who clear the challenge hold an HMAC-signed `blink_pass` cookie, which
+# `verified: [challenge]` matches below. Because nginx still calls /check on every
+# page, deny rules placed ABOVE the pass rule keep winning even after a challenge
+# is passed — unlike the shared-cookie snippet that short-circuits at the edge.
+rules:
+  - name: infrastructure
+    match:
+      path: ["^/robots\\.txt$", "^/sitemap", "^/.well-known/"]
+    action: allow
+
+  - name: verified-search-engines
+    match:
+      verified: ["googlebot", "bingbot", "duckduckbot"]
+    action: allow
+
+  - name: ai-training-bots
+    match:
+      ua: ["GPTBot", "ClaudeBot", "CCBot", "Bytespider", "Amazonbot"]
+    action: deny
+
+  - name: challenge-pass
+    match:
+      verified: ["challenge"]
+    action: allow
+
+  - name: scripted-clients
+    match:
+      ua: ["^curl/", "^python-requests/", "HeadlessChrome", "^wget/"]
+    action: challenge
+
+  - name: public-docs-only-for-challenged-host
+    match:
+      host: ["^protected\\.example\\.com$"]
+    action: challenge

@@ -1,0 +1,61 @@
+:root {
+  color-scheme: light;
+  --bg1: #fdf6ec;
+  --bg2: #f7e9db;
+  --card: #fffcf7;
+  --ink: #3a2720;
+  --muted: #8c6e5b;
+  --accent: #c97c3b;
+  --accent-strong: #a96228;
+  --track: #f0e2d3;
+  --border: rgba(120, 80, 45, 0.12);
+}
+body {
+  margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
+  box-sizing: border-box;
+  font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  background: linear-gradient(150deg, var(--bg1), var(--bg2));
+  color: var(--ink);
+}
+.card {
+  max-width: 30rem; width: 100%; box-sizing: border-box;
+  background: var(--card); border: 1px solid var(--border);
+  border-radius: 22px; padding: 32px 30px 26px;
+  box-shadow: 0 18px 45px rgba(120, 80, 45, 0.10);
+  text-align: center;
+}
+.mascot { width: 84px; height: 84px; object-fit: contain; margin-bottom: 6px; }
+.eyebrow { font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); margin-bottom: 6px; }
+h1 { font-size: 1.45rem; line-height: 1.35; margin: 0 0 10px; font-weight: 700; }
+p { margin: 0 0 14px; }
+.muted { color: var(--muted); font-size: 0.88rem; }
+progress {
+  width: 100%; height: 6px; border: 0; border-radius: 999px;
+  background: var(--track); accent-color: var(--accent);
+  appearance: none; -webkit-appearance: none; margin: 8px 0 12px;
+}
+progress::-webkit-progress-bar { background: var(--track); border-radius: 999px; }
+progress::-webkit-progress-value { background: var(--accent); border-radius: 999px; transition: width .2s ease; }
+progress::-moz-progress-bar { background: var(--accent); border-radius: 999px; }
+.actions { margin-top: 18px; font-size: 0.88rem; }
+button, .linkbtn {
+  appearance: none; border: 1px solid var(--border); background: var(--card);
+  color: var(--accent-strong); font: inherit; border-radius: 999px;
+  padding: 9px 20px; cursor: pointer; text-decoration: none; display: inline-block;
+}
+button[type="submit"] {
+  background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600;
+  padding: 10px 26px; margin-top: 12px;
+}
+button[type="submit"]:hover { background: var(--accent-strong); }
+input[type="text"], input[type="number"] {
+  width: 100%; box-sizing: border-box; font: inherit; text-align: center;
+  padding: 11px 14px; border-radius: 12px; border: 1px solid var(--border);
+  background: #fff; color: var(--ink); margin-top: 8px; font-size: 1.2rem;
+}
+.question { font-size: 1.08rem; font-weight: 600; margin: 14px 0 6px; }
+.alert {
+  background: #fdece6; color: #9a3b24; border-radius: 12px;
+  padding: 10px 14px; font-size: 0.9rem; margin-bottom: 14px;
+}
+hr.sep { border: 0; border-top: 1px solid var(--border); margin: 20px 0 14px; }

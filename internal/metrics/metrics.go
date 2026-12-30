@@ -37,6 +37,12 @@ type Registry struct {
 	reloadsOK     atomic.Uint64
 	reloadsFailed atomic.Uint64
 
+	chalIssued   atomic.Uint64
+	chalVerified atomic.Uint64
+	chalFailed   atomic.Uint64
+	chalPassHits atomic.Uint64
+	chalQuizHits atomic.Uint64
+
 	rules atomic.Int64
 	mode  atomic.Value // string
 
@@ -66,6 +72,36 @@ func (r *Registry) Observe(verdict, rule string, enforced bool, d time.Duration)
 	if d > 0 {
 		r.latencySumNS.Add(uint64(d))
 	}
+}
+
+// ObserveChallenge counts built-in challenge lifecycle events. stage is
+// "issued", "verified" or "failed"; method is "pow" or "quiz". Only failures
+// for quiz are separated because those are cheap to hammer.
+func (r *Registry) ObserveChallenge(stage, method string) {
+	if r == nil {
+		return
+	}
+	switch stage {
+	case "issued":
+		r.chalIssued.Add(1)
+	case "verified":
+		r.chalVerified.Add(1)
+	case "failed":
+		r.chalFailed.Add(1)
+	}
+}
+
+// ObserveChallengeCookie counts requests to /check that carried a valid pass
+// cookie, split by how that cookie was earned.
+func (r *Registry) ObserveChallengeCookie(method string) {
+	if r == nil {
+		return
+	}
+	if method == "quiz" {
+		r.chalQuizHits.Add(1)
+		return
+	}
+	r.chalPassHits.Add(1)
 }
 
 // SetPolicy records what is in force, so a dashboard can tell a reload happened.
@@ -165,6 +201,18 @@ func (r *Registry) Write(w io.Writer) error {
 		b.WriteString("# TYPE blink_rdns_refreshes_total counter\n")
 		fmt.Fprintf(&b, "blink_rdns_refreshes_total %d\n", st.Refreshes)
 	}
+
+	b.WriteString("# HELP blink_challenge_events_total Built-in challenge events by stage (issued, verified, failed).\n")
+	b.WriteString("# TYPE blink_challenge_events_total counter\n")
+	if r.chalIssued.Load() > 0 || r.chalVerified.Load() > 0 || r.chalFailed.Load() > 0 {
+		fmt.Fprintf(&b, "blink_challenge_events_total{stage=\"issued\"} %d\n", r.chalIssued.Load())
+		fmt.Fprintf(&b, "blink_challenge_events_total{stage=\"verified\"} %d\n", r.chalVerified.Load())
+		fmt.Fprintf(&b, "blink_challenge_events_total{stage=\"failed\"} %d\n", r.chalFailed.Load())
+	}
+	b.WriteString("# HELP blink_challenge_cookie_passes_total Requests to /check that presented a valid pass cookie, by method.\n")
+	b.WriteString("# TYPE blink_challenge_cookie_passes_total counter\n")
+	fmt.Fprintf(&b, "blink_challenge_cookie_passes_total{method=\"pow\"} %d\n", r.chalPassHits.Load())
+	fmt.Fprintf(&b, "blink_challenge_cookie_passes_total{method=\"quiz\"} %d\n", r.chalQuizHits.Load())
 
 	b.WriteString("# HELP blink_policy_rules Rules in the policy currently in force.\n")
 	b.WriteString("# TYPE blink_policy_rules gauge\n")

@@ -26,13 +26,26 @@ visitor → nginx → /check → 200 allow | 401 challenge | 403 deny
            403: refused here, the page is never read
 ```
 
-The service is a single static binary with no runtime dependency and no database. On a 1.6 GB VPS it holds about 5 MB of memory, and a decision takes 5–200 µs (median 13 µs).
+The service is a single static binary (about 7.4 MB stripped) with no runtime dependency and no database. Measured on an Apple Silicon MacBook Air (darwin/arm64, Go 1.22.12) against an 8-rule policy that mixes verified crawlers, AI-bot rules, host rules and a challenge default: `Policy.Decide` takes about 2.7 µs per call on one goroutine (~0.51 µs amortized per call across parallel goroutines, 0 allocs/op), and the `/check` HTTP handler takes about 1.5 µs per request in-process. Idle RSS measured about 10 MB. Run `make bench` to reproduce the numbers on your own hardware; nginx's loopback round trip adds to the figures above.
 
 In `shadow` mode all three verdicts are returned as `200`, so nothing is blocked; the real decision is carried in the response headers and the log. That is the mode to start in.
 
 ## Install
 
-Go 1.22 or newer:
+Prebuilt static binaries for Linux are attached to each [GitHub Release](https://github.com/tianjinhan/blink-gate/releases) (pick the tag you want; amd64 and arm64 both ship with `SHA256SUMS`):
+
+```bash
+TAG=v0.3.0
+ARCH=amd64   # or arm64
+curl -LO "https://github.com/tianjinhan/blink-gate/releases/download/${TAG}/blink-gate-${TAG}-linux-${ARCH}"
+curl -LO "https://github.com/tianjinhan/blink-gate/releases/download/${TAG}/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS
+sudo install -m 0755 "blink-gate-${TAG}-linux-${ARCH}" /usr/local/bin/blink
+```
+
+Releases after v0.3.0 are built automatically when a `v*.*.*` tag is pushed; see [`CHANGELOG.md`](CHANGELOG.md) for what changed.
+
+From source, with Go 1.22 or newer:
 
 ```bash
 git clone https://github.com/tianjinhan/blink-gate
@@ -87,7 +100,7 @@ Three complete policies are in [`examples/packs/`](examples/packs/), each one a 
 
 Every pack ships in `shadow` and every pack keeps `robots.txt`, sitemaps and feeds readable for the crawlers it refuses elsewhere — a test enforces both.
 
-Rules are matched top-down and the first match wins, so the order is the priority. Inside one rule, several fields all have to match; inside one field, any value is enough. A fuller starting point is [`examples/policy.min.yaml`](examples/policy.min.yaml), and the field-by-field reference is [`docs/policy-schema.md`](docs/policy-schema.md).
+Rules are matched top-down and the first match wins, so the order is the priority. Inside one rule, several fields all have to match; inside one field, any value is enough. Besides `ua`, `ip`, `path` and `verified`, `match.host` matches the requested hostname (`host: ["^docs\\.example\\.com$"]`, port and trailing dot ignored, case-insensitive) — handy when one gate sits in front of several virtual hosts. A fuller starting point is [`examples/policy.min.yaml`](examples/policy.min.yaml), and the field-by-field reference is [`docs/policy-schema.md`](docs/policy-schema.md).
 
 Unknown fields are a startup error, not a warning: a typo like `defualt` stops the service instead of quietly disabling a rule.
 
@@ -223,6 +236,8 @@ The gate answers `401` and forgets the request. What happens next is the edge's 
 
 Step 4 is one `map` and one `if` in [`examples/nginx-auth-request.conf`](examples/nginx-auth-request.conf). The `if` contains nothing but `return`, which is the only shape of `if` nginx takes without surprises. A theme is the `--blink-*` CSS variables at the top of the page and nothing else.
 
+> Looking for Anubis-style built-in pages inside the binary — per-visitor signed cookies, PoW checked by the gate and a working no-JavaScript form? Jump to [Built-in challenge page (opt-in)](#built-in-challenge-page-opt-in).
+
 Read these three before shipping it:
 
 - **The cookie is a shared secret, not a statement about a visitor.** Solving once yields it, and it can be replayed or handed to someone else for its `Max-Age`. That raises the price of volume; it does not identify anyone.
@@ -233,12 +248,62 @@ If you need proof about a particular visitor, that belongs on a server you contr
 
 The page and the nginx wiring were run against nginx 1.18: `401` becomes the page, allow and deny still behave, a cookie answers without the gate being called, a wrong cookie is challenged again, and a gate that is down leaves the site up.
 
+## Built-in challenge page (opt-in)
+
+Turn on `-challenge` and the same binary serves its own challenge pages, verifies what visitors submit, and signs its own cookies — nothing extra to install and no database. It is off by default; without `-challenge` blink-gate behaves exactly as above.
+
+```bash
+# 32-byte base64 key, written once by you and readable only by the service user
+openssl rand -base64 32 | sudo tee /etc/blink/challenge.key >/dev/null
+sudo chown root:blink /etc/blink/challenge.key
+sudo chmod 0640 /etc/blink/challenge.key
+
+blink serve -policy /etc/blink/policy.yaml -listen 127.0.0.1:9100 \
+  -log /var/log/blink/decisions.jsonl \
+  -challenge -challenge-key-file /etc/blink/challenge.key
+```
+
+How the loop closes, on nginx:
+
+1. A rule (or `default: challenge`) returns `challenge`; nginx turns the `401` into an internal redirect to `/challenge?next=$uri`.
+2. `/challenge` is proxied straight to blink-gate (`auth_request off` on that location). The visitor gets a short-lived HMAC-signed **ticket** (90s by default) and a page that solves `SHA-256(ticket + ":" + nonce)` with a target number of leading zero bits.
+3. The browser posts the nonce to `/challenge/verify`. The server checks the ticket signature, expiry, client address prefix and PoW hash, then sets a signed cookie (`blink_pass`, `HttpOnly`, `SameSite=Lax`, `Secure` when the original request was HTTPS).
+4. The page navigates back to `next`. nginx asks `/check` as usual; blink-gate verifies the cookie itself and treats `challenge` as satisfied wherever a rule says `verified: [challenge]`.
+
+Put `verified: [challenge]` into a rule to let solved visitors past:
+
+```yaml
+rules:
+  - name: ai-training-bots       # deny rules above the pass rule STILL win for cookie holders
+    match: { ua: ["GPTBot", "ClaudeBot"] }
+    action: deny
+  - name: challenge-pass
+    match: { verified: ["challenge"] }
+    action: allow
+```
+
+Ready-to-copy files: [`examples/policy-builtin-challenge.yaml`](examples/policy-builtin-challenge.yaml) and [`examples/nginx-builtin-challenge.conf`](examples/nginx-builtin-challenge.conf). The policy and handler chain (page → ticket → PoW/quiz → cookie → `/check` allow) are covered by Go integration tests (`go test -race ./...`); the nginx config is written against that tested contract and has not been run on a live nginx box here.
+
+The defaults and knobs worth knowing:
+
+- **PoW difficulty is 19 bits on desktop and 16 on mobile.** 19 bits averages ~524k hashes — a fraction of a second on a laptop (measured at ~0.2s in our JS solver under Node) and roughly a couple of seconds on a phone, which is why phones get `-challenge-bits-mobile` (16 bits by default; set it to `0` to use 19 bits everywhere, or pass `-challenge-bits` to change desktop). Tickets carry the bits they were issued with, so a client cannot lower its own difficulty.
+- **No-JavaScript visitors actually get through, not a "turn JS on" wall.** Every page embeds a second form: a server-generated arithmetic or word puzzle derived from the ticket seed. `<noscript>` hides the PoW card and shows the quiz automatically; if JS is enabled but something goes wrong (or the visitor just prefers the question), a visible "JavaScript off? Answer a quick question instead" button switches to the same form. Quiz submissions must be at least 2 seconds old, are rate-limited per address, and earn a shorter-lived cookie (2h by default via `-challenge-quiz-ttl`, versus 24h for PoW) because integer answers are cheaper to guess than PoW.
+- **Cookie binding is `ip` by default.** Cookies bind to an address prefix — `/24` for IPv4 and `/48` for IPv6 — so mobile networks that reshuffle the bottom bits mid-session do not kick a reader out. `-cookie-bind ip+ua` also binds the exact User-Agent; `-cookie-bind none` binds nothing. Binding never happens by accepting headers from untrusted peers: `-trusted-proxies` applies to the challenge endpoints just like `/check`.
+- **Keys fail closed, and rotate cleanly.** Without `-challenge-key-file`, `-challenge-key` or `BLINK_CHALLENGE_KEY` of at least 32 bytes, `-challenge` refuses to start — it never falls back to an embedded shared key. Key files list one key per line (bare value or `name=value`, base64 or hex, `#` comments allowed). The **first** key signs new tickets and cookies; **every** key in the file verifies old ones. To rotate, prepend the new key, run `sudo systemctl restart blink` (challenge keys are read at process start; `SIGHUP` reloads only `policy.yaml`), and remove the old line after one cookie lifetime — nobody gets logged out mid-day. Prefer `-challenge-key-file` over `-challenge-key` on a shared host so the key does not show up in `ps`.
+- **Themes and language.** `-challenge-theme capybara` (default: warm cream palette with an inline base64 capybara mascot) or `-challenge-theme clean` (no mascot, light/dark system colors, plain borders). `-challenge-site-name` overrides the site label in the header. Copy and quiz text switch automatically to Simplified Chinese when `Accept-Language` starts with `zh`, and English otherwise.
+- **Browser security headers and safe redirects.** Pages carry a per-response `Content-Security-Policy` using nonces for its inline script and styles (`default-src 'none'`, `img-src data:`, `connect-src 'self'`, `form-action 'self'`, no `unsafe-inline`), `Cache-Control: no-store` and `X-Robots-Tag: noindex, nofollow`. `next` accepts only same-origin relative paths starting with `/` (rejecting `//host`, `/\\host`, `/challenge` itself and absolute URLs), which blocks open-redirect phishing off your domain. Ticket issue and verify endpoints each have their own per-IP token-bucket rate limits; hitting them returns `429` with `Retry-After`.
+- **Already-passed visitors skip the page.** Visiting `/challenge` with a still-valid pass cookie redirects straight to `next` instead of making a reader solve twice (`?force=1` overrides this if you ever want to re-test).
+- **Trade-off versus the static reference page.** A pass cookie in built-in mode is checked by blink-gate on every request, so an `enforce` rule change takes effect immediately and `deny` rules above `challenge-pass` keep applying. In exchange, nginx sends `/check` subrequests even for returning cookie holders — the built-in page never replaces a rule, it feeds one.
+- **Watching it work.** `blink report` prints a `challenge` table (tickets issued, verified, failed and pass rate by `pow`/`quiz`, plus how many `/check` requests carried a pass cookie) that is kept out of rule and verdict totals. To trace one visitor's experience: `blink report -explain 203.0.113.5 decisions.jsonl` lists their challenge stages and decisions in time order (`-explain-limit` caps rows, newest kept). Prometheus metrics add `blink_challenge_events_total{stage="issued|verified|failed"}` and `blink_challenge_cookie_passes_total{method="pow|quiz"}`.
+
 ## Decide without starting the service
 
 ```bash
 $ blink check -policy policy.yaml -ip 20.171.1.2 -ua "GPTBot/1.1" -path /novel/1
 verdict=deny rule=ai-training-crawlers mode=shadow
 ```
+
+`-host` tests `match.host` rules and `-pass pow` (or `-pass quiz`) simulates a visitor who already holds a valid challenge cookie, which makes testing `verified: [challenge]` and rule order a one-liner.
 
 ## Log
 
@@ -293,6 +358,8 @@ checks
   · This log is shadow-only: nothing was blocked. ...
 ```
 
+`blink report -explain <ip>` prints a single address's chronological timeline — each decision and each challenge issue/pass/fail event on one row per event, ending with how many pass cookies it earned and how many attempts failed. That is usually the first question when someone says "the challenge keeps coming back": you can see in one second whether their IP changed /24 or their cookie never landed.
+
 `blink report -` reads standard input, so a log can also be piped over ssh. The checks are the part worth reading: they are the mistakes that look like working deployments — a deny rule that swallowed `robots.txt`, a proxy that is not actually in front, an empty User-Agent doing all the crawling.
 
 ## Turn it on gradually
@@ -322,9 +389,9 @@ Before enforcing anything, one last check that the challenge endpoint is real: a
 
 ## Limits
 
-- The gate only decides. It does not serve a challenge page; `401` goes to whatever endpoint you already run. The reference page in `examples/forward-auth/` is an example to copy, not a service the binary starts.
+- Challenge serving is optional, and off by default. Without `-challenge`, `401` goes to whatever endpoint you already run (the reference page in `examples/forward-auth/` works as-is). With `-challenge`, the gate serves `/challenge` itself on the same listener; you still point `error_page 401` there in your proxy config.
 - No ASN or GeoIP matching yet. `asn` is accepted in the policy and reported as inactive, so files written today keep working later.
-- No cookies and no per-visitor state. Remembering that someone cleared a challenge is the edge's job: the reference page's cookie is checked in nginx, before the gate is asked, so the gate never learns about it and cannot expire it.
+- No server-side session database. Built-in pass cookies are self-contained HMAC tokens that the gate verifies from its keyring and cookie attributes on each `/check`. Revoking an individual cookie before its expiry (2h or 24h by default) means rotating keys (which revokes all outstanding cookies) or tightening rules; there is no per-cookie revocation list to grow in memory. Because challenge endpoints are served by the same HTTP server on `/challenge`, they are also subject to nginx/proxy timeouts and the process's normal connection limits.
 - Image and asset requests are normally left out of the check on purpose: a page pulls dozens of them and each one would cost a subrequest. Protect pages, not pixels.
 - Most verdicts still rest on what the request claims. Two exceptions: the connecting address is checked against `-trusted-proxies`, and `verified` checks the claim against the provider's published ranges. A crawler that sends a browser User-Agent is still treated as a browser; network checks cover the nine range-table providers (including `applebot` and `duckduckbot`) plus reverse DNS for `baiduspider` and `yandexbot`.
 
@@ -333,16 +400,17 @@ Before enforcing anything, one last check that the challenge endpoint is real: a
 - `v0.1` — policy engine, `/check`, JSONL decision log, shadow mode
 - `v0.1.1` — trusted-proxy boundary for forwarded headers, log backpressure, policy hash in every record, default rules that keep `robots.txt` reachable
 - `v0.2` — `blink report`, `enforce_ratio` rollout, SIGHUP reload, `/metrics`, policy packs, Caddy `forward_auth`, `verified` matcher on official ranges
-- `v0.3` — reverse DNS for providers without published ranges, `-any-path` with Traefik and Envoy configs, a reference challenge page *(current)*
+- `v0.3` — reverse DNS for providers without published ranges, `-any-path` with Traefik and Envoy configs, a reference challenge page *(current release)*
+- `unreleased` (on `main`) — `match.host`, built-in challenge page (`-challenge`) with PoW, a working no-JS question fallback, key rotation, two themes and cookie binding; benchmark suite and measured README figures; tag-triggered GitHub Releases with version injection; `report` challenge funnel and `report -explain`
 - `wink-sakura` — a theme pack for the challenge page: a few CSS variables and three images, applied over an existing challenge rather than replacing it
 
 ## Development
 
 ```bash
-make build      # ./blink
+make build      # ./blink with version stamped from git describe
 make test       # go test ./...
-make vet        # go vet ./...
-make fmt        # gofmt -l -w .
+make check      # gofmt check + go vet + go test -race ./... (what CI runs)
+make bench      # run benchmarks (internal/policy and internal/server)
 ```
 
 ```

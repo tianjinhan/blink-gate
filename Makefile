@@ -1,9 +1,11 @@
 BIN := blink
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: build test vet fmt check verifiers clean
+.PHONY: build test vet fmt bench check verifiers clean
 
 build:
-	go build -o $(BIN) ./cmd/blink
+	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/blink
 
 test:
 	go test ./...
@@ -13,6 +15,9 @@ vet:
 
 fmt:
 	gofmt -l -w .
+
+bench:
+	go test -run '^$$' -bench . -benchmem -benchtime=2s ./internal/...
 
 # refresh the official crawler ranges compiled into the binary
 verifiers:

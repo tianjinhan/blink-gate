@@ -81,6 +81,7 @@ type Match struct {
 	IP       []string `yaml:"ip"`
 	ASN      []int    `yaml:"asn"`
 	Path     []string `yaml:"path"`
+	Host     []string `yaml:"host"`
 	Verified []string `yaml:"verified"`
 }
 
@@ -90,6 +91,7 @@ type compiledRule struct {
 	note     string
 	uas      []*regexp.Regexp
 	paths    []*regexp.Regexp
+	hosts    []*regexp.Regexp
 	ips      []netip.Prefix
 	asns     []int
 	verified []string
@@ -102,7 +104,9 @@ type compiledRule struct {
 // Policy is a compiled policy, safe to read concurrently.
 type Policy struct {
 	// verifiers holds the official range table used by `verified` conditions.
-	verifiers *verify.Set
+	// It is an atomic pointer so a background refresh can swap the snapshot
+	// while requests are being decided.
+	verifiers atomic.Pointer[verify.Set]
 	// rdns, when set, serves DNS-verified providers from a TTL cache.
 	rdns    RDNSVerifier
 	Version int
@@ -120,10 +124,26 @@ type Policy struct {
 
 // UseVerifiers replaces the official range table used by `verified`
 // conditions, for deployments that refresh the data on their own schedule.
-func (p *Policy) UseVerifiers(s *verify.Set) { p.verifiers = s }
+func (p *Policy) UseVerifiers(s *verify.Set) { p.verifiers.Store(s) }
 
 // Verifiers returns the range table in force.
-func (p *Policy) Verifiers() *verify.Set { return p.verifiers }
+func (p *Policy) Verifiers() *verify.Set { return p.verifiers.Load() }
+
+// UsesVerifiedProvider reports whether any compiled rule references a given
+// provider name in its verified list (including "challenge").
+func (p *Policy) UsesVerifiedProvider(name string) bool {
+	if p == nil {
+		return false
+	}
+	for _, cr := range p.Rules {
+		for _, v := range cr.verified {
+			if v == name {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // RDNSVerifier answers whether an address belongs to a DNS-verified provider.
 // Implementations must answer from memory (a cache), never block on DNS.
@@ -144,7 +164,7 @@ func (p *Policy) RDNSProviders() []string {
 	seen := map[string]bool{}
 	for _, r := range p.Rules {
 		for _, name := range r.verified {
-			if rdns.Supported(name) {
+			if rdns.Supported(name) && name != "challenge" {
 				seen[name] = true
 			}
 		}
@@ -260,11 +280,11 @@ func ParseWith(data []byte, verifiers *verify.Set) (*Policy, error) {
 
 	sum := sha256.Sum256(data)
 	p := &Policy{
-		Version:   f.Version,
-		Rules:     make([]*compiledRule, 0, len(f.Rules)),
-		hash:      hex.EncodeToString(sum[:]),
-		verifiers: verifiers,
+		Version: f.Version,
+		Rules:   make([]*compiledRule, 0, len(f.Rules)),
+		hash:    hex.EncodeToString(sum[:]),
 	}
+	p.verifiers.Store(verifiers)
 
 	switch {
 	case f.Default == "":
@@ -316,7 +336,7 @@ func ParseWith(data []byte, verifiers *verify.Set) (*Policy, error) {
 			return nil, fmt.Errorf("rule %q has an invalid action: %q (want allow/challenge/deny)", r.Name, r.Action)
 		}
 		if len(r.Match.UA) == 0 && len(r.Match.IP) == 0 && len(r.Match.ASN) == 0 &&
-			len(r.Match.Path) == 0 && len(r.Match.Verified) == 0 {
+			len(r.Match.Path) == 0 && len(r.Match.Host) == 0 && len(r.Match.Verified) == 0 {
 			return nil, fmt.Errorf("rule %q has no match condition, so it would catch every request", r.Name)
 		}
 
@@ -338,6 +358,13 @@ func ParseWith(data []byte, verifiers *verify.Set) (*Policy, error) {
 			}
 			cr.paths = append(cr.paths, re)
 		}
+		for _, expr := range r.Match.Host {
+			re, err := regexp.Compile("(?i)" + expr)
+			if err != nil {
+				return nil, fmt.Errorf("rule %q has an invalid host regex %q: %w", r.Name, expr, err)
+			}
+			cr.hosts = append(cr.hosts, re)
+		}
 		for _, cidr := range r.Match.IP {
 			pfx, err := parsePrefix(cidr)
 			if err != nil {
@@ -351,16 +378,20 @@ func ParseWith(data []byte, verifiers *verify.Set) (*Policy, error) {
 			if provider == "" {
 				return nil, fmt.Errorf("rule %q has an empty verified provider", r.Name)
 			}
-			if !p.verifiers.Has(provider) && !rdns.Supported(provider) {
-				return nil, fmt.Errorf("rule %q wants verified provider %q, which is neither in the range table nor DNS-verified; known providers in the range table: %s (refresh with `make verifiers`), plus reverse-DNS providers: %s",
-					r.Name, provider, strings.Join(p.verifiers.Providers(), ", "), strings.Join(rdns.ProviderNames(), ", "))
+			if provider == "challenge" {
+				cr.verified = append(cr.verified, provider)
+				continue
+			}
+			if !p.Verifiers().Has(provider) && !rdns.Supported(provider) {
+				return nil, fmt.Errorf("rule %q wants verified provider %q, which is neither in the range table nor DNS-verified; known providers in the range table: %s (refresh with `make verifiers`), reverse-DNS providers: %s, plus the built-in challenge pass (verified: [challenge])",
+					r.Name, provider, strings.Join(p.Verifiers().Providers(), ", "), strings.Join(rdns.ProviderNames(), ", "))
 			}
 			cr.verified = append(cr.verified, provider)
 		}
 
 		if len(r.Match.ASN) > 0 {
 			cr.asns = r.Match.ASN
-			if len(cr.uas) == 0 && len(cr.paths) == 0 && len(cr.ips) == 0 {
+			if len(cr.uas) == 0 && len(cr.paths) == 0 && len(cr.ips) == 0 && len(cr.hosts) == 0 {
 				cr.inactive = true
 				p.warnings = append(p.warnings, fmt.Sprintf(
 					"rule %q only has an asn condition; v0.1 has no ASN database, so the rule is skipped", r.Name))

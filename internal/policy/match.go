@@ -1,8 +1,10 @@
 package policy
 
 import (
+	"net"
 	"net/netip"
 	"regexp"
+	"strings"
 
 	"github.com/tianjinhan/blink-gate/internal/verify"
 )
@@ -10,9 +12,11 @@ import (
 // Request is the minimum a decision needs. Leave fields at their zero value if
 // they are unknown.
 type Request struct {
-	IP   netip.Addr // client address; an invalid value means unknown
-	UA   string     // User-Agent
-	Path string     // request path, without the query string
+	IP     netip.Addr // client address; an invalid value means unknown
+	UA     string     // User-Agent
+	Path   string     // request path, without the query string
+	Host   string     // hostname the visitor asked for (may carry a port)
+	Passed []string   // things the caller already verified out-of-band, e.g. "challenge"
 }
 
 // Verdict is the result of one decision.
@@ -35,7 +39,7 @@ func (p *Policy) Decide(r Request) Verdict {
 		if cr.inactive {
 			continue
 		}
-		if cr.matches(r, p.verifiers, p.rdns) {
+		if cr.matches(r, p.Verifiers(), p.rdns) {
 			return Verdict{Action: cr.action, Rule: cr.name, Note: cr.note}
 		}
 	}
@@ -59,9 +63,19 @@ func (cr *compiledRule) matches(r Request, v *verify.Set, d RDNSVerifier) bool {
 	if len(cr.paths) > 0 && !regexMatches(cr.paths, r.Path) {
 		return false
 	}
+	if len(cr.hosts) > 0 && !regexMatches(cr.hosts, normalizeHost(r.Host)) {
+		return false
+	}
 	if len(cr.verified) > 0 {
 		verified := false
 		for _, provider := range cr.verified {
+			if provider == "challenge" {
+				if containsString(r.Passed, "challenge") {
+					verified = true
+					break
+				}
+				continue
+			}
 			if v.Contains(provider, r.IP) || (d != nil && d.Contains(provider, r.IP)) {
 				verified = true
 				break
@@ -72,6 +86,29 @@ func (cr *compiledRule) matches(r Request, v *verify.Set, d RDNSVerifier) bool {
 		}
 	}
 	return true
+}
+
+func containsString(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeHost drops the port and a trailing root dot so `^example\.com$`
+// also matches `example.com:8080` and `example.com.`.
+func normalizeHost(h string) string {
+	h = strings.TrimSpace(h)
+	if h == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	h = strings.TrimSuffix(h, ".")
+	return strings.Trim(h, "[]")
 }
 
 func prefixMatches(prefixes []netip.Prefix, addr netip.Addr) bool {
