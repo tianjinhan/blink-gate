@@ -1,0 +1,13 @@
+{
+  "name": "blink-gate-e2e",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Playwright end-to-end tests running against examples/docker via Docker Compose.",
+  "scripts": {
+    "test": "playwright test",
+    "test:list": "playwright test --list"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1"
+  }
+}

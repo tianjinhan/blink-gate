@@ -288,6 +288,13 @@ func replayNotes(p *policy.Policy) []string {
 	if names := p.RDNSProviders(); len(names) > 0 {
 		notes = append(notes, fmt.Sprintf("policy uses reverse DNS (%s): replay never queries DNS on historical addresses, so those verified checks evaluate as unverified", strings.Join(names, ", ")))
 	}
+	if p.UsesASN() {
+		if p.ASN() == nil {
+			notes = append(notes, "policy uses match.asn without -geoip-asn: asn conditions never match and rules carrying them fall through")
+		} else {
+			notes = append(notes, "match.asn uses the -geoip-asn database given to replay, which may differ from the database in force when the log was written")
+		}
+	}
 	if p.Mode != policy.ModeEnforce {
 		notes = append(notes, fmt.Sprintf("candidate policy mode is %s: the candidate verdicts above are computed actions, not enforced responses", p.Mode))
 	}

@@ -93,10 +93,13 @@ type compiledRule struct {
 	ips      []netip.Prefix
 	asns     []int
 	verified []string
-	// inactive means this rule can never match in the current version (for
-	// example it only has an asn condition and v0.1 does not load an ASN
-	// database). It is skipped and reported through Warnings.
-	inactive bool
+}
+
+// ASNLookup answers the autonomous system number of an address, or 0 when the
+// address is not covered. Implementations must be fast and safe for concurrent
+// use; Policy calls it on the decision path.
+type ASNLookup interface {
+	Lookup(netip.Addr) int
 }
 
 // Policy is a compiled policy, safe to read concurrently.
@@ -106,7 +109,9 @@ type Policy struct {
 	// while requests are being decided.
 	verifiers atomic.Pointer[verify.Set]
 	// rdns, when set, serves DNS-verified providers from a TTL cache.
-	rdns    RDNSVerifier
+	rdns RDNSVerifier
+	// asn, when set, answers `asn` conditions from a local ASN database.
+	asn     ASNLookup
 	Version int
 	Default Action
 	Mode    Mode
@@ -181,6 +186,23 @@ func (p *Policy) UseRDNS(v RDNSVerifier) { p.rdns = v }
 
 // RDNS returns the reverse-DNS verifier in force, if any.
 func (p *Policy) RDNS() RDNSVerifier { return p.rdns }
+
+// UseASN sets the ASN lookup used by `match.asn` conditions. Without one, rules
+// with an `asn` condition never match (rather than ignoring the condition).
+func (p *Policy) UseASN(l ASNLookup) { p.asn = l }
+
+// ASN returns the ASN lookup in force, if any.
+func (p *Policy) ASN() ASNLookup { return p.asn }
+
+// UsesASN reports whether any rule in the policy has an `asn` condition.
+func (p *Policy) UsesASN() bool {
+	for _, cr := range p.Rules {
+		if len(cr.asns) > 0 {
+			return true
+		}
+	}
+	return false
+}
 
 // RDNSProviders returns the DNS-verified providers referenced by `verified`
 // rules in this policy, sorted and deduplicated.
@@ -411,16 +433,14 @@ func ParseWith(data []byte, verifiers *verify.Set) (*Policy, error) {
 			cr.verified = append(cr.verified, provider)
 		}
 
-		if len(r.Match.ASN) > 0 {
-			cr.asns = r.Match.ASN
-			if len(cr.uas) == 0 && len(cr.paths) == 0 && len(cr.ips) == 0 && len(cr.hosts) == 0 {
-				cr.inactive = true
-				p.warnings = append(p.warnings, fmt.Sprintf(
-					"rule %q only has an asn condition; v0.1 has no ASN database, so the rule is skipped", r.Name))
-			} else {
-				p.warnings = append(p.warnings, fmt.Sprintf(
-					"rule %q: the asn condition is ignored in v0.1, its other conditions still apply", r.Name))
-				cr.asns = nil
+		seenASN := make(map[int]bool, len(r.Match.ASN))
+		for _, a := range r.Match.ASN {
+			if a <= 0 || uint64(a) > 4294967295 {
+				return nil, fmt.Errorf("rule %q has an invalid asn %d (want 1..4294967295)", r.Name, a)
+			}
+			if !seenASN[a] {
+				seenASN[a] = true
+				cr.asns = append(cr.asns, a)
 			}
 		}
 

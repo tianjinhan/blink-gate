@@ -57,7 +57,7 @@ kubectl -n blink-gate-demo logs deployment/web-with-blink -c blink
 ```
 
 Because `10-policy-configmap.yaml` starts in `mode: shadow`, every response is
-200 while you inspect the JSONL decision log (`action` vs `shadow_action`).
+200 while you inspect the JSONL decision log (`verdict` vs `enforced`).
 
 ## Switching to enforce and using rule packs
 

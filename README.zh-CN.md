@@ -157,14 +157,41 @@ baiduspider  .baidu.com, .baidu.jp                 https://ziyuan.baidu.com/coll
 yandexbot    .yandex.ru, .yandex.net, .yandex.com  https://yandex.com/support/webmaster/en/robot-workings/check-yandex-robots
 
 Use these names in a rule: match: { verified: ["googlebot"] } or verified: ["baiduspider"].
-Refresh the snapshot with `make verifiers`.
+Refresh a range table file with `blink verifiers -update -o verifiers.json`, or rebuild the bundled snapshot with `make verifiers`.
 ```
 
 这张表是编译进二进制的快照——判定不等 DNS、不等 HTTP，机器不出网也能跑。`make verifiers` 会按服务方自己的地址重新拉一遍；每周一次的 workflow 会跑同一套抓取，有变化就报出来，但不替你提交（快照跟着发布走，让一个 bot 把提交推上去，仓库的贡献者列表里就永远留着它）。某个服务方拉不到时那次刷新直接失败，而不是让它悄悄从表里消失。`-verifiers <file>` 可以换成你自己维护的表。
 
+#### 用 `match.asn` 匹配自治域
+
+规则可以按客户端的 ASN 号匹配（`match: { asn: [16509] }`，也可以和 `ua`、`path`、`host` 或 `ip` 写在同一条规则里——同一规则内所有条件都要满足才算命中），数据来自 MaxMind 的 ASN `.mmdb` 数据库（如 `GeoLite2-ASN.mmdb`）。仓库不打包也不自动下载 ASN 数据库，把你自己的 `.mmdb` 路径用 `-geoip-asn` 传进来即可：
+
+```bash
+blink serve -policy policy.yaml -geoip-asn /usr/share/GeoIP/GeoLite2-ASN.mmdb
+# 不准备 .mmdb 文件也能先试试规则（模拟来自 ASN 16509 的客户端）：
+blink check -policy policy.yaml -asn 16509 -ip 203.0.113.1
+```
+
+`asn` 条件**绝不会悄悄失效或被忽略**。没挂数据库、客户端 IP 未知、或者库里查不到这个 IP（查询结果为 `0`）时，带 `asn` 条件的规则一律不匹配，请求继续往后匹配或直接走 `default`——新上线规则请配 `default: allow` 或 `challenge` 先观察，别拿不完整的库直接盲目 `deny`。ASN 合法范围是 `1..4294967295`，写 `0` 或超出范围会在策略校验时直接报错。`serve` 会把 `.mmdb` 整个读进内存（不用 mmap，磁盘换文件不会让在途请求崩溃），`SIGHUP` 时随策略一起原子重读；重读时如果 `.mmdb` 文件损坏或读不到，整次重载被拒绝，旧策略和旧库继续工作。完整规则与离线回放口径见 [`docs/policy-schema.md`](docs/policy-schema.md)。
+
 #### 范围表热刷新
 
-用 `-verifiers` 指向一份 JSON 范围表，就可以不依赖内置快照、按自己的节奏（cron、配置管理或 init 容器）更新文件，而 `blink` 不用重启就能让策略里的 `verified` 规则用上新表：
+用 `-verifiers` 指向一份 JSON 范围表，就可以不依赖内置快照、按自己的节奏（cron、配置管理或 init 容器）更新文件，而 `blink` 不用重启就能让策略里的 `verified` 规则用上新表。
+
+不用重新编译二进制就能生成这张表的命令是 `blink verifiers -update`：
+
+```bash
+blink verifiers -update -o /etc/blink/verifiers.json          # 原子替换文件（先写临时文件再 rename）
+blink verifiers -update -o - > verifiers.json                 # JSON 写到标准输出，进度信息走标准错误
+```
+
+默认要求**全部** provider 都拉取成功；只要有一家重试后仍失败，就一个字节都不写，旧文件原样保留。显式加 `-allow-missing` 才会只写出拉成功的 provider，而且 `serve` 热刷新时仍会拒绝缺了策略 `verified` 规则所引用 provider 的表。文件写出前还会用 `verify.Parse` 自检一遍，保证写出去的一定能被 `blink` 加载。
+
+放进 `/etc/cron.d/blink-verifiers` 的例子：每小时整点后第 17 分钟刷新一次，配合 `serve -verifiers ... -verifiers-poll 5m` 在下一次轮询自动换上新表：
+
+```cron
+17 * * * * root /usr/local/bin/blink verifiers -update -o /etc/blink/verifiers.json >/dev/null 2>&1
+```
 
 - **热刷新。** `-verifiers-poll`（默认 `1m`，设为 `0` 关闭轮询）检查文件内容有没有变，变了就通过一次原子指针替换换上新表：正在处理中的请求仍用旧表判完，策略文件本身不会重新编译，判定路径上也不产生任何网络请求。`SIGHUP`（`systemctl reload blink`）会先重读范围表、再重读 `policy.yaml`。
 - **只换安全的表。** 候选表必须解析合法、且仍然包含当前策略 `verified` 规则引用到的每一个范围表 provider，才会被换上。比如某条规则依赖 `gptbot`，新表却把 `gptbot` 删了，这次替换会被**拒绝**（`refused`）并继续用旧表——否则那条规则在内存里照样存在，却永远匹配不到。反向 DNS 的 provider 和 `challenge` 本来就不在范围表里，不会触发误拒绝。文件读不到或 JSON 格式损坏记为 `failed` 并保留旧表，同一份损坏内容不会每个周期重复刷日志；改一下文件会触发下一次尝试，`systemctl reload blink` 也可以强制重查当前文件。
@@ -255,13 +282,14 @@ Traefik 和 Envoy 的接法不一样，抄配置之前先看清差在哪：
 - **Envoy 默认几乎不转头发。** 只有 `allowed_headers` 里列了 `User-Agent` 和 `X-Forwarded-For`，gate 才收得到；不然每条请求都是拿空 UA 和 Envoy 自己的地址在判。
 - **判定服务出错不等于判定。** Envoy 把 gate 的 5xx 当错误，落到 `status_on_error`（默认 403）；`failure_mode_allow` 默认 false。两个默认值都是对的，示例里显式写出来，是为了让它们一直是对的。
 
-除了改 nginx 配置片段，仓库里还给了三套完整的部署示例：
+除了改 nginx 配置片段，仓库里给了三套完整的部署示例（在 `examples/` 下），外加一套 Helm Chart：
 
 - [`examples/docker/`](examples/docker/) — Docker Compose 跑 nginx + blink-gate：多阶段构建出 distroless 非 root 镜像，启动前先用 `blink check -validate` 把住策略关；签名密钥走 Docker secret 挂载，容器设了 `read_only: true`、`cap_drop: [ALL]`，内置挑战页在固定网桥上跑通。
 - [`examples/k8s/`](examples/k8s/) — Kubernetes 同 Pod sidecar 清单：blink-gate 只监听 Pod 回环 `127.0.0.1:9100`，旁边跑非 root 的 nginx-unprivileged；策略放 ConfigMap、密钥放 Secret，带只读根文件系统和健康探针。
 - [`examples/haproxy/`](examples/haproxy/) — HAProxy Lua 子请求：直接用 HAProxy 自带的 `core.httpclient()`（不需要 luarocks 装第三方库），把 `403` 拒掉、`401` 跳到 `/challenge`，挑战页本身反代给 blink，同时写明超时时的 fail-open / fail-closed 切换位置。
+- [`charts/blink-gate/`](charts/blink-gate/) — Helm Chart：把 blink-gate 作为独立 Deployment + ClusterIP Service 部署，供集群内外的 nginx 或 Ingress 通过 `auth_request` 调用。默认 shadow 策略，支持 `packs` 片段、`existingSecret` 或直接给挑战密钥（绝不会在每次 upgrade 时随机换密钥）、ConfigMap 范围表配合 `-verifiers-poll` 热刷新、非 root 只读安全上下文以及可选 `NetworkPolicy`。在 GitHub Actions 手动触发 `Charts` workflow 并勾上 `publish=true` 时，会以 OCI 格式发布到 `oci://ghcr.io/tianjinhan/charts/blink-gate`（安装方式见 [Chart README](charts/blink-gate/README.md)）。CI 里跑 `helm lint`、Go 渲染断言和 `kubeconform -strict` 资源校验。
 
-这些示例的策略和清单都有 Go 测试编译校验，并用 `/check`、`/challenge` 的 HTTP 行为测试过契约；本机环境没有跑真实 Docker、Kubernetes 集群或 HAProxy 进程，部署前请按各目录 README 先做本地验证。
+示例策略和清单都由 `go test ./examples/` 编译校验并测过 `/check`、`/challenge` 的 HTTP 契约；此外 CI 里还有一套用 Playwright 真 Chromium 跑 Docker Compose 全栈的端到端测试（`e2e/` 与 `.github/workflows/e2e.yml`），覆盖普通浏览器 200 直通、`GPTBot` 403、JS PoW 自动通关并带 cookie 回跳、伪造 cookie 被拒、以及无 JS 算术问答兜底通关。K8s 清单和 HAProxy Lua 配置在 CI 中做的是静态检查与 Go handler 契约测试，未在 CI 里连真实 K8s 集群或 HAProxy 进程，部署前请按各目录 README 验证。
 
 ## 一份把圈走完的验证页
 
@@ -327,7 +355,7 @@ rules:
 - **PoW 难度默认 19 bit，移动端自动降到 16 bit。** 19 bit 平均算约 52 万次 SHA-256，笔记本上不到半秒（我们的 JS 求解器在 Node 里实测约 0.2 秒），手机上要一两秒，所以手机默认走 `-challenge-bits-mobile` 16 bit（设成 `0` 表示手机也用 `-challenge-bits` 的难度，不加覆盖）。票据里签了它签发时的难度位数，客户端自己改低没用。
 - **没开 JavaScript 的访客真的能通过，而不是收到一句「请开启 JS」。** 页面里同时内嵌了一个服务端出题、表单提交的问答卡：纯加减法、单词字母计数之类的小题，答案由票据里的随机种子确定性地算出来，服务端不用记状态。浏览器禁了 JS 时 `<noscript>` 会自动收起 PoW 卡片、只显示问答表单；JS 开着但脚本没跑完（或者访客不想等）也可以点页面上那颗「没有开启 JavaScript？点这里答题验证」按钮切过去。问答必须提交前至少停留 2 秒、按 IP 限流，通过后发的 cookie 有效期更短（默认 2 小时，`-challenge-quiz-ttl` 可调，PoW 默认 24 小时）——因为整数答案比算力哈希更容易被穷举。
 - **cookie 绑定默认用 `ip`（按网段前缀容忍漂移）。** IPv4 绑 `/24`、IPv6 绑 `/48`：移动网络或者运营商 CGNAT 把地址末几位换掉时，读者不会被踢回验证页。想更严可以用 `-cookie-bind ip+ua`（连 User-Agent 一起绑），想放开跨网段就 `-cookie-bind none`。所有验证页的取 IP 逻辑和 `/check` 共用一套 `-trusted-proxies` 规则，不信陌生 peer 发来的 `X-Real-IP`。
-- **密钥必须配，换钥匙也不把在线读者踢下线。** 只要加了 `-challenge`，就必须通过 `-challenge-key-file`、`-challenge-key` 或环境变量 `BLINK_CHALLENGE_KEY` 提供至少 32 字节的密钥，缺了直接拒绝启动，绝不退回内置共享 token。密钥文件一行一把（裸值或 `kid=value`，支持 base64 或 hex，`#` 开头是注释）。**第一把**负责签新票，**文件里所有钥匙**都用来验旧票。轮换时把新钥匙加到第一行，重启 `blink` 服务（钥匙只在进程启动时读；`SIGHUP` 重读 `policy.yaml`、`-packs-dir` 片段和 `-verifiers` 范围表），等超过一个 cookie 生命周期后再删掉旧行，访客全程无感。多用户机器上优先用 `-challenge-key-file`，避免密钥出现在 `ps` 命令行里。
+- **密钥必须配，换钥匙也不把在线读者踢下线。** 只要加了 `-challenge`，就必须通过 `-challenge-key-file`、`-challenge-key` 或环境变量 `BLINK_CHALLENGE_KEY` 提供至少 32 字节的密钥，缺了直接拒绝启动，绝不退回内置共享 token。密钥文件一行一把（裸值或 `kid=value`，支持 base64 或 hex，`#` 开头是注释）。**第一把**负责签新票，**文件里所有钥匙**都用来验旧票。轮换时把新钥匙加到第一行，重启 `blink` 服务（钥匙只在进程启动时读；`SIGHUP` 重读 `policy.yaml`、`-packs-dir` 片段、`-verifiers` 范围表和 `-geoip-asn` 数据库），等超过一个 cookie 生命周期后再删掉旧行，访客全程无感。多用户机器上优先用 `-challenge-key-file`，避免密钥出现在 `ps` 命令行里。
 - **两套主题，文案自动中英切换。** `-challenge-theme capybara`（默认：暖奶油色底 + 内嵌 base64 水豚头像，不额外发图片请求）或 `-challenge-theme clean`（干净卡片、无吉祥物、跟随系统深浅色）。`-challenge-site-name` 可自定义页面顶部显示的站名。浏览器 `Accept-Language` 以 `zh` 开头时整页文案和题目是中文，否则是英文。
 - **页面安全和跳转安全。** 每次响应带独立 nonce 的严格 CSP（`default-src 'none'`，`script-src` / `style-src` 只放行当次 nonce，没有 `unsafe-inline`，外加 `connect-src 'self'`、`form-action 'self'`、`img-src data:`），以及 `Cache-Control: no-store`、`X-Robots-Tag: noindex, nofollow`。跳回的 `next` 只接受 `/` 开头且不以 `//`、`/\` 开头的相对路径（`/challenge` 自身和站外链接一律改写为 `/`），不会被人拿去做开放重定向钓鱼。发票和验票接口各自有按 IP 的令牌桶限速，触发后返回 `429` 并带 `Retry-After`。
 - **已经过了验证的人不再重复算题。** 带着有效 `blink_pass` 再访问 `/challenge`，会直接 302 回 `next`（想手动重测可以带 `?force=1`）。
@@ -343,7 +371,7 @@ verdict=deny rule=ai-training-crawlers mode=shadow
 
 加 `-host` 可以测 `match.host` 规则；加 `-pass pow`（或 `-pass quiz`）可以模拟一个已经拿到验证 cookie 的访客，一行命令验证 `verified: [challenge]` 和规则先后顺序对不对。
 
-上线前或放进 CI 里把关时用 `blink check -validate -policy policy.yaml`：只编译校验策略（连同 `-packs-dir` 和 `-verifiers`），打印警告和一行摘要，有错就以非零码退出。不需要传 `-ip`，不做 DNS 查询，也不碰网络。
+上线前或放进 CI 里把关时用 `blink check -validate -policy policy.yaml`：只编译校验策略（连同 `-packs-dir`、`-verifiers` 和 `-geoip-asn` 数据库文件一起检查），打印警告和一行摘要，有错就以非零码退出。不需要传 `-ip`，不做 DNS 查询，也不碰网络。
 
 ## 日志
 
@@ -450,7 +478,7 @@ blink_policy_mode{mode="enforce"} 1
 ## 限制
 
 - 内置验证页默认不开。不加 `-challenge` 时，401 仍然交给你原本在跑的验证入口（`examples/forward-auth/` 那份静态示例页照常可用）；加了 `-challenge`，gate 在同一个端口上顺便服务 `/challenge`，nginx 侧把 `error_page 401` 指过去就行。
-- 还没有 ASN 和 GeoIP 匹配。`asn` 能被解析、校验，但标为未生效，今天写的策略以后会自动开始起作用。
+- ASN 匹配（`match.asn`）需要你自备 MaxMind 的 ASN `.mmdb` 文件并用 `-geoip-asn` 传入，仓库不打包也不自动下载。没挂数据库或库里查不到该 IP 时 `asn` 条件不匹配；GeoIP 国家/城市级匹配目前未内置。
 - 服务端不建会话表、不存状态。内置 pass cookie 是自带 HMAC 签名的票据，gate 每次收到 `/check` 用密钥环现场验签名、有效期和绑定前缀。想让某张票提前失效，做不到精确到单张拉黑（没有服务端黑名单要维护），只能收紧规则或轮换密钥（轮换第一把钥匙不会让老访客失效，删掉旧钥匙会让持旧钥匙签发 cookie 的所有人一起失效——这是用「一键全员下线」换来的无状态）。
 - 图片和静态资源默认不经过判定：一个页面几十个资源，逐个判都要多一次子请求。护页面，不护像素。
 - 大部分判定依据仍是请求自己声称的身份，例外有两处：连接上来的地址对 `-trusted-proxies` 校验，`verified` 拿服务方公布的网段校验声称本身。自称浏览器 UA 的爬虫还是会被当成浏览器；目前支持网络核验的是网段表里的九家（含 `applebot` 和 `duckduckbot`），加上走反向 DNS 的 `baiduspider` 和 `yandexbot`。
@@ -463,6 +491,7 @@ blink_policy_mode{mode="enforce"} 1
 - `v0.3` — 给不公布网段的服务方补反向 DNS、`-any-path` 与 Traefik / Envoy 配置、一份参考验证页
 - `v0.4` — `-challenge` 内置挑战页（PoW、能真正提交的免 JS 问答兜底、多密钥轮换、`capybara` / `clean` 两套主题、默认按 `ip` 网段绑 cookie）；`match.host` 域名匹配；`make bench` 基准测试与 README 实测数据；推送 tag 自动发版并注入版本号；`report` 挑战漏斗与 `-explain`；范围表运行期热刷新（`-verifiers-poll`）与快照过期提醒
 - `v0.5` — 可叠加规则片段（`-packs-dir`）、拿历史日志预演策略的 `blink replay`、`blink check -validate` 纯校验模式、Docker Compose / K8s sidecar / HAProxy Lua 三套部署示例与 `examples/rule-packs/` 片段、延迟指标改为固定桶直方图（当前最新 tag）
+- `v0.6`（开发中，在 `main` 分支上，尚未打 tag）— 官方多架构 GHCR 镜像（cosign 签名 + SBOM）、Helm Chart（`charts/blink-gate`）、`match.asn` 配合 `-geoip-asn`、`blink verifiers -update` 原子刷新范围表、Playwright 真浏览器端到端测试
 - `wink-sakura` — 验证页的可换肤主题包：几个 CSS 变量加三张图，套在已有验证页上，而不是替换它
 
 ## 开发

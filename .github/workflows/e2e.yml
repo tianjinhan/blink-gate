@@ -1,0 +1,79 @@
+name: E2E (Playwright)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: e2e/package-lock.json
+
+      - name: Write demo challenge key
+        run: |
+          mkdir -p examples/docker/secrets
+          openssl rand -hex 32 > examples/docker/secrets/challenge-key
+          chmod 600 examples/docker/secrets/challenge-key
+
+      - name: Build and start Docker Compose demo
+        run: |
+          set -euo pipefail
+          docker compose -f examples/docker/docker-compose.yml up --build -d
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8080/healthz >/dev/null 2>&1; then
+              echo "stack is up after ${i}s"
+              break
+            fi
+            if [ "$i" = 60 ]; then
+              echo "stack did not become healthy in time" >&2
+              docker compose -f examples/docker/docker-compose.yml ps >&2
+              docker compose -f examples/docker/docker-compose.yml logs --no-color >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          # Quick HTTP-level smoke check before browsers start.
+          curl -fsS -o /dev/null -w 'normal UA: %{http_code}\n' -A "Mozilla/5.0" http://127.0.0.1:8080/
+          code_bot="$(curl -s -o /dev/null -w '%{http_code}' -A "GPTBot/1.2" http://127.0.0.1:8080/)"
+          echo "GPTBot UA: $code_bot"
+          test "$code_bot" = "403"
+          curl -fsS -A "HeadlessChrome/131.0" http://127.0.0.1:8080/ | grep "Checking your browser" > /dev/null
+
+      - name: Install Playwright and Chromium
+        working-directory: e2e
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+
+      - name: Run Playwright browser tests
+        working-directory: e2e
+        run: npx playwright test
+
+      - name: Collect service logs on failure
+        if: failure()
+        run: docker compose -f examples/docker/docker-compose.yml logs --no-color
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-results
+          path: |
+            e2e/test-results
+            e2e/playwright-report
+          retention-days: 7
+
+      - name: Stop Docker Compose stack
+        if: always()
+        run: docker compose -f examples/docker/docker-compose.yml down -v

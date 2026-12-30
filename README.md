@@ -175,14 +175,41 @@ baiduspider  .baidu.com, .baidu.jp                 https://ziyuan.baidu.com/coll
 yandexbot    .yandex.ru, .yandex.net, .yandex.com  https://yandex.com/support/webmaster/en/robot-workings/check-yandex-robots
 
 Use these names in a rule: match: { verified: ["googlebot"] } or verified: ["baiduspider"].
-Refresh the snapshot with `make verifiers`.
+Refresh a range table file with `blink verifiers -update -o verifiers.json`, or rebuild the bundled snapshot with `make verifiers`.
 ```
 
 The table is a snapshot compiled into the binary — a decision never waits on a DNS or HTTP call, and the binary still runs on a machine with no outbound network. `make verifiers` rebuilds it from the providers' own URLs, and a weekly workflow runs the same fetch and reports whether anything moved — it does not commit, because a snapshot only ships inside a release and a bot pushing it would leave a bot in the repository's contributor list. A provider that stops answering fails that run rather than quietly dropping out of the table. `-verifiers <file>` swaps in a table you maintain yourself.
 
+#### Matching ASNs with `match.asn`
+
+Rules can match the client's autonomous system number (`match: { asn: [16509] }`, or together with `ua`, `path`, `host` or `ip` — all fields in one rule must match) using a MaxMind ASN database in `.mmdb` format such as `GeoLite2-ASN.mmdb`. blink-gate does not bundle or download an ASN database; pass your own file with `-geoip-asn`:
+
+```bash
+blink serve -policy policy.yaml -geoip-asn /usr/share/GeoIP/GeoLite2-ASN.mmdb
+# Try a rule without an .mmdb file (simulates a client from ASN 16509):
+blink check -policy policy.yaml -asn 16509 -ip 203.0.113.1
+```
+
+An `asn` condition **never silently drops out**. If no database is attached, the client address is unknown, or the database has no ASN entry for it (lookup returns `0`), rules with `asn` conditions do not match and traffic falls through to later rules and `default` — pair with `default: allow` or `challenge` when rolling out, not blind `deny` on partial data. Valid ASNs are `1..4294967295`; `0` or out-of-range numbers fail policy validation. `serve` reads the `.mmdb` into memory (not mmap) and reloads it on `SIGHUP` along with the policy; a missing or corrupt `.mmdb` on reload keeps the previous policy and database serving. Full rules and offline replay notes are in [`docs/policy-schema.md`](docs/policy-schema.md).
+
 #### Range table refresh
 
-Point `-verifiers` at a JSON range-table file to replace the compiled-in snapshot, and update that file on your own schedule (cron, config management, or an init container). `blink` keeps a policy's `verified` rules working without a restart:
+Point `-verifiers` at a JSON range-table file to replace the compiled-in snapshot, and update that file on your own schedule (cron, config management, or an init container). `blink` keeps a policy's `verified` rules working without a restart.
+
+Build and refresh that file with `blink verifiers -update` — no binary rebuild or recompile needed:
+
+```bash
+blink verifiers -update -o /etc/blink/verifiers.json          # atomic file replace (temp file + rename)
+blink verifiers -update -o - > verifiers.json                 # JSON to stdout; progress lines go to stderr
+```
+
+By default **all** providers must answer; if even one fails after retries, nothing is written and your existing file is left byte-for-byte intact. `-allow-missing` writes the providers that answered, and `serve` still refuses to swap in a table missing a provider referenced by a policy `verified` rule. Output is validated by `verify.Parse` before being written.
+
+Example `/etc/cron.d/blink-verifiers` entry refreshing hourly, picked up by `serve -verifiers ... -verifiers-poll 5m` on its next poll:
+
+```cron
+17 * * * * root /usr/local/bin/blink verifiers -update -o /etc/blink/verifiers.json >/dev/null 2>&1
+```
 
 - **Hot reload.** `-verifiers-poll` (default `1m`, `0` disables polling) checks the file for content changes and swaps the table with one atomic pointer store. Requests already in flight finish on the table they started with; the policy itself is not recompiled, and no network call happens on the request path. `SIGHUP` (`systemctl reload blink`) also reloads the range table first and then `policy.yaml`.
 - **Safe swaps only.** A candidate table replaces the live one only when it parses and still contains every range-table provider referenced by a policy `verified` rule. If a rule needs `gptbot` and the new file drops `gptbot`, the swap is **refused** and the old table stays in force — otherwise the rule would keep compiling in memory yet silently stop matching. Reverse-DNS providers and `challenge` are not range-table entries and never trigger a refusal. Unreadable or malformed JSON files are recorded as `failed` once per distinct content and keep the old table in force; fix the file to trigger a new attempt, or run `systemctl reload blink` to force a re-check.
@@ -271,13 +298,14 @@ Traefik and Envoy are wired differently, and the difference is worth knowing bef
 
 [`examples/nginx-auth-request.conf`](examples/nginx-auth-request.conf) has the full version, including the three wiring traps: `try_files` runs before `auth_request`, so the check belongs in the location that finally serves the content; a fallback location must not end `try_files` with a URI, or an outage turns into a redirect; and behind a CDN, `$remote_addr` has to be turned back into the visitor with `real_ip` first, or every verdict is a verdict about Cloudflare.
 
-For a full stack rather than an nginx snippet, there are three runnable example layouts in `examples/`:
+For a full stack rather than an nginx snippet, there are three runnable example layouts in `examples/`, plus a Helm chart in `charts/`:
 
 - [`examples/docker/`](examples/docker/) — Docker Compose with nginx, a pre-start `blink check -validate` gate, a distroless non-root image (root `Dockerfile` for official builds, or `examples/docker/Dockerfile`), a Docker secret for the challenge signing key, `read_only: true` and `cap_drop: [ALL]`, and the built-in challenge wired on a fixed bridge subnet.
 - [`examples/k8s/`](examples/k8s/) — Kubernetes sidecar manifests: blink-gate (using the official GHCR image) listens on `127.0.0.1:9100` inside the pod next to an unprivileged nginx container, with ConfigMap policy, Secret key, read-only root filesystem and probes.
 - [`examples/haproxy/`](examples/haproxy/) — HAProxy Lua subrequest using HAProxy's built-in `core.httpclient()` (no luarocks modules), mapping `403` and `401` and proxying `/challenge` straight to blink, with an explicit fail-open / fail-closed switch.
+- [`charts/blink-gate/`](charts/blink-gate/) — Helm chart deploying blink-gate as a standalone Deployment + ClusterIP Service for an external nginx or Ingress controller (`auth_request` to the Service DNS name). Shadow-mode policy by default; supports `packs`, `existingSecret` or explicit challenge key (never random-generated per upgrade), range-table ConfigMap with `-verifiers-poll`, non-root read-only security contexts and optional `NetworkPolicy`. Published as an OCI chart on GHCR (`oci://ghcr.io/tianjinhan/charts/blink-gate`) when the `Charts` workflow is dispatched with `publish=true` (see the [chart README](charts/blink-gate/README.md)). CI lints, checks rendered manifests with `kubeconform -strict`, and runs render tests in `go test ./charts`.
 
-All example policies and manifests are compiled and exercised against the Go HTTP handler in tests (`go test ./examples/`); they were not run against a live Docker daemon, Kubernetes cluster or HAProxy process here.
+Example policies and manifests are compiled and exercised against the Go HTTP handler in `go test ./examples/`, and the Docker Compose stack is also run end to end in CI with real Chromium via Playwright (`e2e/` and `.github/workflows/e2e.yml`, covering direct 200 access, 403 for `GPTBot`, JS proof-of-work pass and reload, forged cookie rejection, and the no-JS quiz fallback). Kubernetes manifests and the HAProxy Lua config are validated statically and by Go handler tests here, not against a live cluster or HAProxy daemon in CI.
 
 **Forwarded headers are only believed from a trusted peer.** `-trusted-proxies` defaults to loopback, which covers nginx calling the gate on the same host. From anywhere else, the visitor is judged by the address that opened the connection: sending `X-Real-IP: <an allowlisted address>` buys nothing. The same correctness applies to the address you cannot see — do not widen `-trusted-proxies` to `0.0.0.0/0` to "make Cloudflare work"; terminate the real IP in nginx instead.
 
@@ -347,7 +375,7 @@ The defaults and knobs worth knowing:
 - **PoW difficulty is 19 bits on desktop and 16 on mobile.** 19 bits averages ~524k hashes — a fraction of a second on a laptop (measured at ~0.2s in our JS solver under Node) and roughly a couple of seconds on a phone, which is why phones get `-challenge-bits-mobile` (16 bits by default; set it to `0` to use 19 bits everywhere, or pass `-challenge-bits` to change desktop). Tickets carry the bits they were issued with, so a client cannot lower its own difficulty.
 - **No-JavaScript visitors actually get through, not a "turn JS on" wall.** Every page embeds a second form: a server-generated arithmetic or word puzzle derived from the ticket seed. `<noscript>` hides the PoW card and shows the quiz automatically; if JS is enabled but something goes wrong (or the visitor just prefers the question), a visible "JavaScript off? Answer a quick question instead" button switches to the same form. Quiz submissions must be at least 2 seconds old, are rate-limited per address, and earn a shorter-lived cookie (2h by default via `-challenge-quiz-ttl`, versus 24h for PoW) because integer answers are cheaper to guess than PoW.
 - **Cookie binding is `ip` by default.** Cookies bind to an address prefix — `/24` for IPv4 and `/48` for IPv6 — so mobile networks that reshuffle the bottom bits mid-session do not kick a reader out. `-cookie-bind ip+ua` also binds the exact User-Agent; `-cookie-bind none` binds nothing. Binding never happens by accepting headers from untrusted peers: `-trusted-proxies` applies to the challenge endpoints just like `/check`.
-- **Keys fail closed, and rotate cleanly.** Without `-challenge-key-file`, `-challenge-key` or `BLINK_CHALLENGE_KEY` of at least 32 bytes, `-challenge` refuses to start — it never falls back to an embedded shared key. Key files list one key per line (bare value or `name=value`, base64 or hex, `#` comments allowed). The **first** key signs new tickets and cookies; **every** key in the file verifies old ones. To rotate, prepend the new key, run `sudo systemctl restart blink` (challenge keys are read at process start; `SIGHUP` reloads `policy.yaml`, `-packs-dir` and the `-verifiers` file), and remove the old line after one cookie lifetime — nobody gets logged out mid-day. Prefer `-challenge-key-file` over `-challenge-key` on a shared host so the key does not show up in `ps`.
+- **Keys fail closed, and rotate cleanly.** Without `-challenge-key-file`, `-challenge-key` or `BLINK_CHALLENGE_KEY` of at least 32 bytes, `-challenge` refuses to start — it never falls back to an embedded shared key. Key files list one key per line (bare value or `name=value`, base64 or hex, `#` comments allowed). The **first** key signs new tickets and cookies; **every** key in the file verifies old ones. To rotate, prepend the new key, run `sudo systemctl restart blink` (challenge keys are read at process start; `SIGHUP` reloads `policy.yaml`, `-packs-dir`, the `-verifiers` file and the `-geoip-asn` database), and remove the old line after one cookie lifetime — nobody gets logged out mid-day. Prefer `-challenge-key-file` over `-challenge-key` on a shared host so the key does not show up in `ps`.
 - **Themes and language.** `-challenge-theme capybara` (default: warm cream palette with an inline base64 capybara mascot) or `-challenge-theme clean` (no mascot, light/dark system colors, plain borders). `-challenge-site-name` overrides the site label in the header. Copy and quiz text switch automatically to Simplified Chinese when `Accept-Language` starts with `zh`, and English otherwise.
 - **Browser security headers and safe redirects.** Pages carry a per-response `Content-Security-Policy` using nonces for its inline script and styles (`default-src 'none'`, `img-src data:`, `connect-src 'self'`, `form-action 'self'`, no `unsafe-inline`), `Cache-Control: no-store` and `X-Robots-Tag: noindex, nofollow`. `next` accepts only same-origin relative paths starting with `/` (rejecting `//host`, `/\\host`, `/challenge` itself and absolute URLs), which blocks open-redirect phishing off your domain. Ticket issue and verify endpoints each have their own per-IP token-bucket rate limits; hitting them returns `429` with `Retry-After`.
 - **Already-passed visitors skip the page.** Visiting `/challenge` with a still-valid pass cookie redirects straight to `next` instead of making a reader solve twice (`?force=1` overrides this if you ever want to re-test).
@@ -363,7 +391,7 @@ verdict=deny rule=ai-training-crawlers mode=shadow
 
 `-host` tests `match.host` rules and `-pass pow` (or `-pass quiz`) simulates a visitor who already holds a valid challenge cookie, which makes testing `verified: [challenge]` and rule order a one-liner.
 
-For pre-deploy and CI gates, `blink check -validate -policy policy.yaml` only compiles the policy (plus `-packs-dir` and `-verifiers` if given), prints warnings and a summary line, and exits non-zero on any error. It does not need `-ip`, never queries DNS and never touches the network.
+For pre-deploy and CI gates, `blink check -validate -policy policy.yaml` only compiles the policy (plus `-packs-dir`, `-verifiers` and the `-geoip-asn` database file if given), prints warnings and a summary line, and exits non-zero on any error. It does not need `-ip`, never queries DNS and never touches the network.
 
 ## Log
 
@@ -469,7 +497,7 @@ Before enforcing anything, one last check that the challenge endpoint is real: a
 ## Limits
 
 - Challenge serving is optional, and off by default. Without `-challenge`, `401` goes to whatever endpoint you already run (the reference page in `examples/forward-auth/` works as-is). With `-challenge`, the gate serves `/challenge` itself on the same listener; you still point `error_page 401` there in your proxy config.
-- No ASN or GeoIP matching yet. `asn` is accepted in the policy and reported as inactive, so files written today keep working later.
+- ASN matching (`match.asn`) needs a MaxMind ASN `.mmdb` file supplied via `-geoip-asn` (not bundled or auto-downloaded). Without a database, or for addresses missing from it, `asn` conditions never match; GeoIP country/city matching is not built in.
 - No server-side session database. Built-in pass cookies are self-contained HMAC tokens that the gate verifies from its keyring and cookie attributes on each `/check`. Revoking an individual cookie before its expiry (2h or 24h by default) means rotating keys (which revokes all outstanding cookies) or tightening rules; there is no per-cookie revocation list to grow in memory. Because challenge endpoints are served by the same HTTP server on `/challenge`, they are also subject to nginx/proxy timeouts and the process's normal connection limits.
 - Image and asset requests are normally left out of the check on purpose: a page pulls dozens of them and each one would cost a subrequest. Protect pages, not pixels.
 - Most verdicts still rest on what the request claims. Two exceptions: the connecting address is checked against `-trusted-proxies`, and `verified` checks the claim against the provider's published ranges. A crawler that sends a browser User-Agent is still treated as a browser; network checks cover the nine range-table providers (including `applebot` and `duckduckbot`) plus reverse DNS for `baiduspider` and `yandexbot`.
@@ -482,6 +510,7 @@ Before enforcing anything, one last check that the challenge endpoint is real: a
 - `v0.3` — reverse DNS for providers without published ranges, `-any-path` with Traefik and Envoy configs, a reference challenge page
 - `v0.4` — built-in challenge page (`-challenge`) with PoW, no-JS question fallback, key rotation, two themes and cookie binding; `match.host`; benchmark suite and measured README figures; tag-triggered GitHub Releases; `report` challenge funnel and `-explain`; range-table hot reload (`-verifiers-poll`) and staleness warnings
 - `v0.5` — composable rule packs (`-packs-dir`), `blink replay` policy replay against logs, `blink check -validate` compile-only mode, Docker Compose / Kubernetes sidecar / HAProxy Lua examples (`examples/rule-packs/`, `examples/docker/`, `examples/k8s/`, `examples/haproxy/`), and `blink_decision_duration_seconds` as a histogram with fixed buckets *(current release)*
+- `v0.6` *(in development on main, not yet tagged)* — official multi-arch GHCR images with cosign signatures and SBOMs, Helm chart (`charts/blink-gate`), `match.asn` with `-geoip-asn`, `blink verifiers -update` atomic range-table refresh, Playwright real-browser E2E
 - `wink-sakura` — a theme pack for the challenge page: a few CSS variables and three images, applied over an existing challenge rather than replacing it
 
 ## Development
@@ -497,6 +526,8 @@ make bench      # run benchmarks (internal/policy and internal/server)
 
 ```
 Dockerfile          root multi-arch container build (distroless nonroot)
+charts/blink-gate/  Helm chart (linted and rendered in CI, published to GHCR OCI)
+e2e/                Playwright browser tests against the Docker Compose demo
 cmd/blink/          CLI: serve, check, replay, report, verifiers, version
 internal/policy/    policy parsing, validation, matching, sampling, hot swap
 internal/server/    /check, /healthz, /metrics

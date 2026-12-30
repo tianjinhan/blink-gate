@@ -1,0 +1,98 @@
+name: Charts
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - charts/**
+      - .github/workflows/charts.yml
+  pull_request:
+    paths:
+      - charts/**
+      - .github/workflows/charts.yml
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the chart package to GHCR as an OCI artifact
+        type: boolean
+        default: false
+      version:
+        description: Chart version to publish (defaults to Chart.yaml version, e.g. 0.1.0)
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+      - name: helm lint
+        run: |
+          helm lint charts/blink-gate
+          helm lint charts/blink-gate --set challenge.enabled=true --set challenge.key="$(printf 'a%.0s' {1..64})"
+      - name: Go render assertions (runs because helm is on PATH)
+        run: go test -v ./charts/...
+      - name: kubeconform schema checks across value combinations
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz | tar -xz -C /tmp kubeconform
+          /tmp/kubeconform -version
+          TMPVALS="$(mktemp -d)"
+          cat > "$TMPVALS/packs.yaml" <<'EOF'
+          packs:
+            10-ai.yaml: |
+              rules:
+                - name: extra-ai
+                  action: challenge
+                  match:
+                    path: ["^/chat/"]
+          EOF
+          check() {
+            echo "rendering $1"
+            shift
+            helm template bg charts/blink-gate "$@" | /tmp/kubeconform -strict -summary
+          }
+          check default
+          check inline-challenge-and-packs -f "$TMPVALS/packs.yaml" \
+            --set challenge.enabled=true \
+            --set-string challenge.key=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+            --set networkPolicy.enabled=true
+          check external-secret-and-policy \
+            --set challenge.enabled=true --set challenge.existingSecret=blink-key \
+            --set policyConfigMap=site-policy --set verifiers.configMapName=blink-ranges
+
+  publish:
+    # Only runs when a human dispatches the workflow with publish=true, and never
+    # commits anything back to git.
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    needs: lint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: Package and push OCI chart to GHCR
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/chart-dist"
+          mkdir -p "$OUT"
+          PKG_ARGS=(charts/blink-gate --destination "$OUT")
+          if [ -n "${{ inputs.version }}" ]; then
+            PKG_ARGS+=(--version "${{ inputs.version }}")
+          fi
+          helm package "${PKG_ARGS[@]}"
+          ls -la "$OUT"
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io \
+            --username "${{ github.actor }}" --password-stdin
+          OWNER_LOWER="${GITHUB_REPOSITORY_OWNER,,}"
+          helm push "$OUT"/blink-gate-*.tgz "oci://ghcr.io/${OWNER_LOWER}/charts"

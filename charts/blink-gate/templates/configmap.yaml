@@ -1,0 +1,18 @@
+{{- include "blink-gate.validate" . -}}
+{{- if or (not .Values.policyConfigMap) (gt (len .Values.packs) 0) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "blink-gate.fullname" . }}
+  labels:
+    {{- include "blink-gate.labels" . | nindent 4 }}
+data:
+  {{- if not .Values.policyConfigMap }}
+  policy.yaml: |
+    {{- .Values.policy | nindent 4 }}
+  {{- end }}
+  {{- range $name, $content := .Values.packs }}
+  {{ $name }}: |
+    {{- $content | nindent 4 }}
+  {{- end }}
+{{- end }}

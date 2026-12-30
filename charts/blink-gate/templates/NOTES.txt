@@ -1,0 +1,36 @@
+blink-gate has been installed.
+
+Service:  {{ include "blink-gate.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}
+Image:    {{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}
+
+Point nginx's auth_request at this service, and set trustedProxies to your
+nginx / Ingress controller CIDRs (currently: {{ .Values.trustedProxies }}):
+
+  location = /_blink {
+    internal;
+    proxy_pass http://{{ include "blink-gate.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}/check;
+    proxy_pass_request_body off;
+    proxy_set_header Content-Length "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Original-URI $request_uri;
+    proxy_set_header X-Original-UA $http_user_agent;
+    proxy_set_header X-Original-Host $host;
+  }
+
+  location / {
+    auth_request /_blink;
+    error_page 401 = /challenge?next=$uri;
+  }
+
+  # Proxy /challenge directly to blink-gate with auth_request off (not shown here
+  # for brevity; see examples/k8s/README.md or docs/deployment.md).
+
+{{- if .Values.challenge.enabled }}
+Built-in challenge: enabled (key from Secret volume).
+{{- else }}
+Built-in challenge: not enabled. Set challenge.enabled=true plus challenge.existingSecret
+and add -challenge to policy when you want the built-in page to answer 401s.
+{{- end }}
+
+The default policy runs in shadow mode (nothing is blocked) until you change policy.yaml.

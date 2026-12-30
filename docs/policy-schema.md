@@ -16,7 +16,7 @@ rules:
     match:
       ua:       [<regex>, ...]
       ip:       [<address or CIDR>, ...]
-      asn:      [<number>, ...]        # reserved in v0.1, see §6
+      asn:      [<number>, ...]        # autonomous system numbers, requires -geoip-asn (§4)
       path:     [<regex>, ...]
       host:     [<regex>, ...]         # hostname (port, trailing dot stripped), see §4
       verified: [<provider>, ...]      # official ranges, reverse DNS or "challenge", see §4
@@ -171,14 +171,15 @@ provider says is theirs (by published ranges or their own DNS zones). It does no
 prove intent, and a rule that relies only on `verified` still lets an unverified
 first request fall through to whatever rule sits below it.
 
-### `asn` — autonomous system number (reserved in v0.1)
+### `asn` — autonomous system number
 
-`asn` is parsed, validated and reported as a warning, but **does not take part in matching**, because v0.1 does not load an ASN database.
+`asn` matches the autonomous system number of the client address against a MaxMind ASN database in `.mmdb` format (for example `GeoLite2-ASN.mmdb`, which you download from MaxMind under their license; blink-gate does not bundle an ASN database). Supply it with `-geoip-asn <file.mmdb>` on `blink serve`, `blink check` or `blink replay`.
 
-- A rule that uses only `asn` is marked inactive and skipped — it will not over-block.
-- A rule that uses `asn` together with other conditions keeps working on those other conditions.
-
-When the ASN database lands in v0.3, the same file starts working with no edits.
+- **All fields in a rule are AND.** `match: { asn: [16509], ua: ["GPTBot"] }` matches only when the client's ASN is `16509` *and* its User-Agent matches `GPTBot`. Values inside `asn` are OR.
+- **Never silently ignored.** If no database is loaded, the address is invalid, or the database has no ASN record for it (lookup result `0`), the `asn` condition does not match and the rule falls through to later rules or `default`. An unknown address is never treated as matching an ASN rule. `serve` and `check` print a warning when a policy uses `asn` without a database attached.
+- **Validation and reload.** ASNs must be integers in `1..4294967295` (`0`, negatives and values above `2^32-1` fail to compile). `serve` reads the `.mmdb` file into memory (no mmap, so replacing the file on disk cannot fault in-flight readers) and reloads it on `SIGHUP` together with the policy. If the `.mmdb` file is missing, corrupt or not an ASN database, the reload is refused and the previous policy and database keep serving.
+- **Try an ASN without a file.** `blink check -policy policy.yaml -asn 16509 -ip 203.0.113.1` simulates a client from ASN `16509` (`-asn` overrides `-geoip-asn`). `blink check -validate -geoip-asn /path/GeoLite2-ASN.mmdb` also validates the database file and exits non-zero if it cannot be opened.
+- **Offline replay.** `blink replay -geoip-asn <file>` evaluates `match.asn` against the given database and states this in its `notes:` section; without `-geoip-asn`, replay leaves `asn` conditions unmatched and says so in `notes:`.
 
 ## 5. Actions
 
@@ -207,14 +208,14 @@ These stop the service at startup:
 2. `default`, `mode` or `action` holds an invalid value;
 3. a rule has no `name`, or two rules share one;
 4. a rule has no `match` condition;
-5. a regex or an address does not parse;
+5. a regex or an address does not parse, or an `asn` number is outside `1..4294967295`;
 6. **an unknown field appears** (for example `defualt` instead of `default`).
 
 Item 6 is on purpose: a failed start is better than a typo that quietly disables a rule.
 
-Warnings only: no `mode` (falls back to shadow), no `default` (falls back to challenge), `asn` present but inactive, `enforce_ratio` set while in `shadow` mode.
+Warnings only: no `mode` (falls back to shadow), no `default` (falls back to challenge), `enforce_ratio` set while in `shadow` mode. At runtime, `serve` and `check` also warn when a policy uses `asn` without an ASN database loaded.
 
-To run only this validation without starting the server, issuing DNS queries or needing `-ip`, use `blink check -validate -policy policy.yaml` (add `-packs-dir` and `-verifiers` if your deployment uses them).
+To run only this validation without starting the server, issuing DNS queries or needing `-ip`, use `blink check -validate -policy policy.yaml` (add `-packs-dir`, `-verifiers` and `-geoip-asn` if your deployment uses them; `-geoip-asn` is checked too).
 
 ## 7. A fuller example
 

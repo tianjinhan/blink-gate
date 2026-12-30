@@ -1,0 +1,146 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "blink-gate.fullname" . }}
+  labels:
+    {{- include "blink-gate.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "blink-gate.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- if or .Values.podAnnotations (not .Values.policyConfigMap) (gt (len .Values.packs) 0) }}
+      annotations:
+        {{- if or (not .Values.policyConfigMap) (gt (len .Values.packs) 0) }}
+        checksum/policy: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      labels:
+        {{- include "blink-gate.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "blink-gate.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.automountServiceAccountToken }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: blink-gate
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          args:
+            - serve
+            - "-listen={{ .Values.listenAddress }}"
+            - "-policy=/etc/blink/policy.yaml"
+            - "-log={{ .Values.logPath }}"
+            - "-trusted-proxies={{ .Values.trustedProxies }}"
+            {{- if gt (len .Values.packs) 0 }}
+            - "-packs-dir=/etc/blink/packs"
+            {{- end }}
+            {{- if .Values.verifiers.configMapName }}
+            - "-verifiers=/etc/blink/verifiers/verifiers.json"
+            - "-verifiers-poll={{ .Values.verifiers.poll }}"
+            {{- end }}
+            {{- if .Values.challenge.enabled }}
+            - "-challenge"
+            - "-challenge-key-file=/var/run/secrets/blink/challenge-key"
+            {{- end }}
+            {{- with .Values.challenge.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.containerPort }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: {{ .Values.probes.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.periodSeconds }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: {{ .Values.probes.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.periodSeconds }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: policy
+              mountPath: /etc/blink/policy.yaml
+              subPath: policy.yaml
+              readOnly: true
+            {{- if gt (len .Values.packs) 0 }}
+            - name: packs
+              mountPath: /etc/blink/packs
+              readOnly: true
+            {{- end }}
+            {{- if .Values.verifiers.configMapName }}
+            - name: verifiers
+              mountPath: /etc/blink/verifiers
+              readOnly: true
+            {{- end }}
+            {{- if .Values.challenge.enabled }}
+            - name: challenge-key
+              mountPath: /var/run/secrets/blink
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: policy
+          configMap:
+            name: {{ include "blink-gate.policyConfigMap" . }}
+            items:
+              - key: policy.yaml
+                path: policy.yaml
+        {{- if gt (len .Values.packs) 0 }}
+        - name: packs
+          configMap:
+            name: {{ include "blink-gate.fullname" . }}
+            items:
+              {{- range $name, $_ := .Values.packs }}
+              - key: {{ $name | quote }}
+                path: {{ $name | quote }}
+              {{- end }}
+        {{- end }}
+        {{- if .Values.verifiers.configMapName }}
+        - name: verifiers
+          configMap:
+            name: {{ .Values.verifiers.configMapName }}
+            items:
+              - key: verifiers.json
+                path: verifiers.json
+        {{- end }}
+        {{- if .Values.challenge.enabled }}
+        - name: challenge-key
+          secret:
+            secretName: {{ default (printf "%s-challenge" (include "blink-gate.fullname" .)) .Values.challenge.existingSecret }}
+            items:
+              - key: {{ .Values.challenge.secretKey }}
+                path: challenge-key
+            defaultMode: 0440
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

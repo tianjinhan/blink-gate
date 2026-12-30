@@ -1,0 +1,112 @@
+replicaCount: 2
+
+image:
+  repository: ghcr.io/tianjinhan/blink-gate
+  # Defaults to Chart appVersion ("edge"). Pin a release tag such as "v0.6.0"
+  # (and verify its cosign signature) in production.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+listenAddress: "0.0.0.0:9100"
+containerPort: 9100
+
+# Only CIDRs of nginx / Ingress controllers / load balancers in front of blink-gate
+# belong here. Set to "none" when nothing sits in front of it.
+trustedProxies: "127.0.0.0/8,::1/128"
+logPath: "-"
+
+# Inline policy.yaml. The default runs in shadow mode: nothing is blocked.
+policy: |
+  version: 1
+  default: allow
+  mode: shadow
+  rules:
+    - name: ai-training-bots
+      match:
+        ua: ["GPTBot", "ClaudeBot", "CCBot", "Bytespider"]
+      action: challenge
+
+# Optional name of an existing ConfigMap whose `policy.yaml` key is used instead
+# of the inline `policy` above. `packs` below still come from values.
+policyConfigMap: ""
+
+# Extra rule-pack files mounted in /etc/blink/packs and passed with -packs-dir.
+# Keys are file names ending in .yaml or .yml (no slashes), values are file text.
+packs: {}
+  # 10-ai-crawlers.yaml: |
+  #   rules:
+  #     - name: pack-example
+  #       match: { path: ["^/private"] }
+  #       action: challenge
+
+challenge:
+  enabled: false
+  # Preferred: name of a pre-created Secret holding the HMAC key.
+  existingSecret: ""
+  secretKey: challenge-key
+  # Alternative: provide the key directly (32+ bytes base64 or hex). Do not put
+  # real keys in a values file committed to git.
+  key: ""
+  # Extra flags passed straight to `blink serve`, e.g.:
+  extraArgs: []
+  # - -challenge-bits=19
+  # - -cookie-bind=ip+ua
+
+verifiers:
+  # Optional ConfigMap holding a refreshed range table under key `verifiers.json`.
+  # Mounted as a directory (not subPath) so kubelet's atomic symlink update works
+  # together with -verifiers-poll hot swapping.
+  configMapName: ""
+  poll: 1m
+
+service:
+  type: ClusterIP
+  port: 9100
+  annotations: {}
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+automountServiceAccountToken: false
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: [ALL]
+  readOnlyRootFilesystem: true
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 32Mi
+  limits:
+    memory: 128Mi
+
+probes:
+  initialDelaySeconds: 2
+  periodSeconds: 10
+
+networkPolicy:
+  enabled: false
+  # Restrict who may call the /check port, e.g. { app.kubernetes.io/name: ingress-nginx }.
+  fromLabels: {}
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

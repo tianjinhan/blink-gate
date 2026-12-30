@@ -155,11 +155,12 @@ rules:
 	}
 }
 
-func TestASNOnlyRuleIsInactive(t *testing.T) {
+func TestASNMatching(t *testing.T) {
 	p := mustLoad(t, `version: 1
 default: allow
+mode: enforce
 rules:
-  - name: asn-only
+  - name: aws-block
     match:
       asn: [16509]
     action: deny
@@ -167,17 +168,52 @@ rules:
     match:
       asn: [16509]
       ua: ["GPTBot"]
-    action: deny
+    action: challenge
 `)
-	// An asn-only rule cannot match in v0.1, so it is skipped rather than
-	// denying everything.
-	if v := p.Decide(Request{IP: ip("1.1.1.1"), UA: "GPTBot", Path: "/"}); v.Rule != "mixed" {
-		t.Fatalf("want mixed, got %s", v.Rule)
+	if !p.UsesASN() || len(p.Warnings()) != 0 {
+		t.Fatalf("expected UsesASN and no compile warnings, got %v %v", p.UsesASN(), p.Warnings())
 	}
+
+	// Without an ASN lookup, neither rule's asn condition can be satisfied, so
+	// nothing is blocked on incomplete evidence.
 	if v := p.Decide(Request{IP: ip("1.1.1.1"), UA: "Mozilla/5.0", Path: "/"}); v.Rule != "default" {
-		t.Fatalf("asn-only rule should be skipped, got %s", v.Rule)
+		t.Fatalf("without ASN lookup want default, got %s", v.Rule)
+	}
+	if v := p.Decide(Request{IP: ip("1.1.1.1"), UA: "GPTBot/1.2", Path: "/"}); v.Rule != "default" {
+		t.Fatalf("mixed rule must not ignore its asn condition, got %s", v.Rule)
+	}
+
+	// Fixed lookup simulates 16509 (check -asn).
+	p.UseASN(staticASN(16509))
+	if v := p.Decide(Request{IP: ip("1.1.1.1"), UA: "Mozilla/5.0", Path: "/"}); v.Rule != "aws-block" {
+		t.Fatalf("want aws-block, got %s", v.Rule)
+	}
+	if v := p.Decide(Request{IP: ip("1.1.1.1"), UA: "GPTBot/1.2", Path: "/"}); v.Rule != "aws-block" {
+		t.Fatalf("aws-block comes first in policy order, got %s", v.Rule)
+	}
+
+	// Different ASN: neither rule matches.
+	p.UseASN(staticASN(15169))
+	if v := p.Decide(Request{IP: ip("1.1.1.1"), UA: "GPTBot/1.2", Path: "/"}); v.Rule != "default" {
+		t.Fatalf("different ASN should fall through to default, got %s", v.Rule)
+	}
+
+	// Lookup returns 0 (IP not in database): never treated as a match.
+	p.UseASN(staticASN(0))
+	if v := p.Decide(Request{IP: ip("1.1.1.1"), UA: "GPTBot/1.2", Path: "/"}); v.Rule != "default" {
+		t.Fatalf("unknown ASN (0) must not match, got %s", v.Rule)
+	}
+
+	// Invalid or unknown address never matches an ASN rule.
+	p.UseASN(staticASN(16509))
+	if v := p.Decide(Request{UA: "GPTBot/1.2", Path: "/"}); v.Rule != "default" {
+		t.Fatalf("missing IP must not match an ASN rule, got %s", v.Rule)
 	}
 }
+
+type staticASN int
+
+func (s staticASN) Lookup(netip.Addr) int { return int(s) }
 
 func TestParseErrors(t *testing.T) {
 	bad := []struct {
@@ -193,6 +229,9 @@ func TestParseErrors(t *testing.T) {
 		{"no match condition", "version: 1\nrules:\n  - name: a\n    action: deny\n"},
 		{"invalid ua regex", "version: 1\nrules:\n  - name: a\n    action: deny\n    match:\n      ua: [\"(\"]\n"},
 		{"invalid ip", "version: 1\nrules:\n  - name: a\n    action: deny\n    match:\n      ip: [\"999.1.1.1\"]\n"},
+		{"asn zero", "version: 1\nrules:\n  - name: a\n    action: deny\n    match:\n      asn: [0]\n"},
+		{"asn negative", "version: 1\nrules:\n  - name: a\n    action: deny\n    match:\n      asn: [-5]\n"},
+		{"asn too large", "version: 1\nrules:\n  - name: a\n    action: deny\n    match:\n      asn: [4294967296]\n"},
 		{"unknown field (typo)", "version: 1\ndefualt: deny\n"},
 	}
 	for _, c := range bad {

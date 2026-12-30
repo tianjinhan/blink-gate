@@ -36,10 +36,7 @@ type Verdict struct {
 // on Policy.Mode, so shadow mode reuses the same logic.
 func (p *Policy) Decide(r Request) Verdict {
 	for _, cr := range p.Rules {
-		if cr.inactive {
-			continue
-		}
-		if cr.matches(r, p.Verifiers(), p.rdns) {
+		if cr.matches(r, p.Verifiers(), p.rdns, p.asn) {
 			return Verdict{Action: cr.action, Rule: cr.name, Note: cr.note}
 		}
 	}
@@ -48,12 +45,31 @@ func (p *Policy) Decide(r Request) Verdict {
 
 // matches reports whether a request hits this rule. Fields within a rule are
 // AND; values within a field are OR.
-func (cr *compiledRule) matches(r Request, v *verify.Set, d RDNSVerifier) bool {
+func (cr *compiledRule) matches(r Request, v *verify.Set, d RDNSVerifier, a ASNLookup) bool {
 	if len(cr.ips) > 0 {
 		if !r.IP.IsValid() {
 			return false
 		}
 		if !prefixMatches(cr.ips, r.IP) {
+			return false
+		}
+	}
+	if len(cr.asns) > 0 {
+		// An unknown ASN (no database, missing address, absent record) never
+		// matches: silently dropping the condition would over-block or
+		// over-allow an ASN-restricted rule.
+		if a == nil || !r.IP.IsValid() {
+			return false
+		}
+		got := a.Lookup(r.IP)
+		found := false
+		for _, want := range cr.asns {
+			if got == want {
+				found = true
+				break
+			}
+		}
+		if !found {
 			return false
 		}
 	}

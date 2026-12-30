@@ -25,6 +25,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/tianjinhan/blink-gate/internal/asn"
 	"github.com/tianjinhan/blink-gate/internal/challenge"
 	"github.com/tianjinhan/blink-gate/internal/checklog"
 	"github.com/tianjinhan/blink-gate/internal/metrics"
@@ -35,6 +36,7 @@ import (
 	"github.com/tianjinhan/blink-gate/internal/report"
 	"github.com/tianjinhan/blink-gate/internal/server"
 	"github.com/tianjinhan/blink-gate/internal/verify"
+	"github.com/tianjinhan/blink-gate/internal/verify/fetcher"
 )
 
 // version is injected at build time: -ldflags "-X main.version=v0.1.0"
@@ -116,10 +118,11 @@ func cmdServe(args []string) error {
 			"warn when the range table snapshot is older than this (0 disables the staleness warning)")
 		packsDir = fs.String("packs-dir", "",
 			"directory of YAML rule packs appended after -policy rules in sorted file-name order (identical duplicate rules deduped, conflicting names refused); SIGHUP reloads both")
-		rdnsTTL    = fs.Duration("rdns-ttl", 12*time.Hour, "how long a confirmed reverse-DNS check is cached")
-		rdnsNegTTL = fs.Duration("rdns-negative-ttl", time.Hour, "how long a non-matching reverse-DNS answer is cached")
-		verbose    = fs.Bool("verbose", false, "echo each decision to stderr")
-		anyPath    = fs.Bool("any-path", false,
+		geoipASNPath = fs.String("geoip-asn", "", "MaxMind ASN .mmdb file for match.asn rules (read into memory; SIGHUP reloads it too)")
+		rdnsTTL      = fs.Duration("rdns-ttl", 12*time.Hour, "how long a confirmed reverse-DNS check is cached")
+		rdnsNegTTL   = fs.Duration("rdns-negative-ttl", time.Hour, "how long a non-matching reverse-DNS answer is cached")
+		verbose      = fs.Bool("verbose", false, "echo each decision to stderr")
+		anyPath      = fs.Bool("any-path", false,
 			"treat every path except /healthz and /metrics as a check, for proxies that append the original path (Traefik, Envoy)")
 		chalEnabled  = fs.Bool("challenge", false, "serve the built-in challenge page on /challenge and accept its pass cookies")
 		chalKey      = fs.String("challenge-key", "", "HMAC signing key (32+ bytes, base64 or hex); prefer -challenge-key-file or BLINK_CHALLENGE_KEY so it stays out of process listings")
@@ -157,7 +160,16 @@ func cmdServe(args []string) error {
 
 	rdCache := rdns.New(rdns.Config{PositiveTTL: *rdnsTTL, NegativeTTL: *rdnsNegTTL})
 	defer rdCache.Close()
-	p, err := loadPolicy(*policyPath, *packsDir, set, rdCache)
+	var asnLookup policy.ASNLookup
+	if *geoipASNPath != "" {
+		db, err := asn.Open(*geoipASNPath)
+		if err != nil {
+			return err
+		}
+		asnLookup = db
+		log.Printf("ASN database: %s (loaded into memory, reloaded on SIGHUP)", *geoipASNPath)
+	}
+	p, err := loadPolicy(*policyPath, *packsDir, set, rdCache, asnLookup)
 	if err != nil {
 		return err
 	}
@@ -289,7 +301,7 @@ func cmdServe(args []string) error {
 
 	// SIGHUP reloads the policy (and the range table file, if one is set); a bad
 	// file keeps the old one running.
-	go reloadOnSignal(ctx, *policyPath, *packsDir, vrel, rdCache, store, reg)
+	go reloadOnSignal(ctx, *policyPath, *packsDir, *geoipASNPath, vrel, rdCache, store, reg)
 
 	// Range table polling and staleness warnings run on their own schedule.
 	if w := refresh.StaleWarning(p.Verifiers(), *verifiersMaxAge, time.Now()); w != "" {
@@ -317,6 +329,9 @@ func logPolicy(p *policy.Policy, path string) {
 	for _, w := range p.Warnings() {
 		log.Printf("policy warning: %s", w)
 	}
+	if p.UsesASN() && p.ASN() == nil {
+		log.Printf("policy warning: policy uses match.asn but no -geoip-asn database is loaded; rules with asn conditions will not match")
+	}
 	log.Printf("policy loaded: %s — %d rules, default=%s, mode=%s, enforce_ratio=%v, sha256=%s",
 		path, len(p.Rules), p.Default, p.Mode, p.EnforceRatio, p.ShortHash())
 	log.Printf("range table: %d providers (%s), snapshot %s",
@@ -328,7 +343,7 @@ func logPolicy(p *policy.Policy, path string) {
 // on SIGHUP. Nothing is swapped unless the new file parses, and a policy rule
 // referencing a missing provider refuses the policy, so a typo reloads into the
 // old configuration rather than an outage.
-func reloadOnSignal(ctx context.Context, path, packsDir string, vrel *refresh.Verifiers, rdCache *rdns.Cache, store *policy.Store, reg *metrics.Registry) {
+func reloadOnSignal(ctx context.Context, path, packsDir, geoipASNPath string, vrel *refresh.Verifiers, rdCache *rdns.Cache, store *policy.Store, reg *metrics.Registry) {
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGHUP)
 	defer signal.Stop(ch)
@@ -348,7 +363,17 @@ func reloadOnSignal(ctx context.Context, path, packsDir string, vrel *refresh.Ve
 			if inForce := store.Get(); inForce != nil && inForce.Verifiers() != nil {
 				cur = inForce.Verifiers()
 			}
-			next, err := loadPolicy(path, packsDir, cur, rdCache)
+			var nextASN policy.ASNLookup
+			if geoipASNPath != "" {
+				db, err := asn.Open(geoipASNPath)
+				if err != nil {
+					reg.ReloadFailed()
+					log.Printf("reload refused, the policy in force is unchanged: ASN database: %v", err)
+					continue
+				}
+				nextASN = db
+			}
+			next, err := loadPolicy(path, packsDir, cur, rdCache, nextASN)
 			if err != nil {
 				reg.ReloadFailed()
 				log.Printf("reload refused, the policy in force is unchanged: %v", err)
@@ -399,15 +424,18 @@ func runVerifiersMaintenance(ctx context.Context, vrel *refresh.Verifiers, poll 
 }
 
 // loadPolicy compiles the base policy plus optional rule packs and attaches the
-// reverse-DNS cache when one is supplied. Pass a nil rdCache for offline tools
-// (check, replay) that must not touch DNS.
-func loadPolicy(path, packsDir string, set *verify.Set, rdCache *rdns.Cache) (*policy.Policy, error) {
+// reverse-DNS cache and ASN lookup when supplied. Pass a nil rdCache for offline
+// tools (check, replay) that must not touch DNS.
+func loadPolicy(path, packsDir string, set *verify.Set, rdCache *rdns.Cache, asnLookup policy.ASNLookup) (*policy.Policy, error) {
 	p, err := policy.LoadWithPacks(path, packsDir, set)
 	if err != nil {
 		return nil, err
 	}
 	if rdCache != nil {
 		p.UseRDNS(rdCache)
+	}
+	if asnLookup != nil {
+		p.UseASN(asnLookup)
 	}
 	return p, nil
 }
@@ -507,11 +535,19 @@ func cmdCheck(args []string) error {
 		pass          = fs.String("pass", "", "simulate a valid challenge cookie earned by this method: pow or quiz (for verified: [challenge] rules)")
 		verifiersPath = fs.String("verifiers", "", "range table JSON file to check against instead of the compiled-in snapshot")
 		packsDir      = fs.String("packs-dir", "", "directory of YAML rule packs to merge with -policy")
-		validate      = fs.Bool("validate", false, "only validate the policy (plus -packs-dir and -verifiers) and exit: no request decision and no DNS lookups")
+		geoipASNPath  = fs.String("geoip-asn", "", "MaxMind ASN .mmdb file to evaluate match.asn rules against")
+		asnNum        = fs.Int("asn", 0, "simulate a client from this ASN (1..4294967295) for match.asn rules; overrides -geoip-asn")
+		validate      = fs.Bool("validate", false, "only validate the policy (plus -packs-dir, -verifiers and -geoip-asn) and exit: no request decision and no DNS lookups")
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	asnSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "asn" {
+			asnSet = true
+		}
+	})
 
 	set := verify.Default()
 	if *verifiersPath != "" {
@@ -521,12 +557,29 @@ func cmdCheck(args []string) error {
 			return err
 		}
 	}
-	p, err := loadPolicy(*policyPath, *packsDir, set, nil)
+	var asnLookup policy.ASNLookup
+	if *geoipASNPath != "" {
+		db, err := asn.Open(*geoipASNPath)
+		if err != nil {
+			return err
+		}
+		asnLookup = db
+	}
+	if asnSet {
+		if *asnNum <= 0 || uint64(*asnNum) > 4294967295 {
+			return fmt.Errorf("-asn must be between 1 and 4294967295, got %d", *asnNum)
+		}
+		asnLookup = asn.Static(*asnNum)
+	}
+	p, err := loadPolicy(*policyPath, *packsDir, set, nil, asnLookup)
 	if err != nil {
 		return err
 	}
 	for _, w := range p.Warnings() {
 		fmt.Fprintf(os.Stderr, "policy warning: %s\n", w)
+	}
+	if p.UsesASN() && p.ASN() == nil {
+		fmt.Fprintln(os.Stderr, "warning: policy uses match.asn but no -geoip-asn or -asn was given; rules with asn conditions will not match")
 	}
 	if *validate {
 		fmt.Printf("policy OK: %d rules, default=%s, mode=%s, sha256=%s\n", len(p.Rules), p.Default, p.Mode, p.ShortHash())
@@ -593,6 +646,7 @@ func cmdReplay(args []string) error {
 	policyPath := fs.String("policy", "policy.yaml", "candidate policy file to replay against the log")
 	packsDir := fs.String("packs-dir", "", "directory of YAML rule packs for the candidate policy")
 	verifiersPath := fs.String("verifiers", "", "range table JSON file for the candidate policy; empty uses the compiled-in snapshot")
+	geoipASNPath := fs.String("geoip-asn", "", "MaxMind ASN .mmdb file for evaluating match.asn rules")
 	logPath := fs.String("log", "decisions.jsonl", "decision log to replay; - reads stdin")
 	top := fs.Int("top", 10, "rows kept in the changed-transitions table")
 	if err := fs.Parse(args); err != nil {
@@ -610,12 +664,23 @@ func cmdReplay(args []string) error {
 			return err
 		}
 	}
-	p, err := loadPolicy(*policyPath, *packsDir, set, nil)
+	var asnLookup policy.ASNLookup
+	if *geoipASNPath != "" {
+		db, err := asn.Open(*geoipASNPath)
+		if err != nil {
+			return err
+		}
+		asnLookup = db
+	}
+	p, err := loadPolicy(*policyPath, *packsDir, set, nil, asnLookup)
 	if err != nil {
 		return err
 	}
 	for _, w := range p.Warnings() {
 		fmt.Fprintf(os.Stderr, "policy warning: %s\n", w)
+	}
+	if p.UsesASN() && p.ASN() == nil {
+		fmt.Fprintln(os.Stderr, "warning: policy uses match.asn but no -geoip-asn was given; rules with asn conditions will not match")
 	}
 	return replay.Run(os.Stdout, *logPath, replay.Options{Top: *top}, p)
 }
@@ -623,8 +688,42 @@ func cmdReplay(args []string) error {
 func cmdVerifiers(args []string) error {
 	fs := flag.NewFlagSet("verifiers", flag.ContinueOnError)
 	path := fs.String("verifiers", "", "range table to read instead of the compiled-in snapshot")
+	update := fs.Bool("update", false, "fetch fresh ranges from the providers' official JSON URLs and write a new range table")
+	out := fs.String("o", "-", "with -update: output path for the new table (atomically replaced; - writes JSON to stdout)")
+	timeout := fs.Duration("timeout", 30*time.Second, "with -update: timeout per HTTP request")
+	allowMissing := fs.Bool("allow-missing", false, "with -update: still write when a provider fails, keeping only the providers that answered")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	if *update {
+		if *path != "" {
+			return fmt.Errorf("-update fetches a fresh table from the providers; use -o to choose where to write it (-verifiers only selects a file to read)")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), max(5*(*timeout), 2*time.Minute))
+		defer cancel()
+		client := &http.Client{Timeout: *timeout}
+		// Progress goes to stderr so `-o -` (or a shell redirect) is pure JSON.
+		data, doc, err := fetcher.Update(ctx, client, fetcher.DefaultSources(), *allowMissing, os.Stderr)
+		if err != nil {
+			return err
+		}
+		if *out == "-" {
+			if _, err := os.Stdout.Write(data); err != nil {
+				return err
+			}
+		} else if err := fetcher.WriteFile(*out, data); err != nil {
+			return err
+		}
+		target := *out
+		if target == "-" {
+			target = "stdout"
+		}
+		fmt.Fprintf(os.Stderr, "\nwrote %s: %d providers, %d ranges\n", target, len(doc.Providers), fetcher.CountRanges(doc))
+		return nil
+	}
+	if *out != "-" {
+		return fmt.Errorf("-o only applies together with -update")
 	}
 
 	set := verify.Default()
@@ -666,7 +765,7 @@ func cmdVerifiers(args []string) error {
 	}
 
 	fmt.Fprintln(os.Stdout, "\nUse these names in a rule: match: { verified: [\"googlebot\"] } or verified: [\"baiduspider\"].")
-	fmt.Fprintln(os.Stdout, "Refresh the snapshot with `make verifiers`.")
+	fmt.Fprintln(os.Stdout, "Refresh a range table file with `blink verifiers -update -o verifiers.json`, or rebuild the bundled snapshot with `make verifiers`.")
 	if w := refresh.StaleWarning(set, defaultVerifiersMaxAge, time.Now()); w != "" {
 		fmt.Fprintf(os.Stdout, "\nwarning: %s\n", w)
 	}
