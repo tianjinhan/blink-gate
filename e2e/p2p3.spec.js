@@ -41,7 +41,12 @@ test.describe('v0.6.0 policy and challenge features (E2E)', () => {
     try {
       const targetPath = '/metarefresh-area.html';
       const plain = await context.request.get(`${baseURL}${targetPath}`);
-      expect(plain.status()).toBe(401); // challenged (internal error_page serves challenge HTML)
+      // nginx error_page 401 internally serves /challenge with status 200;
+      // assert we got the challenge page, not the protected content.
+      expect(plain.status()).toBe(200);
+      const plainBody = await plain.text();
+      expect(plainBody).not.toContain('metarefresh area reached');
+      expect(plainBody).toContain('Checking your browser');
 
       const page = await context.newPage();
       await page.goto(`${baseURL}/challenge?method=metarefresh&next=${encodeURIComponent(targetPath)}`);

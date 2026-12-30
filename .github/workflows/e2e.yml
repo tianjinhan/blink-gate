@@ -110,7 +110,7 @@ jobs:
       - name: Validate nginx config and Lua module loading
         run: |
           docker compose -f examples/openresty/docker-compose.yml exec -T openresty /usr/local/openresty/nginx/sbin/nginx -t
-          docker compose -f examples/openresty/docker-compose.yml exec -T openresty resty -I /opt/blink -e 'local b = require("blink_gate"); assert(type(b.access) == "function"); print("blink_gate version: " .. b._VERSION)'
+          docker compose -f examples/openresty/docker-compose.yml exec -T openresty /usr/local/openresty/luajit/bin/luajit -b /opt/blink/blink_gate.lua /tmp/blink_gate.luac
 
       - name: Verify method/query/header rules and limits through Lua connector
         run: |

@@ -9,6 +9,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
+COPY builtins ./builtins
 
 # BuildKit supplies TARGETOS/TARGETARCH per requested platform. The build stage
 # runs natively on BUILDPLATFORM and cross-compiles (CGO_ENABLED=0), so
