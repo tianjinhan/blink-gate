@@ -4,6 +4,8 @@ Notable changes to blink-gate are recorded here. Entries follow the release tags
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-30
+
 ### Added
 - Composable rule fragments via `-packs-dir` (`serve` and `check`):
   - Loads `.yaml`/`.yml` files in a directory in sorted filename order (skipping subdirectories and dotfiles) and appends their `rules` after the base `-policy` rules; base rules run first so local overrides win.
@@ -87,7 +89,8 @@ Notable changes to blink-gate are recorded here. Entries follow the release tags
 - `/check` and `/healthz` HTTP endpoints designed for nginx `auth_request`, returning `200`/`401`/`403` in enforce mode.
 - JSONL decision log and single static Go binary with no runtime dependencies.
 
-[Unreleased]: https://github.com/tianjinhan/blink-gate/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/tianjinhan/blink-gate/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.5.0
 [0.4.0]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.4.0
 [0.3.0]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.3.0
 [0.2.0]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.2.0

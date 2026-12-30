@@ -35,7 +35,7 @@ In `shadow` mode all three verdicts are returned as `200`, so nothing is blocked
 Prebuilt static binaries for Linux are attached to each [GitHub Release](https://github.com/tianjinhan/blink-gate/releases) (pick the tag you want; amd64 and arm64 both ship with `SHA256SUMS`):
 
 ```bash
-TAG=v0.3.0
+TAG=v0.5.0
 ARCH=amd64   # or arm64
 curl -LO "https://github.com/tianjinhan/blink-gate/releases/download/${TAG}/blink-gate-${TAG}-linux-${ARCH}"
 curl -LO "https://github.com/tianjinhan/blink-gate/releases/download/${TAG}/SHA256SUMS"
@@ -447,7 +447,7 @@ blink_policy_reloads_total{result="ok"} 3
 blink_policy_mode{mode="enforce"} 1
 ```
 
-`/metrics` is Prometheus text on the same listener as `/check`. Request decision latency is exported as `blink_decision_duration_seconds` — a histogram with fixed buckets from `0.00001` (10µs) to `0.01` (10ms) so you can compute `histogram_quantile()` SLOs. (`main` changed it from a summary with quantiles to a histogram after `v0.4.0`; `_sum` and `_count` are unchanged. If you alert on summary quantiles, switch to `histogram_quantile()`.) Keep the location internal in nginx, or scrape it from localhost: it reports what the gate decided, and that is reconnaissance for whoever is being decided about.
+`/metrics` is Prometheus text on the same listener as `/check`. Request decision latency is exported as `blink_decision_duration_seconds` — a histogram with fixed buckets from `0.00001` (10µs) to `0.01` (10ms) so you can compute `histogram_quantile()` SLOs. (`v0.5.0` changed it from a summary with quantiles to a histogram; `_sum` and `_count` are unchanged. If you alert on summary quantiles, switch to `histogram_quantile()`.) Keep the location internal in nginx, or scrape it from localhost: it reports what the gate decided, and that is reconnaissance for whoever is being decided about.
 
 Before enforcing anything, one last check that the challenge endpoint is real: a `401` that lands on a 404 is a wall with a hole in it. The reference page is there to be that endpoint, and [the section above](#a-challenge-page-that-ends-the-loop) is what it costs.
 
@@ -465,8 +465,8 @@ Before enforcing anything, one last check that the challenge endpoint is real: a
 - `v0.1.1` — trusted-proxy boundary for forwarded headers, log backpressure, policy hash in every record, default rules that keep `robots.txt` reachable
 - `v0.2` — `blink report`, `enforce_ratio` rollout, SIGHUP reload, `/metrics`, policy packs, Caddy `forward_auth`, `verified` matcher on official ranges
 - `v0.3` — reverse DNS for providers without published ranges, `-any-path` with Traefik and Envoy configs, a reference challenge page
-- `v0.4` — built-in challenge page (`-challenge`) with PoW, no-JS question fallback, key rotation, two themes and cookie binding; `match.host`; benchmark suite and measured README figures; tag-triggered GitHub Releases; `report` challenge funnel and `-explain`; range-table hot reload (`-verifiers-poll`) and staleness warnings *(current release)*
-- `unreleased` (on `main`, after `v0.4.0`) — composable rule packs (`-packs-dir`), `blink replay` policy replay against logs, `blink check -validate` compile-only mode, Docker Compose / Kubernetes sidecar / HAProxy Lua examples (`examples/rule-packs/`, `examples/docker/`, `examples/k8s/`, `examples/haproxy/`), and `blink_decision_duration_seconds` as a histogram with fixed buckets
+- `v0.4` — built-in challenge page (`-challenge`) with PoW, no-JS question fallback, key rotation, two themes and cookie binding; `match.host`; benchmark suite and measured README figures; tag-triggered GitHub Releases; `report` challenge funnel and `-explain`; range-table hot reload (`-verifiers-poll`) and staleness warnings
+- `v0.5` — composable rule packs (`-packs-dir`), `blink replay` policy replay against logs, `blink check -validate` compile-only mode, Docker Compose / Kubernetes sidecar / HAProxy Lua examples (`examples/rule-packs/`, `examples/docker/`, `examples/k8s/`, `examples/haproxy/`), and `blink_decision_duration_seconds` as a histogram with fixed buckets *(current release)*
 - `wink-sakura` — a theme pack for the challenge page: a few CSS variables and three images, applied over an existing challenge rather than replacing it
 
 ## Development

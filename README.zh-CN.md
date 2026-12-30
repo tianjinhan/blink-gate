@@ -27,7 +27,7 @@ nginx 通过 `auth_request` 把每个页面请求发给 `GET /check`，带上访
 不想编译可以直接下编译好的静态二进制：每个 [GitHub Release](https://github.com/tianjinhan/blink-gate/releases) 都挂了 Linux 的 amd64 和 arm64 产物和 `SHA256SUMS`（以下以已发布的 `v0.3.0` 为例）：
 
 ```bash
-TAG=v0.3.0
+TAG=v0.5.0
 ARCH=amd64   # arm64 机器改成 arm64
 curl -LO "https://github.com/tianjinhan/blink-gate/releases/download/${TAG}/blink-gate-${TAG}-linux-${ARCH}"
 curl -LO "https://github.com/tianjinhan/blink-gate/releases/download/${TAG}/SHA256SUMS"
@@ -428,7 +428,7 @@ blink_policy_reloads_total{result="ok"} 3
 blink_policy_mode{mode="enforce"} 1
 ```
 
-`/metrics` 是 Prometheus 文本，和数据面 `/check` 同一个监听端口。单次判定耗时指标 `blink_decision_duration_seconds` 在 `main` 分支上已从带分位数的 summary 改成固定桶直方图（`0.00001` 即 10µs 到 `0.01` 即 10ms 共 10 个桶），可以直接用 `histogram_quantile()` 算延迟 SLO；`_sum` 和 `_count` 指标名不变（此改动在 `v0.4.0` 之后，尚未打进发布 tag；如果原来按 summary 分位数配了告警，需要改成 `histogram_quantile`）。在 nginx 里把这个 location 设成 internal，或者只从本机抓：它报的正是门对每个人做了什么，对被判定的一方来说是侦察材料。
+`/metrics` 是 Prometheus 文本，和数据面 `/check` 同一个监听端口。单次判定耗时指标 `blink_decision_duration_seconds` 从 `v0.5.0` 起已从带分位数的 summary 改成固定桶直方图（`0.00001` 即 10µs 到 `0.01` 即 10ms 共 10 个桶），可以直接用 `histogram_quantile()` 算延迟 SLO；`_sum` 和 `_count` 指标名不变（如果原来按 summary 分位数配了告警，需要改成 `histogram_quantile`）。在 nginx 里把这个 location 设成 internal，或者只从本机抓：它报的正是门对每个人做了什么，对被判定的一方来说是侦察材料。
 
 开闸前还有最后一件事：确认那个验证入口是真的。401 落到 404 上，就是一道带洞的墙。示例页就是拿来当那个入口的，代价写在上面「一份把圈走完的验证页」那一节里。
 
@@ -446,8 +446,8 @@ blink_policy_mode{mode="enforce"} 1
 - `v0.1.1` — 转发头的可信边界、日志背压、每条记录带策略哈希、默认规则保证 `robots.txt` 可达
 - `v0.2` — `blink report`、`enforce_ratio` 灰度、SIGHUP 热重载、`/metrics`、策略包、Caddy `forward_auth`、按官方网段核验的 `verified`
 - `v0.3` — 给不公布网段的服务方补反向 DNS、`-any-path` 与 Traefik / Envoy 配置、一份参考验证页
-- `v0.4` — `-challenge` 内置挑战页（PoW、能真正提交的免 JS 问答兜底、多密钥轮换、`capybara` / `clean` 两套主题、默认按 `ip` 网段绑 cookie）；`match.host` 域名匹配；`make bench` 基准测试与 README 实测数据；推送 tag 自动发版并注入版本号；`report` 挑战漏斗与 `-explain`；范围表运行期热刷新（`-verifiers-poll`）与快照过期提醒（当前最新 tag）
-- 未发布（在 `main` 上，`v0.4.0` 之后）— 可叠加规则片段（`-packs-dir`）、拿历史日志预演策略的 `blink replay`、`blink check -validate` 纯校验模式、Docker Compose / K8s sidecar / HAProxy Lua 三套部署示例与 `examples/rule-packs/` 片段、延迟指标改为固定桶直方图
+- `v0.4` — `-challenge` 内置挑战页（PoW、能真正提交的免 JS 问答兜底、多密钥轮换、`capybara` / `clean` 两套主题、默认按 `ip` 网段绑 cookie）；`match.host` 域名匹配；`make bench` 基准测试与 README 实测数据；推送 tag 自动发版并注入版本号；`report` 挑战漏斗与 `-explain`；范围表运行期热刷新（`-verifiers-poll`）与快照过期提醒
+- `v0.5` — 可叠加规则片段（`-packs-dir`）、拿历史日志预演策略的 `blink replay`、`blink check -validate` 纯校验模式、Docker Compose / K8s sidecar / HAProxy Lua 三套部署示例与 `examples/rule-packs/` 片段、延迟指标改为固定桶直方图（当前最新 tag）
 - `wink-sakura` — 验证页的可换肤主题包：几个 CSS 变量加三张图，套在已有验证页上，而不是替换它
 
 ## 开发
