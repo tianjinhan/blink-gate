@@ -32,7 +32,7 @@ In `shadow` mode all three verdicts are returned as `200`, so nothing is blocked
 
 ## Install
 
-Prebuilt static binaries for Linux are attached to each [GitHub Release](https://github.com/tianjinhan/blink-gate/releases) (pick the tag you want; amd64 and arm64 both ship with `SHA256SUMS`):
+Prebuilt static binaries for Linux (`amd64`, `arm64`) are attached to each [GitHub Release](https://github.com/tianjinhan/blink-gate/releases) with `SHA256SUMS` (release tags created after `v0.5.0` also ship `darwin/arm64` binaries and per-binary SPDX SBOMs):
 
 ```bash
 TAG=v0.5.0
@@ -43,7 +43,22 @@ sha256sum -c --ignore-missing SHA256SUMS
 sudo install -m 0755 "blink-gate-${TAG}-linux-${ARCH}" /usr/local/bin/blink
 ```
 
-Releases after v0.3.0 are built automatically when a `v*.*.*` tag is pushed; see [`CHANGELOG.md`](CHANGELOG.md) for what changed.
+Releases after v0.3.0 are built automatically when a `v*.*.*` tag is pushed; see [`CHANGELOG.md`](CHANGELOG.md) for what changed. Release workflows never commit to git.
+
+Official multi-arch container images (`linux/amd64` and `linux/arm64`) are published to `ghcr.io/tianjinhan/blink-gate`: `:edge` tracks `main`, and tags pushed after the image workflow landed also get `:<tag>` (for example `:v0.6.0`), `:<version-without-v>` and `:latest` on non-prereleases:
+
+```bash
+docker run --rm ghcr.io/tianjinhan/blink-gate:edge version
+```
+
+Images carry SLSA provenance and SBOM attestations and a keyless cosign signature. To verify one locally (cosign v3):
+
+```bash
+cosign verify \
+  --certificate-identity-regexp '^https://github.com/tianjinhan/blink-gate/\.github/workflows/image\.yml@' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  ghcr.io/tianjinhan/blink-gate:edge
+```
 
 From source, with Go 1.22 or newer:
 
@@ -258,8 +273,8 @@ Traefik and Envoy are wired differently, and the difference is worth knowing bef
 
 For a full stack rather than an nginx snippet, there are three runnable example layouts in `examples/`:
 
-- [`examples/docker/`](examples/docker/) — Docker Compose with nginx, a pre-start `blink check -validate` gate, multi-stage Dockerfile ending in a distroless non-root image, a Docker secret for the challenge signing key, `read_only: true` and `cap_drop: [ALL]`, and the built-in challenge wired on a fixed bridge subnet.
-- [`examples/k8s/`](examples/k8s/) — Kubernetes sidecar manifests: blink-gate listens on `127.0.0.1:9100` inside the pod next to an unprivileged nginx container, with ConfigMap policy, Secret key, read-only root filesystem and probes.
+- [`examples/docker/`](examples/docker/) — Docker Compose with nginx, a pre-start `blink check -validate` gate, a distroless non-root image (root `Dockerfile` for official builds, or `examples/docker/Dockerfile`), a Docker secret for the challenge signing key, `read_only: true` and `cap_drop: [ALL]`, and the built-in challenge wired on a fixed bridge subnet.
+- [`examples/k8s/`](examples/k8s/) — Kubernetes sidecar manifests: blink-gate (using the official GHCR image) listens on `127.0.0.1:9100` inside the pod next to an unprivileged nginx container, with ConfigMap policy, Secret key, read-only root filesystem and probes.
 - [`examples/haproxy/`](examples/haproxy/) — HAProxy Lua subrequest using HAProxy's built-in `core.httpclient()` (no luarocks modules), mapping `403` and `401` and proxying `/challenge` straight to blink, with an explicit fail-open / fail-closed switch.
 
 All example policies and manifests are compiled and exercised against the Go HTTP handler in tests (`go test ./examples/`); they were not run against a live Docker daemon, Kubernetes cluster or HAProxy process here.
@@ -481,6 +496,7 @@ make bench      # run benchmarks (internal/policy and internal/server)
 ```
 
 ```
+Dockerfile          root multi-arch container build (distroless nonroot)
 cmd/blink/          CLI: serve, check, replay, report, verifiers, version
 internal/policy/    policy parsing, validation, matching, sampling, hot swap
 internal/server/    /check, /healthz, /metrics

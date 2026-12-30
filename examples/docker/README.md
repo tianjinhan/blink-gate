@@ -5,6 +5,11 @@ A self-contained local stack: nginx checks every request with blink-gate over
 scripted User-Agents with the built-in proof-of-work page, and denies listed AI
 training crawlers.
 
+Official multi-arch images (`ghcr.io/tianjinhan/blink-gate:edge` for `main`, or
+release tags `vX.Y.Z` once published with the image workflow) are also available
+so you can run without building locally; this Compose file builds locally by
+default so it tests the checkout you are looking at.
+
 ## Run it
 
 Prerequisites: Docker with Compose v2, `openssl` (or any 32-byte hex generator).

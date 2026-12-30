@@ -24,7 +24,7 @@ nginx 通过 `auth_request` 把每个页面请求发给 `GET /check`，带上访
 
 ## 安装
 
-不想编译可以直接下编译好的静态二进制：每个 [GitHub Release](https://github.com/tianjinhan/blink-gate/releases) 都挂了 Linux 的 amd64 和 arm64 产物和 `SHA256SUMS`（以下以已发布的 `v0.3.0` 为例）：
+不想编译可以直接下编译好的静态二进制：每个 [GitHub Release](https://github.com/tianjinhan/blink-gate/releases) 都挂了 Linux 的 amd64 和 arm64 产物与 `SHA256SUMS`（在 `v0.5.0` 之后打的 tag 还会附带 `darwin/arm64` 二进制和逐二进制的 SPDX SBOM）：
 
 ```bash
 TAG=v0.5.0
@@ -35,7 +35,22 @@ sha256sum -c --ignore-missing SHA256SUMS
 sudo install -m 0755 "blink-gate-${TAG}-linux-${ARCH}" /usr/local/bin/blink
 ```
 
-`v0.3.0` 之后的版本在推送 `v*.*.*` 标签时会由 GitHub Actions 自动构建发布。更新记录见 [`CHANGELOG.md`](CHANGELOG.md)。
+`v0.3.0` 之后的版本在推送 `v*.*.*` 标签时会由 GitHub Actions 自动构建发布，工作流不会往仓库里写任何 git commit。更新记录见 [`CHANGELOG.md`](CHANGELOG.md)。
+
+官方多架构容器镜像（`linux/amd64` 和 `linux/arm64`）发布在 `ghcr.io/tianjinhan/blink-gate`：`:edge` 跟随 `main` 分支构建；在镜像工作流上线之后推送的 tag 还会生成 `:<tag>`（例如 `:v0.6.0`）、`:<不带 v 的版本号>`，正式版 tag 同时更新 `:latest`：
+
+```bash
+docker run --rm ghcr.io/tianjinhan/blink-gate:edge version
+```
+
+镜像自带 SLSA 来源证明、SBOM 证明材料 和 cosign 免密钥签名。本地验证签名（cosign v3）：
+
+```bash
+cosign verify \
+  --certificate-identity-regexp '^https://github.com/tianjinhan/blink-gate/\.github/workflows/image\.yml@' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  ghcr.io/tianjinhan/blink-gate:edge
+```
 
 从源码构建需要 Go 1.22 或更新：
 

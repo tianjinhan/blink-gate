@@ -16,14 +16,25 @@ not need to trust `X-Real-IP` from other pods.
 
 ## Deploy
 
-You need an image your cluster can pull. The Deployment references
-`ghcr.io/tianjinhan/blink-gate:0.4.0` as a placeholder — build and push your own
-image from `examples/docker/Dockerfile` to your registry and replace `image:`
-in `30-deployment.yaml`:
+Official multi-arch images (`linux/amd64` and `linux/arm64`) are published to GHCR.
+`30-deployment.yaml` references `ghcr.io/tianjinhan/blink-gate:edge`, which is
+built and cosign-signed from `main` on every push. For production, pin a release
+tag once one carrying these manifests is published (for example `:v0.6.0`), or
+build and push your own image from the root `Dockerfile`:
 
 ```sh
-docker build -t your-registry.example.com/blink-gate:0.4.0 -f examples/docker/Dockerfile .
-docker push your-registry.example.com/blink-gate:0.4.0
+docker build -t your-registry.example.com/blink-gate:custom -f Dockerfile .
+docker push your-registry.example.com/blink-gate:custom
+```
+
+Every official image is signed keyless with cosign. To verify a tag before
+deploying it (cosign v3):
+
+```sh
+cosign verify \
+  --certificate-identity-regexp '^https://github.com/tianjinhan/blink-gate/\.github/workflows/image\.yml@' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  ghcr.io/tianjinhan/blink-gate:edge
 ```
 
 Create the HMAC signing key Secret (never commit key material to this repo),
@@ -79,9 +90,9 @@ Because `10-policy-configmap.yaml` starts in `mode: shadow`, every response is
   returns 500 and nginx serves its 500 error page (`try_files` is skipped on
   non-401/403 auth errors). Gate ingress readiness on Pod readiness probes
   (already configured) and keep replicas >= 2.
-- **Image tag**: the Deployment's `ghcr.io/tianjinhan/blink-gate:0.4.0` tag is a
-  placeholder — no container image is published by this repository's release
-  workflow (only bare Linux binaries). Build from `examples/docker/Dockerfile`.
+- **Image tag**: `:edge` tracks `main` and moves as new commits land. For a
+  stable deployment pin an immutable release tag (`vX.Y.Z`) and verify its
+  cosign signature as shown above.
 - Manifests are validated for YAML syntax and tested in Go (policy compilation
   and HTTP behavior of the nginx `auth_request` contract), but were not applied
   to a live Kubernetes cluster in the author's environment.

@@ -18,7 +18,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: blink
-          image: ghcr.io/tianjinhan/blink-gate:0.4.0
+          image: ghcr.io/tianjinhan/blink-gate:edge  # signed build from main; pin a release tag (e.g. v0.6.0) in production
           args:
             - serve
             - -listen=127.0.0.1:9100     # loopback only: reachable from nginx sidecar in the same pod

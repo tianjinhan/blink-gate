@@ -34,20 +34,50 @@ jobs:
       - name: test
         run: make check
 
-      - name: build linux release binaries and checksums
+      - name: build release binaries and checksums
         run: |
           rm -rf dist
           mkdir -p dist
-          for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build \
+          for target in linux/amd64 linux/arm64 darwin/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build \
               -trimpath \
+              -buildvcs=false \
               -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" \
-              -o "dist/blink-gate-${GITHUB_REF_NAME}-linux-${arch}" \
+              -o "dist/blink-gate-${GITHUB_REF_NAME}-${os}-${arch}" \
               ./cmd/blink
           done
           cd dist
           sha256sum blink-gate-* > SHA256SUMS
           sha256sum -c SHA256SUMS
+
+      - name: generate linux/amd64 SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          file: dist/blink-gate-${{ github.ref_name }}-linux-amd64
+          format: spdx-json
+          output-file: dist/sbom-${{ github.ref_name }}-linux-amd64.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: generate linux/arm64 SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          file: dist/blink-gate-${{ github.ref_name }}-linux-arm64
+          format: spdx-json
+          output-file: dist/sbom-${{ github.ref_name }}-linux-arm64.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: generate darwin/arm64 SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          file: dist/blink-gate-${{ github.ref_name }}-darwin-arm64
+          format: spdx-json
+          output-file: dist/sbom-${{ github.ref_name }}-darwin-arm64.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
 
       # `gh release create` talks to the GitHub API only: it makes no git
       # commit, so no bot ever appears in the repository's contributor list.

@@ -4,6 +4,11 @@ Notable changes to blink-gate are recorded here. Entries follow the release tags
 
 ## [Unreleased]
 
+### Added
+- Official multi-arch container images (`linux/amd64`, `linux/arm64`) on GHCR at `ghcr.io/tianjinhan/blink-gate`: `:edge` and `:sha-<short>` from `main`, and `:<tag>` / `:<version>` (plus `:latest` on non-prereleases) on release tags. Published by `.github/workflows/image.yml` with BuildKit SBOM and provenance attestations and keyless cosign signatures (verified in CI before publishing).
+- Root `Dockerfile` for cross-compiled multi-arch builds (native build stage with `GOOS`/`GOARCH`, no QEMU required) and a `.dockerignore` keeping secrets and local build artifacts out of the build context.
+- `darwin/arm64` prebuilt binary and per-binary SPDX JSON SBOMs (`sbom-*.spdx.json`) attached by the release workflow to release tags created after `v0.5.0`. The release workflow never commits to git.
+
 ## [0.5.0] - 2026-12-30
 
 ### Added
