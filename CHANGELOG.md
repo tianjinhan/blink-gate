@@ -4,6 +4,8 @@ Notable changes to blink-gate are recorded here. Entries follow the release tags
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-30
+
 ### Added
 - Range-table hot reload and freshness checks for `-verifiers`:
   - `-verifiers-poll` (default `1m`, `0` disables) polls the file for content changes and atomically swaps the table via `Policy.UseVerifiers` without recompiling or replacing the policy; `SIGHUP` reloads the range table before reloading `policy.yaml`.
@@ -22,7 +24,7 @@ Notable changes to blink-gate are recorded here. Entries follow the release tags
 - `verified: [challenge]` is accepted in policy rules to match visitors holding a valid pass cookie. Unlike the static-cookie nginx snippet, a visitor holding a pass cookie still walks your rule list from the top, so hard `deny` rules placed above the pass rule still win.
 - `match.host` condition: regexes (case-insensitive) matched against the requested hostname, ignoring port, trailing dot and IPv6 brackets. Uses `X-Original-Host` or `Host`, and `X-Forwarded-Host` from trusted peers.
 - CLI inspection helpers:
-  - `blink check` gained `-host` and `-pass pow|quiz` (simulate a visitor holding a valid challenge cookie).
+  - `blink check` gained `-host`, `-pass pow|quiz` (simulate a visitor holding a valid challenge cookie) and `-verifiers` (check against a range-table file).
   - `blink report` gained a challenge funnel (tickets issued, verified, failed and pass rates by method, plus `/check` cookie pass counts) that is kept separate from rule and verdict totals.
   - `blink report -explain <ip>` prints one address's chronological timeline of decisions and challenge stages (`-explain-limit`, default 300).
 - Prometheus counters for the built-in challenge: `blink_challenge_events_total{stage="issued|verified|failed"}` and `blink_challenge_cookie_passes_total{method="pow|quiz"}`.
@@ -67,7 +69,8 @@ Notable changes to blink-gate are recorded here. Entries follow the release tags
 - `/check` and `/healthz` HTTP endpoints designed for nginx `auth_request`, returning `200`/`401`/`403` in enforce mode.
 - JSONL decision log and single static Go binary with no runtime dependencies.
 
-[Unreleased]: https://github.com/tianjinhan/blink-gate/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/tianjinhan/blink-gate/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.4.0
 [0.3.0]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.3.0
 [0.2.0]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.2.0
 [0.1.1]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.1.1

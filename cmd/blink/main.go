@@ -37,7 +37,7 @@ import (
 )
 
 // version is injected at build time: -ldflags "-X main.version=v0.1.0"
-var version = "0.3.0-dev"
+var version = "0.4.0"
 
 // defaultVerifiersMaxAge is how old a range-table snapshot may get before
 // `serve` and `verifiers` suggest running `make verifiers`.
@@ -476,18 +476,27 @@ func exposed(listen string) bool {
 func cmdCheck(args []string) error {
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	var (
-		policyPath = fs.String("policy", "policy.yaml", "path to the policy file")
-		ipStr      = fs.String("ip", "", "client address")
-		ua         = fs.String("ua", "", "User-Agent")
-		path       = fs.String("path", "/", "request path")
-		host       = fs.String("host", "", "Host header the visitor asked for (for match.host rules)")
-		pass       = fs.String("pass", "", "simulate a valid challenge cookie earned by this method: pow or quiz (for verified: [challenge] rules)")
+		policyPath    = fs.String("policy", "policy.yaml", "path to the policy file")
+		ipStr         = fs.String("ip", "", "client address")
+		ua            = fs.String("ua", "", "User-Agent")
+		path          = fs.String("path", "/", "request path")
+		host          = fs.String("host", "", "Host header the visitor asked for (for match.host rules)")
+		pass          = fs.String("pass", "", "simulate a valid challenge cookie earned by this method: pow or quiz (for verified: [challenge] rules)")
+		verifiersPath = fs.String("verifiers", "", "range table JSON file to check against instead of the compiled-in snapshot")
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	p, err := policy.Load(*policyPath)
+	set := verify.Default()
+	if *verifiersPath != "" {
+		var err error
+		set, err = verify.Load(*verifiersPath)
+		if err != nil {
+			return err
+		}
+	}
+	p, err := policy.LoadWith(*policyPath, set)
 	if err != nil {
 		return err
 	}

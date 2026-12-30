@@ -398,8 +398,9 @@ blink_policy_mode{mode="enforce"} 1
 - `v0.1` — 策略引擎、`/check`、JSONL 决策日志、shadow 模式
 - `v0.1.1` — 转发头的可信边界、日志背压、每条记录带策略哈希、默认规则保证 `robots.txt` 可达
 - `v0.2` — `blink report`、`enforce_ratio` 灰度、SIGHUP 热重载、`/metrics`、策略包、Caddy `forward_auth`、按官方网段核验的 `verified`
-- `v0.3` — 给不公布网段的服务方补反向 DNS、`-any-path` 与 Traefik / Envoy 配置、一份参考验证页（当前最新 tag）
-- 未发布（在 `main` 上开发中）— `match.host` 域名匹配；`-challenge` 内置挑战页（PoW、能真正提交的免 JS 问答兜底、多密钥轮换、`capybara` / `clean` 两套主题、默认按 `ip` 网段绑 cookie）；`make bench` 基准测试与 README 实测数据；推送 tag 自动发版并注入版本号；`report` 挑战漏斗与 `report -explain`；范围表运行期热刷新（`-verifiers-poll`）与快照过期提醒
+- `v0.3` — 给不公布网段的服务方补反向 DNS、`-any-path` 与 Traefik / Envoy 配置、一份参考验证页
+- `v0.4` — `-challenge` 内置挑战页（PoW、能真正提交的免 JS 问答兜底、多密钥轮换、`capybara` / `clean` 两套主题、默认按 `ip` 网段绑 cookie）；`match.host` 域名匹配；`make bench` 基准测试与 README 实测数据；推送 tag 自动发版并注入版本号；`report` 挑战漏斗与 `-explain`；范围表运行期热刷新（`-verifiers-poll`）与快照过期提醒（当前最新 tag）
+- 未发布（在 `main` 上开发中）— P2 / P3 部署示例、策略回放对比与延迟直方图
 - `wink-sakura` — 验证页的可换肤主题包：几个 CSS 变量加三张图，套在已有验证页上，而不是替换它
 
 ## 开发

@@ -418,8 +418,9 @@ Before enforcing anything, one last check that the challenge endpoint is real: a
 - `v0.1` — policy engine, `/check`, JSONL decision log, shadow mode
 - `v0.1.1` — trusted-proxy boundary for forwarded headers, log backpressure, policy hash in every record, default rules that keep `robots.txt` reachable
 - `v0.2` — `blink report`, `enforce_ratio` rollout, SIGHUP reload, `/metrics`, policy packs, Caddy `forward_auth`, `verified` matcher on official ranges
-- `v0.3` — reverse DNS for providers without published ranges, `-any-path` with Traefik and Envoy configs, a reference challenge page *(current release)*
-- `unreleased` (on `main`) — `match.host`, built-in challenge page (`-challenge`) with PoW, a working no-JS question fallback, key rotation, two themes and cookie binding; benchmark suite and measured README figures; tag-triggered GitHub Releases with version injection; `report` challenge funnel and `report -explain`; range-table hot reload (`-verifiers-poll`) and staleness warnings
+- `v0.3` — reverse DNS for providers without published ranges, `-any-path` with Traefik and Envoy configs, a reference challenge page
+- `v0.4` — built-in challenge page (`-challenge`) with PoW, no-JS question fallback, key rotation, two themes and cookie binding; `match.host`; benchmark suite and measured README figures; tag-triggered GitHub Releases; `report` challenge funnel and `-explain`; range-table hot reload (`-verifiers-poll`) and staleness warnings *(current release)*
+- `unreleased` (on `main`) — P2/P3 deployment examples, replay comparison and latency histograms (in development)
 - `wink-sakura` — a theme pack for the challenge page: a few CSS variables and three images, applied over an existing challenge rather than replacing it
 
 ## Development
