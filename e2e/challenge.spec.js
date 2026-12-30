@@ -77,25 +77,19 @@ test.describe('Docker Compose end-to-end security net', () => {
       expect(await plain.text()).toContain('Checking your browser');
 
       const page = await context.newPage();
-      const visited = [];
-      page.on('framenavigated', (frame) => {
-        if (frame === page.mainFrame()) visited.push(frame.url());
-      });
-
       await page.goto(baseURL);
+      // nginx serves the challenge via internal error_page redirect (URL stays /),
+      // and only a valid blink_pass cookie can make CHALLENGE_UA see the real page.
       await expect(page.getByRole('heading', { name: SITE_HEADING })).toBeVisible({ timeout: 75 * 1000 });
       expect(new URL(page.url()).pathname).toBe('/');
-      expect(visited.some((u) => u.includes('/challenge'))).toBe(true);
 
       const cookies = await context.cookies(baseURL);
       const pass = cookies.find((c) => c.name === 'blink_pass');
       expect(pass && pass.value.length > 0).toBe(true);
 
-      // Reload with the pass cookie: still served from the site, no new challenge.
-      visited.length = 0;
+      // Reload with the pass cookie: still served from the site, not the challenge page.
       await page.reload();
       await expect(page.getByRole('heading', { name: SITE_HEADING })).toBeVisible();
-      expect(visited.some((u) => u.includes('/challenge'))).toBe(false);
     } finally {
       await context.close();
     }

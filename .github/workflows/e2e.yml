@@ -25,21 +25,21 @@ jobs:
         run: |
           mkdir -p examples/docker/secrets
           openssl rand -hex 32 > examples/docker/secrets/challenge-key
-          chmod 600 examples/docker/secrets/challenge-key
+          # The container runs as nonroot (uid 65532) and Linux bind mounts keep host uid/mode.
+          chmod 644 examples/docker/secrets/challenge-key
 
       - name: Build and start Docker Compose demo
         run: |
           set -euo pipefail
+          trap 'docker compose -f examples/docker/docker-compose.yml ps >&2; docker compose -f examples/docker/docker-compose.yml logs --no-color --tail=150 >&2' ERR
           docker compose -f examples/docker/docker-compose.yml up --build -d
           for i in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:8080/healthz >/dev/null 2>&1; then
+            if curl --max-time 5 -fsS http://127.0.0.1:8080/healthz >/dev/null 2>&1; then
               echo "stack is up after ${i}s"
               break
             fi
             if [ "$i" = 60 ]; then
               echo "stack did not become healthy in time" >&2
-              docker compose -f examples/docker/docker-compose.yml ps >&2
-              docker compose -f examples/docker/docker-compose.yml logs --no-color >&2
               exit 1
             fi
             sleep 2

@@ -18,7 +18,7 @@ Prerequisites: Docker with Compose v2, `openssl` (or any 32-byte hex generator).
 cd examples/docker
 mkdir -p secrets
 openssl rand -hex 32 > secrets/challenge-key
-chmod 600 secrets/challenge-key
+chmod 644 secrets/challenge-key  # container runs nonroot (uid 65532) and bind mount keeps host permissions
 
 docker compose up --build -d
 ```
