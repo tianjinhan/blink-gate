@@ -31,8 +31,9 @@ type counter struct{ n atomic.Uint64 }
 type Registry struct {
 	decisions sync.Map // decisionKey → *counter
 
-	latencyCount atomic.Uint64
-	latencySumNS atomic.Uint64
+	latencyCount   atomic.Uint64
+	latencySumNS   atomic.Uint64
+	latencyBuckets [len(latencyBucketNS)]atomic.Uint64 // non-cumulative; summed on scrape
 
 	reloadsOK     atomic.Uint64
 	reloadsFailed atomic.Uint64
@@ -60,6 +61,27 @@ type Registry struct {
 	VerifiersStats func() (generated time.Time, providers int)
 }
 
+// Histogram buckets for one decision, chosen around microsecond loopback calls
+// up to 10 ms so slow outliers still land in a named bucket. Fixed and small so
+// /metrics never grows a label series per visitor.
+var latencyBucketNS = [10]int64{
+	10_000,     // 10us
+	25_000,     // 25us
+	50_000,     // 50us
+	100_000,    // 100us
+	250_000,    // 250us
+	500_000,    // 500us
+	1_000_000,  // 1ms
+	2_500_000,  // 2.5ms
+	5_000_000,  // 5ms
+	10_000_000, // 10ms
+}
+
+var latencyBucketLE = [10]string{
+	"0.00001", "0.000025", "0.00005", "0.0001", "0.00025",
+	"0.0005", "0.001", "0.0025", "0.005", "0.01",
+}
+
 // New returns an empty registry.
 func New() *Registry { return &Registry{} }
 
@@ -76,8 +98,16 @@ func (r *Registry) Observe(verdict, rule string, enforced bool, d time.Duration)
 		v.(*counter).n.Add(1)
 	}
 	r.latencyCount.Add(1)
-	if d > 0 {
-		r.latencySumNS.Add(uint64(d))
+	if d < 0 {
+		d = 0
+	}
+	r.latencySumNS.Add(uint64(d))
+	ns := d.Nanoseconds()
+	for i, ub := range latencyBucketNS {
+		if ns <= ub {
+			r.latencyBuckets[i].Add(1)
+			break
+		}
 	}
 }
 
@@ -187,9 +217,16 @@ func (r *Registry) Write(w io.Writer) error {
 	}
 
 	b.WriteString("# HELP blink_decision_duration_seconds Time spent deciding one request.\n")
-	b.WriteString("# TYPE blink_decision_duration_seconds summary\n")
+	b.WriteString("# TYPE blink_decision_duration_seconds histogram\n")
+	var cum uint64
+	for i, le := range latencyBucketLE {
+		cum += r.latencyBuckets[i].Load()
+		fmt.Fprintf(&b, "blink_decision_duration_seconds_bucket{le=\"%s\"} %d\n", le, cum)
+	}
+	count := r.latencyCount.Load()
+	fmt.Fprintf(&b, "blink_decision_duration_seconds_bucket{le=\"+Inf\"} %d\n", count)
 	fmt.Fprintf(&b, "blink_decision_duration_seconds_sum %.6f\n", float64(r.latencySumNS.Load())/1e9)
-	fmt.Fprintf(&b, "blink_decision_duration_seconds_count %d\n", r.latencyCount.Load())
+	fmt.Fprintf(&b, "blink_decision_duration_seconds_count %d\n", count)
 
 	b.WriteString("# HELP blink_log_dropped_total Decision records discarded because the log queue was full.\n")
 	b.WriteString("# TYPE blink_log_dropped_total counter\n")

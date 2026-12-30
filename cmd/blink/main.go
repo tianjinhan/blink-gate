@@ -31,6 +31,7 @@ import (
 	"github.com/tianjinhan/blink-gate/internal/policy"
 	"github.com/tianjinhan/blink-gate/internal/rdns"
 	"github.com/tianjinhan/blink-gate/internal/refresh"
+	"github.com/tianjinhan/blink-gate/internal/replay"
 	"github.com/tianjinhan/blink-gate/internal/report"
 	"github.com/tianjinhan/blink-gate/internal/server"
 	"github.com/tianjinhan/blink-gate/internal/verify"
@@ -60,6 +61,8 @@ func main() {
 		err = cmdReport(os.Args[2:])
 	case "verifiers":
 		err = cmdVerifiers(os.Args[2:])
+	case "replay":
+		err = cmdReplay(os.Args[2:])
 	case "version":
 		fmt.Printf("blink-gate %s\n", version)
 	case "-h", "--help", "help":
@@ -83,6 +86,7 @@ Subcommands:
   serve     start the service: /check and /healthz
   check     decide one request and print the result, without starting the service
   report    summarise a decision log: what would have happened, and to whom
+  replay    run a candidate policy against a past decision log and diff the verdicts
   verifiers list providers usable in verified rules (range table and reverse DNS)
   version   print the version
 
@@ -90,6 +94,8 @@ Examples:
   blink serve -policy policy.yaml -listen 127.0.0.1:9100 -log decisions.jsonl
   blink check -policy policy.yaml -ip 20.1.2.3 -ua "GPTBot/1.1" -path /novel/1
   blink report decisions.jsonl
+  blink replay -policy candidate.yaml -log decisions.jsonl
+  blink check -policy policy.yaml -validate
   blink verifiers
 `)
 }
@@ -108,6 +114,8 @@ func cmdServe(args []string) error {
 			"when -verifiers is set, how often to check the file for changes and hot-swap it (0 disables polling; SIGHUP still reloads)")
 		verifiersMaxAge = fs.Duration("verifiers-max-age", defaultVerifiersMaxAge,
 			"warn when the range table snapshot is older than this (0 disables the staleness warning)")
+		packsDir = fs.String("packs-dir", "",
+			"directory of YAML rule packs appended after -policy rules in sorted file-name order (identical duplicate rules deduped, conflicting names refused); SIGHUP reloads both")
 		rdnsTTL    = fs.Duration("rdns-ttl", 12*time.Hour, "how long a confirmed reverse-DNS check is cached")
 		rdnsNegTTL = fs.Duration("rdns-negative-ttl", time.Hour, "how long a non-matching reverse-DNS answer is cached")
 		verbose    = fs.Bool("verbose", false, "echo each decision to stderr")
@@ -147,13 +155,15 @@ func cmdServe(args []string) error {
 		}
 	}
 
-	p, err := policy.LoadWith(*policyPath, set)
+	rdCache := rdns.New(rdns.Config{PositiveTTL: *rdnsTTL, NegativeTTL: *rdnsNegTTL})
+	defer rdCache.Close()
+	p, err := loadPolicy(*policyPath, *packsDir, set, rdCache)
 	if err != nil {
 		return err
 	}
-	rdCache := rdns.New(rdns.Config{PositiveTTL: *rdnsTTL, NegativeTTL: *rdnsNegTTL})
-	defer rdCache.Close()
-	p.UseRDNS(rdCache)
+	if *packsDir != "" {
+		log.Printf("policy packs: merging rule files from %s after the rules in %s (SIGHUP reloads both)", *packsDir, *policyPath)
+	}
 	logPolicy(p, *policyPath)
 	log.Printf("reverse DNS providers: %s; positive TTL %s, negative TTL %s (a new address is answered from cache before its first lookup finishes)",
 		strings.Join(rdns.ProviderNames(), ", "), *rdnsTTL, *rdnsNegTTL)
@@ -279,7 +289,7 @@ func cmdServe(args []string) error {
 
 	// SIGHUP reloads the policy (and the range table file, if one is set); a bad
 	// file keeps the old one running.
-	go reloadOnSignal(ctx, *policyPath, vrel, rdCache, store, reg)
+	go reloadOnSignal(ctx, *policyPath, *packsDir, vrel, rdCache, store, reg)
 
 	// Range table polling and staleness warnings run on their own schedule.
 	if w := refresh.StaleWarning(p.Verifiers(), *verifiersMaxAge, time.Now()); w != "" {
@@ -318,7 +328,7 @@ func logPolicy(p *policy.Policy, path string) {
 // on SIGHUP. Nothing is swapped unless the new file parses, and a policy rule
 // referencing a missing provider refuses the policy, so a typo reloads into the
 // old configuration rather than an outage.
-func reloadOnSignal(ctx context.Context, path string, vrel *refresh.Verifiers, rdCache *rdns.Cache, store *policy.Store, reg *metrics.Registry) {
+func reloadOnSignal(ctx context.Context, path, packsDir string, vrel *refresh.Verifiers, rdCache *rdns.Cache, store *policy.Store, reg *metrics.Registry) {
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGHUP)
 	defer signal.Stop(ch)
@@ -338,13 +348,12 @@ func reloadOnSignal(ctx context.Context, path string, vrel *refresh.Verifiers, r
 			if inForce := store.Get(); inForce != nil && inForce.Verifiers() != nil {
 				cur = inForce.Verifiers()
 			}
-			next, err := policy.LoadWith(path, cur)
+			next, err := loadPolicy(path, packsDir, cur, rdCache)
 			if err != nil {
 				reg.ReloadFailed()
 				log.Printf("reload refused, the policy in force is unchanged: %v", err)
 				continue
 			}
-			next.UseRDNS(rdCache)
 			store.Set(next)
 			reg.ReloadOK()
 			reg.SetPolicy(len(next.Rules), string(next.Mode))
@@ -387,6 +396,20 @@ func runVerifiersMaintenance(ctx context.Context, vrel *refresh.Verifiers, poll 
 			warnStale()
 		}
 	}
+}
+
+// loadPolicy compiles the base policy plus optional rule packs and attaches the
+// reverse-DNS cache when one is supplied. Pass a nil rdCache for offline tools
+// (check, replay) that must not touch DNS.
+func loadPolicy(path, packsDir string, set *verify.Set, rdCache *rdns.Cache) (*policy.Policy, error) {
+	p, err := policy.LoadWithPacks(path, packsDir, set)
+	if err != nil {
+		return nil, err
+	}
+	if rdCache != nil {
+		p.UseRDNS(rdCache)
+	}
+	return p, nil
 }
 
 // reportLogHealth prints a line only when a counter moved, so a healthy log
@@ -483,6 +506,8 @@ func cmdCheck(args []string) error {
 		host          = fs.String("host", "", "Host header the visitor asked for (for match.host rules)")
 		pass          = fs.String("pass", "", "simulate a valid challenge cookie earned by this method: pow or quiz (for verified: [challenge] rules)")
 		verifiersPath = fs.String("verifiers", "", "range table JSON file to check against instead of the compiled-in snapshot")
+		packsDir      = fs.String("packs-dir", "", "directory of YAML rule packs to merge with -policy")
+		validate      = fs.Bool("validate", false, "only validate the policy (plus -packs-dir and -verifiers) and exit: no request decision and no DNS lookups")
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -496,12 +521,16 @@ func cmdCheck(args []string) error {
 			return err
 		}
 	}
-	p, err := policy.LoadWith(*policyPath, set)
+	p, err := loadPolicy(*policyPath, *packsDir, set, nil)
 	if err != nil {
 		return err
 	}
 	for _, w := range p.Warnings() {
 		fmt.Fprintf(os.Stderr, "policy warning: %s\n", w)
+	}
+	if *validate {
+		fmt.Printf("policy OK: %d rules, default=%s, mode=%s, sha256=%s\n", len(p.Rules), p.Default, p.Mode, p.ShortHash())
+		return nil
 	}
 
 	req := policy.Request{UA: *ua, Path: *path, Host: *host}
@@ -557,6 +586,38 @@ func cmdReport(args []string) error {
 		*logPath = fs.Arg(0)
 	}
 	return report.Run(os.Stdout, *logPath, report.Options{Top: *top, ExplainIP: *explain, ExplainLimit: *exLimit})
+}
+
+func cmdReplay(args []string) error {
+	fs := flag.NewFlagSet("replay", flag.ContinueOnError)
+	policyPath := fs.String("policy", "policy.yaml", "candidate policy file to replay against the log")
+	packsDir := fs.String("packs-dir", "", "directory of YAML rule packs for the candidate policy")
+	verifiersPath := fs.String("verifiers", "", "range table JSON file for the candidate policy; empty uses the compiled-in snapshot")
+	logPath := fs.String("log", "decisions.jsonl", "decision log to replay; - reads stdin")
+	top := fs.Int("top", 10, "rows kept in the changed-transitions table")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		*logPath = fs.Arg(0)
+	}
+
+	set := verify.Default()
+	if *verifiersPath != "" {
+		var err error
+		set, err = verify.Load(*verifiersPath)
+		if err != nil {
+			return err
+		}
+	}
+	p, err := loadPolicy(*policyPath, *packsDir, set, nil)
+	if err != nil {
+		return err
+	}
+	for _, w := range p.Warnings() {
+		fmt.Fprintf(os.Stderr, "policy warning: %s\n", w)
+	}
+	return replay.Run(os.Stdout, *logPath, replay.Options{Top: *top}, p)
 }
 
 func cmdVerifiers(args []string) error {

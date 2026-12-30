@@ -100,6 +100,23 @@ Three complete policies are in [`examples/packs/`](examples/packs/), each one a 
 
 Every pack ships in `shadow` and every pack keeps `robots.txt`, sitemaps and feeds readable for the crawlers it refuses elsewhere — a test enforces both.
 
+Those three files are complete alternatives: pass one at a time with `-policy`, not together. When you want to keep a shared base policy and layer extra rules on top, put small `rules:` fragments in a directory and pass `-packs-dir`:
+
+```bash
+blink serve -policy /etc/blink/policy.yaml -packs-dir /etc/blink/packs \
+  -listen 127.0.0.1:9100 -log /var/log/blink/decisions.jsonl
+
+# Validate the merged result without starting the server or doing DNS lookups:
+blink check -validate -policy policy.yaml -packs-dir examples/rule-packs
+```
+
+How `-packs-dir` merges ([`examples/rule-packs/`](examples/rule-packs/) has ready-to-use fragments and a base policy in [`examples/packs-base.yaml`](examples/packs-base.yaml)):
+
+- Base rules run **first**, then pack files in sorted filename order (`10-...` before `20-...`), so local exceptions in the base policy always win over a later pack.
+- Only `rules:` is taken from pack files. `default`, `mode` and `enforce_ratio` always come from the base policy file.
+- A rule `name` repeated with an identical definition is deduplicated; the same `name` with a different definition fails to load and names both source files, rather than silently picking one.
+- `SIGHUP` reloads the base file, the pack directory and the `-verifiers` range table together, in that order (`default`/`mode` in packs never flip a live process out of `shadow` by accident).
+
 Rules are matched top-down and the first match wins, so the order is the priority. Inside one rule, several fields all have to match; inside one field, any value is enough. Besides `ua`, `ip`, `path` and `verified`, `match.host` matches the requested hostname (`host: ["^docs\\.example\\.com$"]`, port and trailing dot ignored, case-insensitive) — handy when one gate sits in front of several virtual hosts. A fuller starting point is [`examples/policy.min.yaml`](examples/policy.min.yaml), and the field-by-field reference is [`docs/policy-schema.md`](docs/policy-schema.md).
 
 Unknown fields are a startup error, not a warning: a typo like `defualt` stops the service instead of quietly disabling a rule.
@@ -239,6 +256,14 @@ Traefik and Envoy are wired differently, and the difference is worth knowing bef
 
 [`examples/nginx-auth-request.conf`](examples/nginx-auth-request.conf) has the full version, including the three wiring traps: `try_files` runs before `auth_request`, so the check belongs in the location that finally serves the content; a fallback location must not end `try_files` with a URI, or an outage turns into a redirect; and behind a CDN, `$remote_addr` has to be turned back into the visitor with `real_ip` first, or every verdict is a verdict about Cloudflare.
 
+For a full stack rather than an nginx snippet, there are three runnable example layouts in `examples/`:
+
+- [`examples/docker/`](examples/docker/) — Docker Compose with nginx, a pre-start `blink check -validate` gate, multi-stage Dockerfile ending in a distroless non-root image, a Docker secret for the challenge signing key, `read_only: true` and `cap_drop: [ALL]`, and the built-in challenge wired on a fixed bridge subnet.
+- [`examples/k8s/`](examples/k8s/) — Kubernetes sidecar manifests: blink-gate listens on `127.0.0.1:9100` inside the pod next to an unprivileged nginx container, with ConfigMap policy, Secret key, read-only root filesystem and probes.
+- [`examples/haproxy/`](examples/haproxy/) — HAProxy Lua subrequest using HAProxy's built-in `core.httpclient()` (no luarocks modules), mapping `403` and `401` and proxying `/challenge` straight to blink, with an explicit fail-open / fail-closed switch.
+
+All example policies and manifests are compiled and exercised against the Go HTTP handler in tests (`go test ./examples/`); they were not run against a live Docker daemon, Kubernetes cluster or HAProxy process here.
+
 **Forwarded headers are only believed from a trusted peer.** `-trusted-proxies` defaults to loopback, which covers nginx calling the gate on the same host. From anywhere else, the visitor is judged by the address that opened the connection: sending `X-Real-IP: <an allowlisted address>` buys nothing. The same correctness applies to the address you cannot see — do not widen `-trusted-proxies` to `0.0.0.0/0` to "make Cloudflare work"; terminate the real IP in nginx instead.
 
 ## A challenge page that ends the loop
@@ -307,7 +332,7 @@ The defaults and knobs worth knowing:
 - **PoW difficulty is 19 bits on desktop and 16 on mobile.** 19 bits averages ~524k hashes — a fraction of a second on a laptop (measured at ~0.2s in our JS solver under Node) and roughly a couple of seconds on a phone, which is why phones get `-challenge-bits-mobile` (16 bits by default; set it to `0` to use 19 bits everywhere, or pass `-challenge-bits` to change desktop). Tickets carry the bits they were issued with, so a client cannot lower its own difficulty.
 - **No-JavaScript visitors actually get through, not a "turn JS on" wall.** Every page embeds a second form: a server-generated arithmetic or word puzzle derived from the ticket seed. `<noscript>` hides the PoW card and shows the quiz automatically; if JS is enabled but something goes wrong (or the visitor just prefers the question), a visible "JavaScript off? Answer a quick question instead" button switches to the same form. Quiz submissions must be at least 2 seconds old, are rate-limited per address, and earn a shorter-lived cookie (2h by default via `-challenge-quiz-ttl`, versus 24h for PoW) because integer answers are cheaper to guess than PoW.
 - **Cookie binding is `ip` by default.** Cookies bind to an address prefix — `/24` for IPv4 and `/48` for IPv6 — so mobile networks that reshuffle the bottom bits mid-session do not kick a reader out. `-cookie-bind ip+ua` also binds the exact User-Agent; `-cookie-bind none` binds nothing. Binding never happens by accepting headers from untrusted peers: `-trusted-proxies` applies to the challenge endpoints just like `/check`.
-- **Keys fail closed, and rotate cleanly.** Without `-challenge-key-file`, `-challenge-key` or `BLINK_CHALLENGE_KEY` of at least 32 bytes, `-challenge` refuses to start — it never falls back to an embedded shared key. Key files list one key per line (bare value or `name=value`, base64 or hex, `#` comments allowed). The **first** key signs new tickets and cookies; **every** key in the file verifies old ones. To rotate, prepend the new key, run `sudo systemctl restart blink` (challenge keys are read at process start; `SIGHUP` reloads `policy.yaml` and the `-verifiers` file), and remove the old line after one cookie lifetime — nobody gets logged out mid-day. Prefer `-challenge-key-file` over `-challenge-key` on a shared host so the key does not show up in `ps`.
+- **Keys fail closed, and rotate cleanly.** Without `-challenge-key-file`, `-challenge-key` or `BLINK_CHALLENGE_KEY` of at least 32 bytes, `-challenge` refuses to start — it never falls back to an embedded shared key. Key files list one key per line (bare value or `name=value`, base64 or hex, `#` comments allowed). The **first** key signs new tickets and cookies; **every** key in the file verifies old ones. To rotate, prepend the new key, run `sudo systemctl restart blink` (challenge keys are read at process start; `SIGHUP` reloads `policy.yaml`, `-packs-dir` and the `-verifiers` file), and remove the old line after one cookie lifetime — nobody gets logged out mid-day. Prefer `-challenge-key-file` over `-challenge-key` on a shared host so the key does not show up in `ps`.
 - **Themes and language.** `-challenge-theme capybara` (default: warm cream palette with an inline base64 capybara mascot) or `-challenge-theme clean` (no mascot, light/dark system colors, plain borders). `-challenge-site-name` overrides the site label in the header. Copy and quiz text switch automatically to Simplified Chinese when `Accept-Language` starts with `zh`, and English otherwise.
 - **Browser security headers and safe redirects.** Pages carry a per-response `Content-Security-Policy` using nonces for its inline script and styles (`default-src 'none'`, `img-src data:`, `connect-src 'self'`, `form-action 'self'`, no `unsafe-inline`), `Cache-Control: no-store` and `X-Robots-Tag: noindex, nofollow`. `next` accepts only same-origin relative paths starting with `/` (rejecting `//host`, `/\\host`, `/challenge` itself and absolute URLs), which blocks open-redirect phishing off your domain. Ticket issue and verify endpoints each have their own per-IP token-bucket rate limits; hitting them returns `429` with `Retry-After`.
 - **Already-passed visitors skip the page.** Visiting `/challenge` with a still-valid pass cookie redirects straight to `next` instead of making a reader solve twice (`?force=1` overrides this if you ever want to re-test).
@@ -322,6 +347,8 @@ verdict=deny rule=ai-training-crawlers mode=shadow
 ```
 
 `-host` tests `match.host` rules and `-pass pow` (or `-pass quiz`) simulates a visitor who already holds a valid challenge cookie, which makes testing `verified: [challenge]` and rule order a one-liner.
+
+For pre-deploy and CI gates, `blink check -validate -policy policy.yaml` only compiles the policy (plus `-packs-dir` and `-verifiers` if given), prints warnings and a summary line, and exits non-zero on any error. It does not need `-ip`, never queries DNS and never touches the network.
 
 ## Log
 
@@ -380,6 +407,25 @@ checks
 
 `blink report -` reads standard input, so a log can also be piped over ssh. The checks are the part worth reading: they are the mistakes that look like working deployments — a deny rule that swallowed `robots.txt`, a proxy that is not actually in front, an empty User-Agent doing all the crawling.
 
+## Test a policy change on recorded logs
+
+`blink check` answers for one request; `blink replay` runs a candidate policy over your existing decision log and compares what visitors' requests actually hit then with what the candidate policy would decide on them now:
+
+```bash
+blink replay -policy candidate.yaml -packs-dir /etc/blink/packs \
+  -log /var/log/blink/decisions.jsonl -top 15
+
+# Or stream a log over ssh:
+ssh web1 tail -n 200000 /var/log/blink/decisions.jsonl | blink replay -policy candidate.yaml -log -
+```
+
+It prints a verdict matrix (`allow` / `challenge` / `deny` rows against candidate verdicts), counts of changed verdicts — split into newly restricted (`allow -> challenge/deny`) and now allowed — and the top rule transitions that changed. Challenge lifecycle events (`stage` set on issue/verify/fail records) and malformed lines are counted separately and never treated as page requests. Requests that carried a valid pass cookie (`method` is `pow` or `quiz` in the log) are replayed with `verified: [challenge]` satisfied, so the `challenge-pass` rule sees what it saw in production.
+
+What replay deliberately does not do:
+
+- **No DNS lookups.** Offline replay never queries reverse DNS, so `verified` conditions for reverse-DNS providers (`baiduspider`, `yandexbot`) are treated as not verified. Range-table providers use the compiled-in snapshot unless you pass `-verifiers <file>`.
+- **No enforcement-ratio simulation.** Candidate actions are policy decisions (`action`), not what a live proxy would return. If the candidate policy is in `shadow` mode, the report says so in its notes instead of hiding that fact.
+
 ## Turn it on gradually
 
 Nothing in the log changes when you move to enforce, so the first honest answer is: start with a small share.
@@ -401,7 +447,7 @@ blink_policy_reloads_total{result="ok"} 3
 blink_policy_mode{mode="enforce"} 1
 ```
 
-`/metrics` is Prometheus text on the same listener as `/check`. Keep the location internal in nginx, or scrape it from localhost: it reports what the gate decided, and that is reconnaissance for whoever is being decided about.
+`/metrics` is Prometheus text on the same listener as `/check`. Request decision latency is exported as `blink_decision_duration_seconds` — a histogram with fixed buckets from `0.00001` (10µs) to `0.01` (10ms) so you can compute `histogram_quantile()` SLOs. (`main` changed it from a summary with quantiles to a histogram after `v0.4.0`; `_sum` and `_count` are unchanged. If you alert on summary quantiles, switch to `histogram_quantile()`.) Keep the location internal in nginx, or scrape it from localhost: it reports what the gate decided, and that is reconnaissance for whoever is being decided about.
 
 Before enforcing anything, one last check that the challenge endpoint is real: a `401` that lands on a 404 is a wall with a hole in it. The reference page is there to be that endpoint, and [the section above](#a-challenge-page-that-ends-the-loop) is what it costs.
 
@@ -420,7 +466,7 @@ Before enforcing anything, one last check that the challenge endpoint is real: a
 - `v0.2` — `blink report`, `enforce_ratio` rollout, SIGHUP reload, `/metrics`, policy packs, Caddy `forward_auth`, `verified` matcher on official ranges
 - `v0.3` — reverse DNS for providers without published ranges, `-any-path` with Traefik and Envoy configs, a reference challenge page
 - `v0.4` — built-in challenge page (`-challenge`) with PoW, no-JS question fallback, key rotation, two themes and cookie binding; `match.host`; benchmark suite and measured README figures; tag-triggered GitHub Releases; `report` challenge funnel and `-explain`; range-table hot reload (`-verifiers-poll`) and staleness warnings *(current release)*
-- `unreleased` (on `main`) — P2/P3 deployment examples, replay comparison and latency histograms (in development)
+- `unreleased` (on `main`, after `v0.4.0`) — composable rule packs (`-packs-dir`), `blink replay` policy replay against logs, `blink check -validate` compile-only mode, Docker Compose / Kubernetes sidecar / HAProxy Lua examples (`examples/rule-packs/`, `examples/docker/`, `examples/k8s/`, `examples/haproxy/`), and `blink_decision_duration_seconds` as a histogram with fixed buckets
 - `wink-sakura` — a theme pack for the challenge page: a few CSS variables and three images, applied over an existing challenge rather than replacing it
 
 ## Development
@@ -435,7 +481,7 @@ make bench      # run benchmarks (internal/policy and internal/server)
 ```
 
 ```
-cmd/blink/          CLI: serve, check, report, version
+cmd/blink/          CLI: serve, check, replay, report, verifiers, version
 internal/policy/    policy parsing, validation, matching, sampling, hot swap
 internal/server/    /check, /healthz, /metrics
 internal/refresh/   range-table hot reload and staleness checks
@@ -443,8 +489,9 @@ internal/checklog/  JSONL writer
 internal/metrics/   Prometheus text
 internal/verify/    official crawler ranges, compiled in
 internal/report/    decision-log summary
+internal/replay/    offline policy replay against a decision log
 docs/               policy reference
-examples/           policy and nginx examples
+examples/           policy, nginx, Docker, Kubernetes and HAProxy examples
 deploy/             systemd unit, logrotate rule
 ```
 

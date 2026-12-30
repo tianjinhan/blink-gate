@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: demo-html
+  namespace: blink-gate-demo
+data:
+  index.html: |
+    <!doctype html><html lang="en"><meta charset="utf-8"><title>blink-gate k8s demo</title>
+    <body style="font-family:system-ui,sans-serif;max-width:640px;margin:4rem auto">
+    <h1>blink-gate sidecar is running</h1>
+    <p>Policy is in <code>shadow</code> mode by default; watch blink container logs before enforcing.</p>
+    </body></html>
+  robots.txt: |
+    User-agent: *
+    Allow: /

@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: blink-policy
+  namespace: blink-gate-demo
+data:
+  policy.yaml: |
+    version: 1
+    default: allow
+    mode: shadow             # shadow first; switch to enforce after checking `blink report`
+    enforce_ratio: 1.0
+
+    rules:
+      - name: infrastructure
+        match:
+          path: ["^/robots\\.txt$", "^/sitemap", "^/.well-known/"]
+        action: allow
+
+      - name: verified-search-engines
+        match:
+          verified: ["googlebot", "bingbot", "duckduckbot"]
+        action: allow
+
+      - name: ai-training-bots
+        match:
+          ua: ["GPTBot", "ClaudeBot", "CCBot", "Bytespider", "Amazonbot"]
+        action: deny
+
+      - name: challenge-pass
+        match:
+          verified: ["challenge"]
+        action: allow
+
+      - name: scripted-clients
+        match:
+          ua: ["^curl/", "^python-requests/", "HeadlessChrome", "^wget/"]
+        action: challenge

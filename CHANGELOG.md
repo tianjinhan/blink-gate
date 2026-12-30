@@ -4,6 +4,24 @@ Notable changes to blink-gate are recorded here. Entries follow the release tags
 
 ## [Unreleased]
 
+### Added
+- Composable rule fragments via `-packs-dir` (`serve` and `check`):
+  - Loads `.yaml`/`.yml` files in a directory in sorted filename order (skipping subdirectories and dotfiles) and appends their `rules` after the base `-policy` rules; base rules run first so local overrides win.
+  - Only `rules` are taken from pack files: `default`, `mode` and `enforce_ratio` always come from the base policy file. `version` may be omitted on fragment files.
+  - Identical duplicate rule names are deduplicated; the same name with a different definition fails to load with an error naming both files.
+  - `SIGHUP` reloads the range table, base policy and packs together. Fragment examples live in `examples/rule-packs/` with `examples/packs-base.yaml` (the full standalone policies in `examples/packs/` remain separate).
+- `blink replay`: offline policy replay against a JSONL decision log (or stdin with `-log -` / positional path) comparing logged verdicts with a candidate policy (`-policy`, `-packs-dir`, `-verifiers`, `-top`). Prints a verdict matrix, changed/newly-restricted/now-allowed counts and top rule transitions. Skips challenge lifecycle events (`stage`) and malformed lines; restores `verified: [challenge]` for entries logged with pass-cookie method `pow`/`quiz`; never issues DNS queries (reverse-DNS providers are treated as unverified offline).
+- `blink check -validate`: compile-only policy validation (works with `-packs-dir` and `-verifiers`) with no `-ip` required and no DNS lookups, suitable for CI and container entrypoint gates.
+- Deployment and composition examples in `examples/`:
+  - `examples/docker/`: multi-stage Dockerfile to distroless nonroot and a Docker Compose stack (pre-start `check -validate` gate, nginx `auth_request` with built-in challenge, Docker secret key, read-only rootfs, `cap_drop: [ALL]`, pinned subnet).
+  - `examples/k8s/`: sidecar manifests sharing pod loopback (`127.0.0.1:9100`) with non-root nginx, ConfigMap policy, Secret key, probes and Service.
+  - `examples/haproxy/`: Lua action (`blink.lua`) using HAProxy's built-in `core.httpclient()` (no luarocks dependencies) and `haproxy.cfg` with `/challenge` pass-through, redirect on `401`, `403` deny and an explicit fail-open/fail-closed switch.
+  - Go tests in `examples/examples_test.go` validate all example policies, pack merges and the HTTP contract.
+
+### Changed
+- Prometheus latency metric `blink_decision_duration_seconds` is now a `histogram` with 10 fixed cumulative buckets from `0.00001` to `0.01` seconds (plus `+Inf`) instead of a summary with quantiles, so `histogram_quantile()` works. `_count` and `_sum` series names are unchanged.
+
+
 ## [0.4.0] - 2026-12-30
 
 ### Added

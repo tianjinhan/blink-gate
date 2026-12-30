@@ -1,0 +1,7 @@
+# Demonstrates match.host rules in a pack: challenge requests to staging/preview hosts.
+# Tune host regexes to your own domains before using in production.
+rules:
+  - name: pack-staging-hosts
+    match:
+      host: ["^staging\\.", "^preview\\."]
+    action: challenge

@@ -109,3 +109,36 @@ func TestVerifiersMetricsRendered(t *testing.T) {
 		}
 	}
 }
+
+func TestLatencyHistogramBucketsAreCumulative(t *testing.T) {
+	r := New()
+	r.Observe("allow", "default", false, 5*time.Microsecond)   // <= 10us
+	r.Observe("allow", "default", false, 25*time.Microsecond)  // <= 25us
+	r.Observe("allow", "default", false, 100*time.Microsecond) // <= 100us
+	r.Observe("allow", "default", false, time.Second)          // +Inf only
+
+	var b strings.Builder
+	if err := r.Write(&b); err != nil {
+		t.Fatal(err)
+	}
+	out := b.String()
+	for _, want := range []string{
+		"# TYPE blink_decision_duration_seconds histogram",
+		`blink_decision_duration_seconds_bucket{le="0.00001"} 1`,
+		`blink_decision_duration_seconds_bucket{le="0.000025"} 2`,
+		`blink_decision_duration_seconds_bucket{le="0.00005"} 2`,
+		`blink_decision_duration_seconds_bucket{le="0.0001"} 3`,
+		`blink_decision_duration_seconds_bucket{le="0.00025"} 3`,
+		`blink_decision_duration_seconds_bucket{le="0.0005"} 3`,
+		`blink_decision_duration_seconds_bucket{le="0.001"} 3`,
+		`blink_decision_duration_seconds_bucket{le="0.0025"} 3`,
+		`blink_decision_duration_seconds_bucket{le="0.005"} 3`,
+		`blink_decision_duration_seconds_bucket{le="0.01"} 3`,
+		`blink_decision_duration_seconds_bucket{le="+Inf"} 4`,
+		`blink_decision_duration_seconds_count 4`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in histogram output:\n%s", want, out)
+		}
+	}
+}

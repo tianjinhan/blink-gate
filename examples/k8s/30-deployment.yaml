@@ -1,0 +1,116 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-with-blink
+  namespace: blink-gate-demo
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web-with-blink
+  template:
+    metadata:
+      labels:
+        app: web-with-blink
+    spec:
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: blink
+          image: ghcr.io/tianjinhan/blink-gate:0.4.0
+          args:
+            - serve
+            - -listen=127.0.0.1:9100     # loopback only: reachable from nginx sidecar in the same pod
+            - -policy=/etc/blink/policy.yaml
+            - -log=-                      # JSONL decisions to container stdout for log collectors
+            - -trusted-proxies=127.0.0.0/8,::1/128
+            - -verifiers-poll=0          # built-in range table only (no -verifiers file configured)
+            - -challenge
+            - -challenge-key-file=/var/run/secrets/blink/challenge-key
+            # Optional: hot-reload `-packs-dir` volumes via SIGHUP:
+            # - -packs-dir=/etc/blink/packs
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: policy
+              mountPath: /etc/blink
+              readOnly: true
+            - name: challenge-key
+              mountPath: /var/run/secrets/blink
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 9100
+              host: 127.0.0.1
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9100
+              host: 127.0.0.1
+            initialDelaySeconds: 5
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+
+        - name: nginx
+          image: nginxinc/nginx-unprivileged:1.27-alpine
+          ports:
+            - containerPort: 8080
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 101
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: nginx-conf
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
+              readOnly: true
+            - name: html
+              mountPath: /usr/share/nginx/html
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 20m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+
+      volumes:
+        - name: policy
+          configMap:
+            name: blink-policy
+        - name: challenge-key
+          secret:
+            secretName: blink-challenge-key
+        - name: nginx-conf
+          configMap:
+            name: nginx-blink-conf
+        - name: html
+          configMap:
+            name: demo-html
+        - name: tmp
+          emptyDir: {}

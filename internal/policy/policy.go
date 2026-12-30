@@ -19,8 +19,6 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"gopkg.in/yaml.v3"
-
 	"github.com/tianjinhan/blink-gate/internal/rdns"
 	"github.com/tianjinhan/blink-gate/internal/verify"
 )
@@ -293,11 +291,9 @@ func Parse(data []byte) (*Policy, error) {
 // misspelled key cannot be ignored silently; the same goes for a `verified`
 // provider that the range table does not carry.
 func ParseWith(data []byte, verifiers *verify.Set) (*Policy, error) {
-	var f File
-	dec := yaml.NewDecoder(strings.NewReader(string(data)))
-	dec.KnownFields(true)
-	if err := dec.Decode(&f); err != nil {
-		return nil, fmt.Errorf("parsing YAML: %w", err)
+	f, err := decodeStrict(data)
+	if err != nil {
+		return nil, err
 	}
 
 	if f.Version != 1 {

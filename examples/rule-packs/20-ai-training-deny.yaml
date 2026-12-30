@@ -1,0 +1,8 @@
+# Bulk AI training crawlers.
+# Put stricter rules earlier (or in the base policy) if an earlier rule already
+# matched these clients — first matching rule wins.
+rules:
+  - name: pack-ai-training-crawlers
+    match:
+      ua: ["GPTBot", "ClaudeBot", "CCBot", "Bytespider", "Amazonbot", "Meta-ExternalAgent"]
+    action: deny

@@ -1,0 +1,30 @@
+version: 1
+default: allow
+mode: enforce             # isolated localhost demo; start production in `shadow`
+enforce_ratio: 1.0
+
+rules:
+  - name: infrastructure
+    match:
+      path: ["^/robots\\.txt$", "^/sitemap", "^/.well-known/"]
+    action: allow
+
+  - name: verified-search-engines
+    match:
+      verified: ["googlebot", "bingbot", "duckduckbot"]
+    action: allow
+
+  - name: ai-training-bots
+    match:
+      ua: ["GPTBot", "ClaudeBot", "CCBot", "Bytespider", "Amazonbot"]
+    action: deny
+
+  - name: challenge-pass
+    match:
+      verified: ["challenge"]
+    action: allow
+
+  - name: scripted-clients
+    match:
+      ua: ["^curl/", "^python-requests/", "HeadlessChrome", "^wget/"]
+    action: challenge

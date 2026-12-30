@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>blink-gate Docker demo</title>
+  <style>
+    body { font: 16px/1.6 system-ui, sans-serif; max-width: 680px; margin: 4rem auto; padding: 0 1.5rem; color: #222; }
+    code { background: #f3f3f0; padding: .15rem .35rem; border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <h1>blink-gate is working</h1>
+  <p>You reached this page without a challenge because your User-Agent is not in the demo challenge list.</p>
+  <p>Try from a terminal:</p>
+  <ul>
+    <li><code>curl -i http://localhost:8080/</code> — curl UA gets the built-in challenge page</li>
+    <li><code>curl -i -A "GPTBot/1.2" http://localhost:8080/</code> — GPTBot gets 403</li>
+    <li><code>curl -i -A "Googlebot/2.1 (+http://www.google.com/bot.html)" http://localhost:8080/</code> — UA spoof is not rDNS-verified (passes only because demo default is allow)</li>
+  </ul>
+</body>
+</html>

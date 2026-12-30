@@ -1,0 +1,66 @@
+name: blink-gate-demo
+
+services:
+  policy-check:
+    build:
+      context: ../..          # repository root (one level above examples/docker)
+      dockerfile: examples/docker/Dockerfile
+    image: blink-gate:local
+    command: ["check", "-validate", "-policy", "/etc/blink/policy.yaml"]
+    volumes:
+      - ./policy.yaml:/etc/blink/policy.yaml:ro
+    restart: "no"
+
+  blink:
+    image: blink-gate:local
+    depends_on:
+      policy-check:
+        condition: service_completed_successfully
+    command:
+      - serve
+      - -listen=0.0.0.0:9100
+      - -policy=/etc/blink/policy.yaml
+      - -log=-                 # JSONL decisions to stdout -> `docker compose logs blink`
+      - -trusted-proxies=172.30.88.0/24
+      - -challenge
+      - -challenge-key-file=/run/secrets/challenge-key
+    secrets:
+      - challenge-key
+    volumes:
+      - ./policy.yaml:/etc/blink/policy.yaml:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      demo:
+        ipv4_address: 172.30.88.10
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:1.27-alpine
+    depends_on:
+      blink:
+        condition: service_started
+    ports:
+      - "8080:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./html:/usr/share/nginx/html:ro
+    networks:
+      demo:
+        ipv4_address: 172.30.88.20
+    restart: unless-stopped
+
+networks:
+  demo:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.88.0/24
+
+secrets:
+  challenge-key:
+    file: ./secrets/challenge-key

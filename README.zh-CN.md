@@ -82,6 +82,23 @@ rules:
     action: challenge
 ```
 
+除了整份策略文件（[`examples/packs/`](examples/packs/) 里那三份每次挑一份用 `-policy` 指定），还可以保留一份公共基础策略、再往上叠加规则片段：用 `-packs-dir` 指向一个放 `rules:` 片段的目录。
+
+```bash
+blink serve -policy /etc/blink/policy.yaml -packs-dir /etc/blink/packs \
+  -listen 127.0.0.1:9100 -log /var/log/blink/decisions.jsonl
+
+# 不启动服务、不发 DNS 查询，只校验合并后的策略：
+blink check -validate -policy policy.yaml -packs-dir examples/rule-packs
+```
+
+`-packs-dir` 的合并规则（可直接抄的片段在 [`examples/rule-packs/`](examples/rule-packs/)，配套基础策略是 [`examples/packs-base.yaml`](examples/packs-base.yaml)）：
+
+- 基础策略的规则排在**最前**，随后按文件名的字典序排各个片段文件（`10-...` 在 `20-...` 前）。本地例外放在基础策略里，优先级一定高于后叠上去的片段。
+- 片段文件里只取 `rules:`；`default`、`mode`、`enforce_ratio` 永远以基础策略文件为准。
+- 同名规则只在定义完全一致时去重；名字相同但内容不同的规则会直接拒绝加载，并在错误里同时指出两个来源文件，绝不悄悄二选一。
+- `SIGHUP`（`systemctl reload blink`）会一起重读基础文件、片段目录和 `-verifiers` 范围表，不会因为某个片段里写了别的 `mode` 就误改运行模式。
+
 规则从上往下匹配，命中即停，顺序就是优先级。一条规则里的不同字段是「且」，同一字段里的多个值是「或」。除了 `ua`、`ip`、`path`、`verified`，还支持 `match.host` 按请求的域名匹配（如 `host: ["^docs\\.example\\.com$"]`，忽略端口和末尾根点，大小写不敏感）——一台 gate 挡多个虚拟主机站点时，可以用它给不同域名配不同松紧。完整起点见 [`examples/policy.min.yaml`](examples/policy.min.yaml)，字段逐个解释见 [`docs/policy-schema.md`](docs/policy-schema.md)。
 
 字段名写错会直接启动失败，不是警告：`defualt` 拼错时宁可服务起不来，也不要这条规则悄悄没生效。
@@ -223,6 +240,14 @@ Traefik 和 Envoy 的接法不一样，抄配置之前先看清差在哪：
 - **Envoy 默认几乎不转头发。** 只有 `allowed_headers` 里列了 `User-Agent` 和 `X-Forwarded-For`，gate 才收得到；不然每条请求都是拿空 UA 和 Envoy 自己的地址在判。
 - **判定服务出错不等于判定。** Envoy 把 gate 的 5xx 当错误，落到 `status_on_error`（默认 403）；`failure_mode_allow` 默认 false。两个默认值都是对的，示例里显式写出来，是为了让它们一直是对的。
 
+除了改 nginx 配置片段，仓库里还给了三套完整的部署示例：
+
+- [`examples/docker/`](examples/docker/) — Docker Compose 跑 nginx + blink-gate：多阶段构建出 distroless 非 root 镜像，启动前先用 `blink check -validate` 把住策略关；签名密钥走 Docker secret 挂载，容器设了 `read_only: true`、`cap_drop: [ALL]`，内置挑战页在固定网桥上跑通。
+- [`examples/k8s/`](examples/k8s/) — Kubernetes 同 Pod sidecar 清单：blink-gate 只监听 Pod 回环 `127.0.0.1:9100`，旁边跑非 root 的 nginx-unprivileged；策略放 ConfigMap、密钥放 Secret，带只读根文件系统和健康探针。
+- [`examples/haproxy/`](examples/haproxy/) — HAProxy Lua 子请求：直接用 HAProxy 自带的 `core.httpclient()`（不需要 luarocks 装第三方库），把 `403` 拒掉、`401` 跳到 `/challenge`，挑战页本身反代给 blink，同时写明超时时的 fail-open / fail-closed 切换位置。
+
+这些示例的策略和清单都有 Go 测试编译校验，并用 `/check`、`/challenge` 的 HTTP 行为测试过契约；本机环境没有跑真实 Docker、Kubernetes 集群或 HAProxy 进程，部署前请按各目录 README 先做本地验证。
+
 ## 一份把圈走完的验证页
 
 gate 回一个 401 就把这次请求忘了。后面发生什么归入口那一层管，而最不能发生的事是：访客把验证做完了，回来又被拦一次。
@@ -287,7 +312,7 @@ rules:
 - **PoW 难度默认 19 bit，移动端自动降到 16 bit。** 19 bit 平均算约 52 万次 SHA-256，笔记本上不到半秒（我们的 JS 求解器在 Node 里实测约 0.2 秒），手机上要一两秒，所以手机默认走 `-challenge-bits-mobile` 16 bit（设成 `0` 表示手机也用 `-challenge-bits` 的难度，不加覆盖）。票据里签了它签发时的难度位数，客户端自己改低没用。
 - **没开 JavaScript 的访客真的能通过，而不是收到一句「请开启 JS」。** 页面里同时内嵌了一个服务端出题、表单提交的问答卡：纯加减法、单词字母计数之类的小题，答案由票据里的随机种子确定性地算出来，服务端不用记状态。浏览器禁了 JS 时 `<noscript>` 会自动收起 PoW 卡片、只显示问答表单；JS 开着但脚本没跑完（或者访客不想等）也可以点页面上那颗「没有开启 JavaScript？点这里答题验证」按钮切过去。问答必须提交前至少停留 2 秒、按 IP 限流，通过后发的 cookie 有效期更短（默认 2 小时，`-challenge-quiz-ttl` 可调，PoW 默认 24 小时）——因为整数答案比算力哈希更容易被穷举。
 - **cookie 绑定默认用 `ip`（按网段前缀容忍漂移）。** IPv4 绑 `/24`、IPv6 绑 `/48`：移动网络或者运营商 CGNAT 把地址末几位换掉时，读者不会被踢回验证页。想更严可以用 `-cookie-bind ip+ua`（连 User-Agent 一起绑），想放开跨网段就 `-cookie-bind none`。所有验证页的取 IP 逻辑和 `/check` 共用一套 `-trusted-proxies` 规则，不信陌生 peer 发来的 `X-Real-IP`。
-- **密钥必须配，换钥匙也不把在线读者踢下线。** 只要加了 `-challenge`，就必须通过 `-challenge-key-file`、`-challenge-key` 或环境变量 `BLINK_CHALLENGE_KEY` 提供至少 32 字节的密钥，缺了直接拒绝启动，绝不退回内置共享 token。密钥文件一行一把（裸值或 `kid=value`，支持 base64 或 hex，`#` 开头是注释）。**第一把**负责签新票，**文件里所有钥匙**都用来验旧票。轮换时把新钥匙加到第一行，重启 `blink` 服务（钥匙只在进程启动时读；`SIGHUP` 重读 `policy.yaml` 和 `-verifiers` 范围表），等超过一个 cookie 生命周期后再删掉旧行，访客全程无感。多用户机器上优先用 `-challenge-key-file`，避免密钥出现在 `ps` 命令行里。
+- **密钥必须配，换钥匙也不把在线读者踢下线。** 只要加了 `-challenge`，就必须通过 `-challenge-key-file`、`-challenge-key` 或环境变量 `BLINK_CHALLENGE_KEY` 提供至少 32 字节的密钥，缺了直接拒绝启动，绝不退回内置共享 token。密钥文件一行一把（裸值或 `kid=value`，支持 base64 或 hex，`#` 开头是注释）。**第一把**负责签新票，**文件里所有钥匙**都用来验旧票。轮换时把新钥匙加到第一行，重启 `blink` 服务（钥匙只在进程启动时读；`SIGHUP` 重读 `policy.yaml`、`-packs-dir` 片段和 `-verifiers` 范围表），等超过一个 cookie 生命周期后再删掉旧行，访客全程无感。多用户机器上优先用 `-challenge-key-file`，避免密钥出现在 `ps` 命令行里。
 - **两套主题，文案自动中英切换。** `-challenge-theme capybara`（默认：暖奶油色底 + 内嵌 base64 水豚头像，不额外发图片请求）或 `-challenge-theme clean`（干净卡片、无吉祥物、跟随系统深浅色）。`-challenge-site-name` 可自定义页面顶部显示的站名。浏览器 `Accept-Language` 以 `zh` 开头时整页文案和题目是中文，否则是英文。
 - **页面安全和跳转安全。** 每次响应带独立 nonce 的严格 CSP（`default-src 'none'`，`script-src` / `style-src` 只放行当次 nonce，没有 `unsafe-inline`，外加 `connect-src 'self'`、`form-action 'self'`、`img-src data:`），以及 `Cache-Control: no-store`、`X-Robots-Tag: noindex, nofollow`。跳回的 `next` 只接受 `/` 开头且不以 `//`、`/\` 开头的相对路径（`/challenge` 自身和站外链接一律改写为 `/`），不会被人拿去做开放重定向钓鱼。发票和验票接口各自有按 IP 的令牌桶限速，触发后返回 `429` 并带 `Retry-After`。
 - **已经过了验证的人不再重复算题。** 带着有效 `blink_pass` 再访问 `/challenge`，会直接 302 回 `next`（想手动重测可以带 `?force=1`）。
@@ -302,6 +327,8 @@ verdict=deny rule=ai-training-crawlers mode=shadow
 ```
 
 加 `-host` 可以测 `match.host` 规则；加 `-pass pow`（或 `-pass quiz`）可以模拟一个已经拿到验证 cookie 的访客，一行命令验证 `verified: [challenge]` 和规则先后顺序对不对。
+
+上线前或放进 CI 里把关时用 `blink check -validate -policy policy.yaml`：只编译校验策略（连同 `-packs-dir` 和 `-verifiers`），打印警告和一行摘要，有错就以非零码退出。不需要传 `-ip`，不做 DNS 查询，也不碰网络。
 
 ## 日志
 
@@ -360,6 +387,26 @@ checks
 
 `blink report -` 从标准输入读，日志可以直接 ssh 管道过来。最该看的是末尾的 checks：那几条都不是攻击，而是「看起来在正常工作」的配置错误——某条 deny 规则顺手把 `robots.txt` 也拒了、反向代理其实没在链路里、所有抓取都来自一个空 UA。
 
+## 拿真实日志预演新策略
+
+`blink check` 一次只判一条请求；`blink replay` 会把候选策略放到你已有的决策日志上跑一遍，对比「当时命中的判定」和「现在这套策略会怎么判」：
+
+```bash
+blink replay -policy candidate.yaml -packs-dir /etc/blink/packs \
+  -log /var/log/blink/decisions.jsonl -top 15
+
+# 或者通过 ssh 直接管道读远端日志：
+ssh web1 tail -n 200000 /var/log/blink/decisions.jsonl | blink replay -policy candidate.yaml -log -
+```
+
+输出包括判定转移矩阵（日志里的 `allow` / `challenge` / `deny` 对照候选结果）、判定变化总数（拆开列出「原本放行、现在会被挑战或拒绝」和「原本被拦、现在放行」），以及变化最多的规则对。挑战页签发票据、验证成功或失败这类生命周期事件（带 `stage` 字段的记录）和坏行会单独计数跳过，不当成普通页面访问混进比例。当时带着有效 pass cookie 通过的请求（日志里 `method` 是 `pow` 或 `quiz`）回放时会按满足 `verified: [challenge]` 还原，保证放行规则看到的情形和线上一致。
+
+离线回放的边界（都是有意设计）：
+
+- **不查 DNS。** 回放过程完全不发 DNS 查询，所以反向 DNS 核验的服务方（`baiduspider`、`yandexbot`）在回放里一律按未通过核验算；按网段核验的服务方默认用二进制内置快照，想换新快照就加 `-verifiers <文件>`。
+- **不模拟灰度比例。** 报告算的是策略计算出的动作，不是代理最终执行的响应；候选策略是 `shadow` 模式时，报告末尾的 notes 会明确提醒这一点。
+- **不改日志。** 只读输入文件（`-log` 传 `-` 时读标准输入），不往原日志里写任何东西。
+
 ## 慢慢开闸
 
 转 enforce 的那一刻，日志里不会有任何变化。所以第一件正经事是：先只对一小部分人生效。
@@ -381,7 +428,7 @@ blink_policy_reloads_total{result="ok"} 3
 blink_policy_mode{mode="enforce"} 1
 ```
 
-`/metrics` 是 Prometheus 文本，和数据面 `/check` 同一个监听端口。在 nginx 里把这个 location 设成 internal，或者只从本机抓：它报的正是门对每个人做了什么，对被判定的一方来说是侦察材料。
+`/metrics` 是 Prometheus 文本，和数据面 `/check` 同一个监听端口。单次判定耗时指标 `blink_decision_duration_seconds` 在 `main` 分支上已从带分位数的 summary 改成固定桶直方图（`0.00001` 即 10µs 到 `0.01` 即 10ms 共 10 个桶），可以直接用 `histogram_quantile()` 算延迟 SLO；`_sum` 和 `_count` 指标名不变（此改动在 `v0.4.0` 之后，尚未打进发布 tag；如果原来按 summary 分位数配了告警，需要改成 `histogram_quantile`）。在 nginx 里把这个 location 设成 internal，或者只从本机抓：它报的正是门对每个人做了什么，对被判定的一方来说是侦察材料。
 
 开闸前还有最后一件事：确认那个验证入口是真的。401 落到 404 上，就是一道带洞的墙。示例页就是拿来当那个入口的，代价写在上面「一份把圈走完的验证页」那一节里。
 
@@ -400,7 +447,7 @@ blink_policy_mode{mode="enforce"} 1
 - `v0.2` — `blink report`、`enforce_ratio` 灰度、SIGHUP 热重载、`/metrics`、策略包、Caddy `forward_auth`、按官方网段核验的 `verified`
 - `v0.3` — 给不公布网段的服务方补反向 DNS、`-any-path` 与 Traefik / Envoy 配置、一份参考验证页
 - `v0.4` — `-challenge` 内置挑战页（PoW、能真正提交的免 JS 问答兜底、多密钥轮换、`capybara` / `clean` 两套主题、默认按 `ip` 网段绑 cookie）；`match.host` 域名匹配；`make bench` 基准测试与 README 实测数据；推送 tag 自动发版并注入版本号；`report` 挑战漏斗与 `-explain`；范围表运行期热刷新（`-verifiers-poll`）与快照过期提醒（当前最新 tag）
-- 未发布（在 `main` 上开发中）— P2 / P3 部署示例、策略回放对比与延迟直方图
+- 未发布（在 `main` 上，`v0.4.0` 之后）— 可叠加规则片段（`-packs-dir`）、拿历史日志预演策略的 `blink replay`、`blink check -validate` 纯校验模式、Docker Compose / K8s sidecar / HAProxy Lua 三套部署示例与 `examples/rule-packs/` 片段、延迟指标改为固定桶直方图
 - `wink-sakura` — 验证页的可换肤主题包：几个 CSS 变量加三张图，套在已有验证页上，而不是替换它
 
 ## 开发

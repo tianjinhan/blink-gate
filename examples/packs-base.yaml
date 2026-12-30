@@ -1,0 +1,29 @@
+version: 1
+default: allow
+mode: shadow              # switch to enforce after checking `blink report`
+enforce_ratio: 1.0
+
+# Base policy for `-packs-dir examples/rule-packs`.
+# Rules from the base file run FIRST (so local exceptions and overrides win),
+# followed by pack rules in filename order. Only `rules` are merged from packs:
+# `default`, `mode` and `enforce_ratio` always come from this file.
+rules:
+  - name: base-infrastructure
+    match:
+      path: ["^/robots\\.txt$", "^/sitemap", "^/.well-known/"]
+    action: allow
+
+  - name: base-verified-search
+    match:
+      verified: ["googlebot", "bingbot", "duckduckbot"]
+    action: allow
+
+  - name: base-challenge-pass
+    match:
+      verified: ["challenge"]
+    action: allow
+
+  - name: base-scripted-clients
+    match:
+      ua: ["^curl/", "^python-requests/", "HeadlessChrome", "^wget/"]
+    action: challenge

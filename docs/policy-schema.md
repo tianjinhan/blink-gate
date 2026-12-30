@@ -47,6 +47,15 @@ The decision is a hash of the visitor's address, not a random draw: an address i
 
 Raise the number and reload (`systemctl reload blink`, or `kill -HUP`) rather than restarting: the policy is swapped atomically, in-flight requests keep the policy they started with.
 
+### 2.2 Merging fragments from `-packs-dir`
+
+`-policy` always points at the base file, which supplies `default`, `mode`, `enforce_ratio` and the leading rules. Passing `-packs-dir <dir>` appends rules from every top-level `.yaml`/`.yml` file in that directory (sorted by filename; subdirectories and dotfiles skipped):
+
+- Pack files only contribute `rules`; their `default`, `mode` and `enforce_ratio` are ignored in favour of the base file's settings. A fragment may omit `version`, or set `version: 1`.
+- Order is priority: base rules run first, then packs in filename order. Put local exceptions in the base file or in an earlier pack.
+- Reusing a rule `name` is allowed only when the rule definitions are identical (the duplicate is dropped); a conflicting definition is a validation error that names both files.
+- `SIGHUP` reloads the range table, then the base policy plus pack directory as one unit. `blink check -validate` and `blink replay` accept `-packs-dir` with the exact same merge semantics.
+
 ## 3. Rules
 
 | Field | Required | Notes |
@@ -203,7 +212,9 @@ These stop the service at startup:
 
 Item 6 is on purpose: a failed start is better than a typo that quietly disables a rule.
 
-Warnings only: no `mode` (falls back to shadow), no `default` (falls back to challenge), `asn` present but inactive.
+Warnings only: no `mode` (falls back to shadow), no `default` (falls back to challenge), `asn` present but inactive, `enforce_ratio` set while in `shadow` mode.
+
+To run only this validation without starting the server, issuing DNS queries or needing `-ip`, use `blink check -validate -policy policy.yaml` (add `-packs-dir` and `-verifiers` if your deployment uses them).
 
 ## 7. A fuller example
 

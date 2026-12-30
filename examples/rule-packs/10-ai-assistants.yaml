@@ -1,0 +1,7 @@
+# User-triggered AI assistants fetching a page on behalf of a human.
+# Safe to allow in most sites; they are distinct from bulk training crawlers.
+rules:
+  - name: pack-ai-assistants
+    match:
+      ua: ["ChatGPT-User", "Claude-User", "Perplexity-User"]
+    action: allow
