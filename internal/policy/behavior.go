@@ -388,9 +388,19 @@ func ParseBanTarget(s string) (netip.Prefix, error) {
 		return netip.Prefix{}, fmt.Errorf("invalid target %q: %w", s, err)
 	}
 	if pfx.Addr().Is4In6() {
+		// An IPv4-mapped IPv6 prefix narrower than /96 has no IPv4 meaning:
+		// Bits()-96 would go negative and silently yield an invalid prefix that
+		// never matches, so the ban would look accepted while doing nothing.
+		if pfx.Bits() < 96 {
+			return netip.Prefix{}, fmt.Errorf("invalid target %q: an IPv4-mapped IPv6 prefix must be /96 or longer, got /%d", s, pfx.Bits())
+		}
 		pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96)
 	}
-	return pfx.Masked(), nil
+	pfx = pfx.Masked()
+	if !pfx.IsValid() {
+		return netip.Prefix{}, fmt.Errorf("invalid target %q", s)
+	}
+	return pfx, nil
 }
 
 func (t *banTable) add(pfx netip.Prefix, action Action, reason string, ttl time.Duration, now time.Time) (ManualBan, error) {
@@ -439,20 +449,38 @@ func (t *banTable) lookup(ip netip.Addr, now time.Time) (ManualBan, bool) {
 	if len(t.entries) == 0 {
 		return ManualBan{}, false
 	}
+	// Overlapping bans must resolve deterministically: the most specific prefix
+	// wins, so an operator can narrow one host inside a wider ban, and equal
+	// lengths fall back to the canonical key order because Go map iteration
+	// order is randomised and would otherwise flip deny/challenge per request.
+	var best ManualBan
+	bestKey := ""
 	for k, e := range t.entries {
 		if !now.Before(e.expiresAt) {
 			delete(t.entries, k)
 			continue
 		}
-		if e.pfx.Contains(ip) {
-			e.Remaining = int64(e.expiresAt.Sub(now).Seconds())
-			if e.Remaining < 0 {
-				e.Remaining = 0
-			}
-			return e, true
+		if !e.pfx.Contains(ip) {
+			continue
 		}
+		if bestKey != "" {
+			if e.pfx.Bits() < best.pfx.Bits() {
+				continue
+			}
+			if e.pfx.Bits() == best.pfx.Bits() && k > bestKey {
+				continue
+			}
+		}
+		best, bestKey = e, k
 	}
-	return ManualBan{}, false
+	if bestKey == "" {
+		return ManualBan{}, false
+	}
+	best.Remaining = int64(best.expiresAt.Sub(now).Seconds())
+	if best.Remaining < 0 {
+		best.Remaining = 0
+	}
+	return best, true
 }
 
 func (t *banTable) remove(pfx netip.Prefix) bool {

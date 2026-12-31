@@ -223,3 +223,46 @@ func TestListenUnixSafetyAndRealSocketServing(t *testing.T) {
 	cleanup2()
 	_ = strings.TrimSpace("")
 }
+
+// A socket file with a live listener must not be taken over: the newcomer used
+// to delete the path out from under the running server, and whichever process
+// shut down first then removed the other one's socket file.
+func TestListenUnixRefusesLiveSocketAndLeavesForeignSocketAlone(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "bg-live")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	sockPath := filepath.Join(dir, "admin.sock")
+
+	ln1, cleanup1, err := ListenUnix(sockPath, 0o660)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln1.Close()
+	if _, _, err := ListenUnix(sockPath, 0o660); err == nil || !strings.Contains(err.Error(), "already served") {
+		t.Fatalf("second bind on a live socket must be refused, got %v", err)
+	}
+	if _, err := os.Lstat(sockPath); err != nil {
+		t.Fatalf("refused bind must leave the live socket in place: %v", err)
+	}
+
+	// Simulate a path that has been rebound by another process after ln1 lost it:
+	// cleanup1 must not delete the new owner's file.
+	if err := os.Remove(sockPath); err != nil {
+		t.Fatal(err)
+	}
+	ln2, cleanup2, err := ListenUnix(sockPath, 0o660)
+	if err != nil {
+		t.Fatalf("rebinding a removed path: %v", err)
+	}
+	defer ln2.Close()
+	cleanup1()
+	if _, err := os.Lstat(sockPath); err != nil {
+		t.Fatalf("cleanup of the old listener deleted the new owner's socket: %v", err)
+	}
+	cleanup2()
+	if _, err := os.Lstat(sockPath); !os.IsNotExist(err) {
+		t.Fatalf("cleanup of the owning listener must remove its socket, err=%v", err)
+	}
+}

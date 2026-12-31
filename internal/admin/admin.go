@@ -355,6 +355,13 @@ func ListenUnix(path string, perm os.FileMode) (net.Listener, func(), error) {
 		if fi.Mode()&os.ModeSocket == 0 {
 			return nil, nil, fmt.Errorf("refusing to remove existing non-socket file at admin socket path %s", path)
 		}
+		// A socket file that still has a live listener must never be replaced:
+		// taking over the path silently orphans the running server's admin
+		// channel, and whichever process shuts down first would then delete the
+		// other one's socket. Only a socket left behind by a dead process is stale.
+		if unixSocketAnswers(path) {
+			return nil, nil, fmt.Errorf("admin socket %s is already served by another process; refusing to take it over", path)
+		}
 		if err := os.Remove(path); err != nil {
 			return nil, nil, fmt.Errorf("removing stale admin socket %s: %w", path, err)
 		}
@@ -365,6 +372,11 @@ func ListenUnix(path string, perm os.FileMode) (net.Listener, func(), error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("listening on admin unix socket %s: %w", path, err)
 	}
+	// net.UnixListener.Close unlinks whatever is at the path, which would delete
+	// a socket another process rebound after ours went away. Manage the file here.
+	if ul, ok := ln.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
 	if err := os.Chmod(path, perm); err != nil {
 		_ = ln.Close()
 		_ = os.Remove(path)
@@ -374,10 +386,29 @@ func ListenUnix(path string, perm os.FileMode) (net.Listener, func(), error) {
 	cleanup := func() {
 		once.Do(func() {
 			_ = ln.Close()
+			// Only unlink a path nobody is serving: another process may have
+			// rebound it after ours stopped answering.
+			if unixSocketAnswers(path) {
+				return
+			}
 			_ = os.Remove(path)
 		})
 	}
 	return ln, cleanup, nil
+}
+
+// unixSocketAnswers dials path and reports whether a listener answers there. A
+// stale socket file left by a killed process refuses connections immediately,
+// so it is safe to replace; a probe that times out counts as "answering" so a
+// busy but live server is never taken over or unlinked.
+func unixSocketAnswers(path string) bool {
+	conn, err := net.DialTimeout("unix", path, 500*time.Millisecond)
+	if err == nil {
+		_ = conn.Close()
+		return true
+	}
+	var nerr net.Error
+	return errors.As(err, &nerr) && nerr.Timeout()
 }
 
 // Serve runs the management HTTP server on ln until ctx is cancelled or Serve fails.

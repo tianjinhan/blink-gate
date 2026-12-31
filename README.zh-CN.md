@@ -637,7 +637,7 @@ blink admin -socket /run/blink/admin.sock reset 198.51.100.23    # 清零单个�
 # 任意子命令加 -json 可输出原始 JSON，方便写运维脚本调用。
 ```
 
-使用与边界说明：手动封禁产生 `admin-ban` 裁决（支持 `deny` 或 `challenge`），在策略规则**之前**判定，所以对持 pass cookie 的访客同样生效；但真正在线上拦截仍受服务本身的 `mode` 和 `enforce_ratio` 门控——策略处于 `shadow` 时封禁只记日志不拦截（`ban` 命令的输出里也会明确打印这一行提示）。手动封禁时长默认 `30m`（最大 `720h`），最多同时保留 4096 条活跃记录。行为分和手动封禁在 `SIGHUP` 后保留、进程重启后清空。接口的访问控制就是这台机器上的文件权限：谁能在系统上打开这个 socket 文件，谁就能管理 blink，因此建议用 systemd 的 `RuntimeDirectory=blink` 和 `Group=` 把目录属组收窄到运维账户。
+使用与边界说明：手动封禁产生 `admin-ban` 裁决（支持 `deny` 或 `challenge`），在策略规则**之前**判定，所以对持 pass cookie 的访客同样生效；但真正在线上拦截仍受服务本身的 `mode` 和 `enforce_ratio` 门控——策略处于 `shadow` 时封禁只记日志不拦截（`ban` 命令的输出里也会明确打印这一行提示）。手动封禁时长默认 `30m`（最大 `720h`），最多同时保留 4096 条活跃记录。行为分和手动封禁在 `SIGHUP` 后保留、进程重启后清空。多条封禁重叠时按**最长前缀优先**处置（`198.51.100.0/24` 里再单独封 `198.51.100.23/32`，这台机器就按 `/32` 的处置生效，删掉后又回到 `/24`），IPv4-mapped IPv6 目标短于 `/96` 会直接报错，不会存成一条永远匹配不上的封禁；同一个 `-admin-socket` 上已有 `blink serve` 在监听时，第二个进程会被拒绝启动，而不是把路径抢走。接口的访问控制就是这台机器上的文件权限：谁能在系统上打开这个 socket 文件，谁就能管理 blink，因此建议用 systemd 的 `RuntimeDirectory=blink` 和 `Group=` 把目录属组收窄到运维账户。
 
 ## WebAssembly 插件（Rust、C、TinyGo）
 

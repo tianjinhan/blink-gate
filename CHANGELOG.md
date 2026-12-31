@@ -3,6 +3,17 @@
 Notable changes to blink-gate are recorded here. Entries follow the release tags on GitHub. Tag-triggered releases read their notes from `docs/releases/<tag>.md` when that file exists, and fall back to GitHub-generated notes otherwise.
 
 
+## [0.10.3] - 2026-12-31
+
+### Fixed
+- **Overlapping manual bans no longer flip between `deny` and `challenge`.** `banTable.lookup` returned the first entry that matched while iterating a Go map, so with `10.0.0.0/16` challenged and `10.0.0.7` denied the same client was denied on ~15% of requests and challenged on the rest, unreproducibly. Lookup now scans for the **most specific** (longest-prefix) match and breaks equal-length ties on the canonical key, so a narrow ban deterministically overrides a wide one and removing it falls back to the wide ban. Covered by `TestManualBanOverlapPrefersMostSpecific` (300 consecutive decisions), `TestManualBanListLookupAgree` and documented in `docs/policy-schema.md` §2.9.
+- **IPv4-mapped IPv6 ban targets shorter than `/96` are rejected instead of silently stored as a no-op.** `ParseBanTarget("::ffff:0:0/64")` computed `PrefixFrom(addr.Unmap(), 64-96)` and returned a zero-value `invalid Prefix` with a **nil** error, so `POST /v1/ban` and `blink admin ban` reported success while the entry (`target: "invalid Prefix"`) matched no address at all. Such targets now fail with `an IPv4-mapped IPv6 prefix must be /96 or longer`, and a defensive `IsValid` check guards the return. Covered by `TestParseBanTargetMappedPrefixBits` and `TestAddManualBanRejectsUnusableMappedPrefix`.
+- **A second `blink serve` no longer steals a live admin socket, and shutdown no longer deletes another process's socket file.** `ListenUnix` unlinked any existing socket file before binding (treating a *live* listener as stale), and `cleanup` unconditionally removed whatever was at the path. Because `net.UnixListener.Close` also unlinks by default, the first process to exit deleted the second one's socket even without `cleanup`. Now: the socket path is probed with a 500 ms dial and a live (or timing-out) listener refuses the bind with `already served by another process`; unlink-on-close is disabled and unlink happens only after re-probing finds nobody listening, so a socket rebound by another process survives. Covered by `TestListenUnixRefusesLiveSocketAndLeavesForeignSocketAlone`; the stale-socket takeover path (killed process) is unchanged.
+- Manual-ban TTL handling, expiry pruning and the sorted `GET /v1/bans` listing are unchanged by the above; `TestManualBanListLookupAgree` pins the remaining-TTL recomputation on lookup.
+
+`v0.10.3` is a bug-fix release: no policy field, schema, flag, endpoint or chart value changed, and existing policies compile to the same hash and the same verdicts.
+
+
 ## [0.10.2] - 2026-12-31
 
 ### Added
@@ -204,6 +215,7 @@ Notable changes to blink-gate are recorded here. Entries follow the release tags
 - `/check` and `/healthz` HTTP endpoints designed for nginx `auth_request`, returning `200`/`401`/`403` in enforce mode.
 - JSONL decision log and single static Go binary with no runtime dependencies.
 
+[0.10.3]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.10.3
 [0.10.2]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.10.2
 [0.10.1]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.10.1
 [0.10.0]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.10.0
