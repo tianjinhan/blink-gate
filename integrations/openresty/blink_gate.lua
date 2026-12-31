@@ -61,7 +61,8 @@ function M.access(opts)
     -- Subrequest headers are configured on the internal location. Expose the
     -- original method and full URI (with query string) to nginx variables so
     -- the location can pass them as X-Original-Method / X-Original-URI.
-    ngx.var.blink_original_method = ngx.req.get_method()
+    local orig_method = ngx.req.get_method()
+    ngx.var.blink_original_method = orig_method
     ngx.var.blink_original_uri = uri
 
     local res, err = ngx.location.capture(capture_location, {
@@ -69,6 +70,12 @@ function M.access(opts)
         body = nil,
         always_ignore_body = true,
         share_all_vars = false,
+        -- Pass via capture vars: with share_all_vars=false subrequest
+        -- variables are not inherited from ngx.var assignments above.
+        vars = {
+            blink_original_method = orig_method,
+            blink_original_uri = uri,
+        },
     })
 
     if not res then
