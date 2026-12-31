@@ -25,6 +25,12 @@ rules:
       css_load: true | false           # CSS-probe cookie seen, requires -css-probe (§4)
       verified: [<provider>, ...]      # official ranges, reverse DNS or "challenge", see §4
 
+plugins:                     # optional WebAssembly plugins (§2.6)
+  - name: <plugin name>
+    wasm: <relative path to .wasm>
+    config: <optional string passed to plugin>
+    on_error: skip            # skip | allow | challenge | deny
+
   # Instead of an inline rule, pull in a built-in or local fragment (§2.3):
   - import: builtin:keep-internet-working
 ```
@@ -40,6 +46,7 @@ rules:
 | `rules` | no | list | `[]` | Inline rules and/or `- import:` entries (§3, §2.3) |
 | `thresholds` | no | mapping `{challenge: <int>, deny: <int>}` | unset | Enables score mode with `weight` rules (§2.4) |
 | `limits` | no | mapping | unset | Bounded per-client request rate limit (§2.5) |
+| `plugins` | no | list | `[]` | Declares WebAssembly plugin modules referenced by rule `plugin` (§2.6) |
 
 The defaults are deliberately cautious: leaving `mode` out gives you `shadow` (nothing is blocked), leaving `default` out gives you `challenge` (unknown requests are not let through). A half-written file under-blocks rather than over-blocks.
 
@@ -158,6 +165,24 @@ Semantics and guardrails:
 - **Clock safety:** negative elapsed time (clock step backwards) is clamped to zero; `SIGHUP` rebuilds limiter state atomically with the rest of the policy.
 - **Offline replay:** `blink replay` simulates the limiter using each log line's `ts` timestamp (and says so in `notes:`). `blink check` does not simulate limiter state.
 
+### 2.6 `plugins` — WebAssembly plugins (ABI v1)
+
+`plugins` lets rules delegate custom logic to a sandboxed WebAssembly module written in C, Rust or TinyGo and executed in-process by wazero.
+
+Each entry under `plugins:` supports:
+
+- `name` (required, unique): `1–64` characters of letters, digits, `_` or `-`, starting with a letter or digit.
+- `wasm` (required): relative `.wasm` path inside the policy directory. Lexical `..` checks and `filepath.EvalSymlinks` containment checks prevent escapes and symlinks pointing outside. Files must be regular files of 1 B to 16 MiB.
+- `config` (optional): string passed verbatim to the plugin as its `config` input field.
+- `on_error` (optional): `skip` (default), `allow`, `challenge` or `deny` — fallback verdict when the plugin times out, traps or returns an invalid token.
+- `timeout_ms` (optional): wall-clock timeout per call in milliseconds, `1..1000`; default `100`.
+
+Only rules with `plugin: <declared-name>` may reference declared plugins; referencing an undeclared name fails compilation. Rules packs from `-packs-dir` may reference main-file plugins by name, but pack fragments themselves cannot declare `plugins`. Local `.wasm` paths require loading policy from disk (`Load`), so `Parse` (in-memory) refuses `plugins:`.
+
+Plugin verdict tokens: `match` uses the rule's `action` (or `weight` in score mode); `skip` leaves the request to subsequent rules; `allow`/`challenge`/`deny` return that verdict directly on rules without `weight`. Plugin binary SHA-256 digests are mixed into the policy hash when `plugins:` is present; policies without `plugins:` keep their exact previous hash.
+
+Full ABI specification, input encoding, SDKs and examples: [wasm-plugins.md](wasm-plugins.md).
+
 ## 3. Rules
 
 | Field | Required | Notes |
@@ -165,9 +190,10 @@ Semantics and guardrails:
 | `name` | yes | Unique. It appears as `rule` in the log, so make it describe the visitor group: `ai-training-crawlers` beats `rule1` |
 | `action` | yes, unless `weight` or `import` is set | `allow` / `challenge` / `deny`. Mutually exclusive with `weight` |
 | `note` | no | One line, copied into the log |
-| `match` | yes (for non-import rules) | At least one condition; an empty rule is rejected, since it would swallow all traffic |
+| `match` | yes unless `plugin` is set | At least one condition when `plugin` is not set; an empty rule with no plugin is rejected, since it would swallow all traffic |
 | `weight` | no | Integer score delta (positive or negative); requires top-level `thresholds` (§2.4) |
 | `import` | no | `builtin:<name>` or a relative fragment path; must be the only key on the entry (§2.3) |
+| `plugin` | no | Name of a plugin declared under top-level `plugins:`. Runs after non-plugin `match` conditions pass; without `match:` it runs on every request reaching the rule |
 
 ### Matching semantics
 

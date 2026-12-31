@@ -1,0 +1,17 @@
+[package]
+name = "rust-browser-check"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+blink-gate-sdk = { path = "../../../sdks/rust" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = "symbols"
+codegen-units = 1
+panic = "abort"
+
+[lib]
+crate-type = ["cdylib"]

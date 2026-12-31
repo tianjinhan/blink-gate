@@ -26,7 +26,7 @@ visitor → nginx → /check → 200 allow | 401 challenge | 403 deny
            403: refused here, the page is never read
 ```
 
-The service is a single static binary (about 7.4 MB stripped) with no runtime dependency and no database. Measured on an Apple Silicon MacBook Air (darwin/arm64, Go 1.22.12) against an 8-rule policy that mixes verified crawlers, AI-bot rules, host rules and a challenge default: `Policy.Decide` takes about 2.7 µs per call on one goroutine (~0.51 µs amortized per call across parallel goroutines, 0 allocs/op), and the `/check` HTTP handler takes about 1.5 µs per request in-process. Idle RSS measured about 10 MB. Run `make bench` to reproduce the numbers on your own hardware; nginx's loopback round trip adds to the figures above.
+The service is a single static binary (about 13 MB stripped) with no runtime dependency and no database. Measured on an Apple Silicon MacBook Air (darwin/arm64, Go 1.22.12) against an 8-rule policy that mixes verified crawlers, AI-bot rules, host rules and a challenge default: `Policy.Decide` takes about 2.7 µs per call on one goroutine (~0.51 µs amortized per call across parallel goroutines, 0 allocs/op), and the `/check` HTTP handler takes about 1.5 µs per request in-process. Idle RSS measured about 10 MB. Run `make bench` to reproduce the numbers on your own hardware; nginx's loopback round trip adds to the figures above.
 
 In `shadow` mode all three verdicts are returned as `200`, so nothing is blocked; the real decision is carried in the response headers and the log. That is the mode to start in.
 
@@ -494,7 +494,7 @@ checks
 
 ## Test a policy change on recorded logs
 
-Replay notes and limits on newer fields: entries logged by v0.6.0+ carry `http_method` and `css_load`, so `match.method` and `match.css_load` replay accurately; pass-cookie log lines with `method` `pow`/`quiz`/`metarefresh` restore `verified: [challenge]`. `blink replay` uses each line's `ts` timestamp (`DecideAt`) to simulate `limits` buckets, and states in its `notes:` section that header/query values and pre-v0.6.0 `http_method` are absent (so `headers`/`query` conditions never match during replay, and older log lines never match `method` rules).
+Replay notes and limits on newer fields: entries logged by v0.6.0+ carry `http_method` and `css_load`, so `match.method` and `match.css_load` replay accurately; pass-cookie log lines with `method` `pow`/`quiz`/`metarefresh` restore `verified: [challenge]`. `blink replay` uses each line's `ts` timestamp (`DecideAt`) to simulate `limits` buckets, and states in its `notes:` section that header/query values and pre-v0.6.0 `http_method` are absent (so `headers`/`query` conditions never match during replay (plugins reading `header:`/`query:` see empty values for the same reason), and older log lines never match `method` rules).
 
 `blink check` answers for one request; `blink replay` runs a candidate policy over your existing decision log and compares what visitors' requests actually hit then with what the candidate policy would decide on them now:
 
@@ -538,6 +538,27 @@ blink_policy_mode{mode="enforce"} 1
 
 Before enforcing anything, one last check that the challenge endpoint is real: a `401` that lands on a 404 is a wall with a hole in it. The reference page is there to be that endpoint, and [the section above](#a-challenge-page-that-ends-the-loop) is what it costs.
 
+## WebAssembly plugins (Rust, C, TinyGo)
+
+When regex rules are not expressive enough, compile a plugin to `.wasm` in Rust, C or TinyGo and attach it to a rule. Plugins run in-process on an embedded wazero runtime (pure Go, no cgo — the static binary and distroless image stay self-contained).
+
+```yaml
+plugins:
+  - name: webhook-guard
+    wasm: plugins/tinygo_webhook_guard.wasm
+    config: my-shared-secret
+    on_error: skip            # fallback on timeout or trap: skip (default) / allow / challenge / deny
+rules:
+  - name: webhook-guard
+    plugin: webhook-guard
+    match: { path: ["^/webhook/"] }   # optional: omit match to run on every request reaching the rule
+    action: challenge
+```
+
+Each plugin returns `skip`, `match` (use the rule's `action` or `weight`), or a direct `allow`/`challenge`/`deny` verdict. Modules are compiled once, every call runs on a fresh isolated instance with a 16 MiB memory ceiling and a timeout budget, and `SIGHUP` hot-reload refuses broken plugins without interrupting the running policy. Policies without `plugins:` keep their exact policy hash.
+
+SDKs and example plugins for C (`sdks/c`), Rust (`sdks/rust`) and TinyGo (`sdks/tinygo`) live under `examples/plugins/`; build them with `bash scripts/build-wasm-plugins.sh`. Full ABI and usage reference: [docs/wasm-plugins.md](docs/wasm-plugins.md).
+
 ## Limits
 
 - Challenge serving is optional, and off by default. Without `-challenge`, `401` goes to whatever endpoint you already run (the reference page in `examples/forward-auth/` works as-is). With `-challenge`, the gate serves `/challenge` itself on the same listener; you still point `error_page 401` there in your proxy config.
@@ -556,6 +577,7 @@ Before enforcing anything, one last check that the challenge endpoint is real: a
 - `v0.4` — built-in challenge page (`-challenge`) with PoW, no-JS question fallback, key rotation, two themes and cookie binding; `match.host`; benchmark suite and measured README figures; tag-triggered GitHub Releases; `report` challenge funnel and `-explain`; range-table hot reload (`-verifiers-poll`) and staleness warnings
 - `v0.5` — composable rule packs (`-packs-dir`), `blink replay` policy replay against logs, `blink check -validate` compile-only mode, Docker Compose / Kubernetes sidecar / HAProxy Lua examples (`examples/rule-packs/`, `examples/docker/`, `examples/k8s/`, `examples/haproxy/`), and `blink_decision_duration_seconds` as a histogram with fixed buckets
 - `v0.6` — official multi-arch GHCR images with cosign signatures and SBOMs, Helm chart (`charts/blink-gate`) and `verifiers -update`; `match.asn` with `-geoip-asn`; `match.method` / `headers` / `query` / `css_load`; `import:` built-in packs (`blink builtins`) and safe local fragments; `thresholds`/`weight` scoring and bounded `limits` leaky-bucket rate limiting; `metarefresh` no-JS auto-redirect challenge and optional `-css-probe`; OpenResty Lua connector (`integrations/openresty/blink_gate.lua`); Playwright real-browser E2E including no-JS `metarefresh` and method/query/header cases *(current release)*
+- *Unreleased* — WebAssembly plugins (ABI v1, wazero): `plugins:` + rule `plugin:` matching with per-plugin `config`, `timeout_ms` and `on_error`, C / Rust / TinyGo SDKs and examples (`sdks/`, `examples/plugins/`), verified in CI from source builds
 - `wink-sakura` — a theme pack for the challenge page: a few CSS variables and three images, applied over an existing challenge rather than replacing it
 
 ## Development

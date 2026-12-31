@@ -136,7 +136,7 @@ func LoadWithPacks(path, packsDir string, set *verify.Set) (*Policy, error) {
 	if err != nil {
 		return nil, fmt.Errorf("merging packs: %w", err)
 	}
-	p, err := compileFile(base, mergedData, set)
+	p, err := compileFile(base, mergedData, set, rootDir, true)
 	if err != nil {
 		return nil, fmt.Errorf("%s + packs %s: %w", path, packsDir, err)
 	}

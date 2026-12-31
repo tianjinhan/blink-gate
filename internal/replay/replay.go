@@ -320,6 +320,9 @@ func replayNotes(p *policy.Policy, s *Summary) []string {
 	if p.Mode != policy.ModeEnforce {
 		notes = append(notes, fmt.Sprintf("candidate policy mode is %s: the candidate verdicts above are computed actions, not enforced responses", p.Mode))
 	}
+	if p.UsesPlugins() {
+		notes = append(notes, "policy uses WebAssembly plugins: plugins run live during replay, but logic reading header: or query: input fields sees empty values because decision logs omit raw header and query values")
+	}
 	notes = append(notes, "requests logged with a pass cookie (method pow/quiz/metarefresh) are replayed with verified: [challenge] satisfied; css_load is replayed from the logged css_load flag; enforcement ratios are not simulated")
 	return notes
 }

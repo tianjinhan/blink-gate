@@ -18,7 +18,7 @@ nginx 通过 `auth_request` 把每个页面请求发给 `GET /check`，带上访
 访客 → nginx → /check → 200 放行 | 401 去验证 | 403 拒绝
 ```
 
-单个静态二进制（strip 后约 7.4 MB），没有运行时依赖，也没有数据库。在 Apple Silicon MacBook Air（darwin/arm64，Go 1.22.12）上用一份 8 条规则的混合策略实测：单协程一次判定约 2.7 微秒（多协程并行摊销约 0.51 微秒/次，`0 allocs/op`），`/check` 完整 HTTP 处理函数在进程内平均约 1.5 微秒/次；空闲 RSS 实测约 10 MB。跑 `make bench` 可以在你自己的机器上复现；nginx 回环转发本身的往返耗时要另算在这之上。
+单个静态二进制（strip 后约 13 MB），没有运行时依赖，也没有数据库。在 Apple Silicon MacBook Air（darwin/arm64，Go 1.22.12）上用一份 8 条规则的混合策略实测：单协程一次判定约 2.7 微秒（多协程并行摊销约 0.51 微秒/次，`0 allocs/op`），`/check` 完整 HTTP 处理函数在进程内平均约 1.5 微秒/次；空闲 RSS 实测约 10 MB。跑 `make bench` 可以在你自己的机器上复现；nginx 回环转发本身的往返耗时要另算在这之上。
 
 `shadow` 模式下三种结论都返回 200，什么都不拦，真实判定放在响应头和日志里。新部署都从这个模式开始。
 
@@ -519,6 +519,27 @@ blink_policy_mode{mode="enforce"} 1
 
 开闸前还有最后一件事：确认那个验证入口是真的。401 落到 404 上，就是一道带洞的墙。示例页就是拿来当那个入口的，代价写在上面「一份把圈走完的验证页」那一节里。
 
+## WebAssembly 插件（Rust、C、TinyGo）
+
+正则规则不够表达时，可以用 C、Rust 或 TinyGo 写自定义判定逻辑，编译成 `.wasm` 挂到规则上。插件由内置的纯 Go wazero 运行时直接在进程内执行，不引入 cgo，单文件静态二进制和 distroless 镜像照旧自包含。
+
+```yaml
+plugins:
+  - name: webhook-guard
+    wasm: plugins/tinygo_webhook_guard.wasm
+    config: my-shared-secret
+    on_error: skip            # 超时或异常时的回退：skip（默认）/ allow / challenge / deny
+rules:
+  - name: webhook-guard
+    plugin: webhook-guard
+    match: { path: ["^/webhook/"] }   # 可选：不写 match 就对走到这条规则的请求都调用插件
+    action: challenge
+```
+
+插件返回 `skip`（本条不匹配）、`match`（按规则自身的 `action` 或 `weight` 处理），或直接返回 `allow`/`challenge`/`deny`。模块只预编译一次，每次调用都在全新的独立实例上运行，单个实例内存上限 16 MiB，带超时兜底；`SIGHUP` 热重载遇到坏插件会拒绝切换并继续沿用旧策略。不配 `plugins:` 的策略，hash 与原来完全一致。
+
+三种语言的 SDK 与可编译示例分别见 `sdks/c`、`sdks/rust`、`sdks/tinygo` 和 `examples/plugins/`，一条 `bash scripts/build-wasm-plugins.sh` 全部编出。完整 ABI 与用法见 [docs/wasm-plugins.md](docs/wasm-plugins.md)。
+
 ## 限制
 
 - 内置验证页默认不开。不加 `-challenge` 时，401 仍然交给你原本在跑的验证入口（`examples/forward-auth/` 那份静态示例页照常可用）；加了 `-challenge`，gate 在同一个端口上顺便服务 `/challenge`，nginx 侧把 `error_page 401` 指过去就行。
@@ -537,6 +558,7 @@ blink_policy_mode{mode="enforce"} 1
 - `v0.4` — `-challenge` 内置挑战页（PoW、能真正提交的免 JS 问答兜底、多密钥轮换、`capybara` / `clean` 两套主题、默认按 `ip` 网段绑 cookie）；`match.host` 域名匹配；`make bench` 基准测试与 README 实测数据；推送 tag 自动发版并注入版本号；`report` 挑战漏斗与 `-explain`；范围表运行期热刷新（`-verifiers-poll`）与快照过期提醒
 - `v0.5` — 可叠加规则片段（`-packs-dir`）、拿历史日志预演策略的 `blink replay`、`blink check -validate` 纯校验模式、Docker Compose / K8s sidecar / HAProxy Lua 三套部署示例与 `examples/rule-packs/` 片段、延迟指标改为固定桶直方图
 - `v0.6` — 官方多架构 GHCR 镜像（cosign 签名 + SBOM）与 Helm Chart（`oci://ghcr.io/tianjinhan/charts/blink-gate`）；`match.asn` 配合 `-geoip-asn`；`blink verifiers -update` 原子刷新范围表；`match.method` / `headers` / `query` / `css_load`；`import:` 内置规则包（`blink builtins`）与本地安全引用；`thresholds`/`weight` 打分与有界 `limits` 漏桶限流；免 JS 自动跳转的 `metarefresh` 挑战与可选 `-css-probe`；OpenResty Lua 连接器（`integrations/openresty/blink_gate.lua`）；Playwright 真浏览器 E2E（含禁 JS 跳转与方法条件用例）（当前最新 tag）
+- *未发布* — WebAssembly 插件（ABI v1，wazero）：顶层 `plugins:` 声明与规则 `plugin:` 匹配，支持 `config`、`timeout_ms`、`on_error` 与二进制哈希入指纹；附带 C / Rust / TinyGo SDK 与示例（`sdks/`、`examples/plugins/`），CI 从源码重编验证
 - `wink-sakura` — 验证页的可换肤主题包：几个 CSS 变量加三张图，套在已有验证页上，而不是替换它
 
 ## 开发

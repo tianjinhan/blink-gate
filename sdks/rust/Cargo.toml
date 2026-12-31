@@ -1,0 +1,9 @@
+[package]
+name = "blink-gate-sdk"
+version = "0.1.0"
+edition = "2021"
+description = "Blink-gate WebAssembly plugin SDK for Rust (ABI v1)"
+license = "MIT"
+
+[lib]
+crate-type = ["rlib"]

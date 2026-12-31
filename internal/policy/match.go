@@ -78,22 +78,24 @@ func (p *Policy) decideRules(r Request) Verdict {
 
 	if !p.scoring {
 		for _, cr := range p.Rules {
-			if cr.matches(r, p.Verifiers(), p.rdns, p.asn, lowerHeaders) {
-				return Verdict{Action: cr.action, Rule: cr.name, Note: cr.note}
+			if act, note, ok := cr.evalRule(r, p, lowerHeaders); ok {
+				return Verdict{Action: act, Rule: cr.name, Note: note}
 			}
 		}
 		return Verdict{Action: p.Default, Rule: "default"}
 	}
 
 	for _, cr := range p.Rules {
-		if !cr.isWeight && cr.matches(r, p.Verifiers(), p.rdns, p.asn, lowerHeaders) {
-			return Verdict{Action: cr.action, Rule: cr.name, Note: cr.note}
+		if !cr.isWeight {
+			if act, note, ok := cr.evalRule(r, p, lowerHeaders); ok {
+				return Verdict{Action: act, Rule: cr.name, Note: note}
+			}
 		}
 	}
 	score := 0
 	var hit []string
 	for _, cr := range p.Rules {
-		if cr.isWeight && cr.matches(r, p.Verifiers(), p.rdns, p.asn, lowerHeaders) {
+		if cr.isWeight && cr.evalWeight(r, p, lowerHeaders) {
 			score += cr.weight
 			if len(hit) < 5 {
 				hit = append(hit, fmt.Sprintf("%s(%+d)", cr.name, cr.weight))
@@ -108,6 +110,66 @@ func (p *Policy) decideRules(r Request) Verdict {
 		return Verdict{Action: ActionChallenge, Rule: "score-challenge", Note: scoreNote("challenge", score, hit), Score: score, Scored: true}
 	}
 	return Verdict{Action: p.Default, Rule: "score-default", Note: scoreNote(string(p.Default), score, hit), Score: score, Scored: true}
+}
+
+// evalRule evaluates a non-weight rule. For plugin rules the plugin's return
+// string can either match via the rule's action ("match") or supply its own
+// allow/challenge/deny verdict.
+func (cr *compiledRule) evalRule(r Request, p *Policy, lowerHeaders map[string][]string) (Action, string, bool) {
+	if !cr.matchesBase(r, p.Verifiers(), p.rdns, p.asn, lowerHeaders) {
+		return "", "", false
+	}
+	if cr.plugin == "" {
+		return cr.action, cr.note, true
+	}
+	if p.plugins == nil {
+		return "", "", false
+	}
+	verdict, err := p.plugins.EvaluatePlugin(cr.plugin, r, p.pluginCfg[cr.plugin])
+	switch verdict {
+	case wasmMatch:
+		note := cr.note
+		if err != nil {
+			note = pluginNote(cr, err)
+		}
+		return cr.action, note, true
+	case string(ActionAllow), string(ActionChallenge), string(ActionDeny):
+		note := cr.note
+		if err != nil {
+			note = pluginNote(cr, err)
+		}
+		return Action(verdict), note, true
+	default:
+		return "", "", false
+	}
+}
+
+func (cr *compiledRule) evalWeight(r Request, p *Policy, lowerHeaders map[string][]string) bool {
+	if !cr.matchesBase(r, p.Verifiers(), p.rdns, p.asn, lowerHeaders) {
+		return false
+	}
+	if cr.plugin == "" {
+		return true
+	}
+	if p.plugins == nil {
+		return false
+	}
+	verdict, _ := p.plugins.EvaluatePlugin(cr.plugin, r, p.pluginCfg[cr.plugin])
+	return verdict == wasmMatch
+}
+
+const wasmMatch = "match"
+
+func pluginNote(cr *compiledRule, err error) string {
+	base := cr.note
+	if base == "" {
+		base = "plugin " + cr.plugin
+	}
+	msg := strings.Join(strings.Fields(err.Error()), " ")
+	if len(msg) > 120 {
+		msg = msg[:120]
+	}
+	return base + " (fallback: " + msg + ")"
 }
 
 func scoreNote(thresholdLabel string, score int, hit []string) string {
@@ -129,7 +191,7 @@ func lowerHeaderMap(h map[string][]string) map[string][]string {
 	return out
 }
 
-func (cr *compiledRule) matches(r Request, v *verify.Set, d RDNSVerifier, a ASNLookup, lowerHeaders map[string][]string) bool {
+func (cr *compiledRule) matchesBase(r Request, v *verify.Set, d RDNSVerifier, a ASNLookup, lowerHeaders map[string][]string) bool {
 	if len(cr.ips) > 0 {
 		if !r.IP.IsValid() || !prefixMatches(cr.ips, r.IP) {
 			return false

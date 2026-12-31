@@ -1,0 +1,30 @@
+version: 1
+default: allow
+mode: shadow
+# Put the three built .wasm files in a plugins/ directory next to this file.
+plugins:
+  - name: query-guard
+    wasm: plugins/c_query_guard.wasm
+    on_error: skip
+    timeout_ms: 100
+  - name: webhook-guard
+    wasm: plugins/tinygo_webhook_guard.wasm
+    config: demo-secret
+    on_error: skip
+  - name: browser-check
+    wasm: plugins/rust_browser_check.wasm
+    config: strict
+    on_error: skip
+
+rules:
+  - name: webhook-guard
+    plugin: webhook-guard
+    match:
+      path: ["^/webhook/"]
+    action: challenge
+  - name: query-guard
+    plugin: query-guard
+    action: deny
+  - name: browser-check
+    plugin: browser-check
+    action: challenge

@@ -57,13 +57,14 @@ func (m Mode) Valid() bool { return m == ModeShadow || m == ModeEnforce }
 
 // File is the raw shape of policy.yaml, used only while parsing.
 type File struct {
-	Version      int         `yaml:"version"`
-	Default      Action      `yaml:"default"`
-	Mode         Mode        `yaml:"mode"`
-	EnforceRatio *float64    `yaml:"enforce_ratio"`
-	Thresholds   *Thresholds `yaml:"thresholds"`
-	Limits       *Limits     `yaml:"limits"`
-	Rules        []Rule      `yaml:"rules"`
+	Version      int          `yaml:"version"`
+	Default      Action       `yaml:"default"`
+	Mode         Mode         `yaml:"mode"`
+	EnforceRatio *float64     `yaml:"enforce_ratio"`
+	Thresholds   *Thresholds  `yaml:"thresholds"`
+	Limits       *Limits      `yaml:"limits"`
+	Plugins      []PluginSpec `yaml:"plugins,omitempty"`
+	Rules        []Rule       `yaml:"rules"`
 }
 
 type Thresholds struct {
@@ -76,6 +77,7 @@ type Rule struct {
 	Action Action `yaml:"action"`
 	Weight *int   `yaml:"weight,omitempty"`
 	Import string `yaml:"import,omitempty"`
+	Plugin string `yaml:"plugin,omitempty"`
 	Note   string `yaml:"note,omitempty"`
 	Match  Match  `yaml:"match,omitempty"`
 }
@@ -126,6 +128,7 @@ type compiledRule struct {
 	ips      []netip.Prefix
 	asns     []int
 	verified []string
+	plugin   string
 }
 
 type ASNLookup interface {
@@ -141,6 +144,9 @@ type Policy struct {
 	scoring      bool
 	hasHeaderMap bool
 	hasLimits    bool
+	plugins      PluginEvaluator
+	pluginCfg    map[string]string
+	pluginSpecs  []PluginSpec
 
 	Version      int
 	Default      Action
@@ -369,7 +375,7 @@ func parseFileData(data []byte, originLabel, originDir, rootDir string, allowLoc
 		}
 		hashBytes = hb
 	}
-	p, err := compileFile(f, hashBytes, verifiers)
+	p, err := compileFile(f, hashBytes, verifiers, rootDir, allowLocal)
 	if err != nil {
 		return nil, err
 	}
@@ -402,13 +408,29 @@ func hasImportRule(rules []Rule) bool {
 	return false
 }
 
-func compileFile(f File, hashBytes []byte, verifiers *verify.Set) (*Policy, error) {
+func compileFile(f File, hashBytes []byte, verifiers *verify.Set, rootDir string, allowLocal bool) (*Policy, error) {
 	if f.Version != 1 {
 		return nil, fmt.Errorf("version must be 1, got %d", f.Version)
 	}
-	sum := sha256.Sum256(hashBytes)
+	resolvedPlugins, pluginHash, err := resolvePlugins(f.Plugins, rootDir, allowLocal)
+	if err != nil {
+		return nil, err
+	}
+	pluginCfg := make(map[string]string, len(resolvedPlugins))
+	pluginNames := make(map[string]bool, len(resolvedPlugins))
+	for _, ps := range resolvedPlugins {
+		pluginCfg[ps.Name] = ps.Config
+		pluginNames[ps.Name] = true
+	}
+	hashInput := hashBytes
+	if len(pluginHash) > 0 {
+		hashInput = append(append([]byte(nil), hashBytes...), pluginHash...)
+	}
+	sum := sha256.Sum256(hashInput)
 	p := &Policy{Version: f.Version, Rules: make([]*compiledRule, 0, len(f.Rules)), hash: hex.EncodeToString(sum[:])}
 	p.verifiers.Store(verifiers)
+	p.pluginCfg = pluginCfg
+	p.pluginSpecs = resolvedPlugins
 
 	switch {
 	case f.Default == "":
@@ -496,9 +518,14 @@ func compileFile(f File, hashBytes []byte, verifiers *verify.Set) (*Policy, erro
 			cr.action = r.Action
 		}
 
-		if matchIsEmpty(r.Match) {
+		rp := strings.TrimSpace(r.Plugin)
+		if rp != "" && !pluginNames[rp] {
+			return nil, fmt.Errorf("rule %q references plugin %q which is not declared in the top-level plugins list", r.Name, rp)
+		}
+		if matchIsEmpty(r.Match) && rp == "" {
 			return nil, fmt.Errorf("rule %q has no match condition, so it would catch every request", r.Name)
 		}
+		cr.plugin = rp
 		if err := cr.compileMatch(r.Name, r.Match); err != nil {
 			return nil, err
 		}

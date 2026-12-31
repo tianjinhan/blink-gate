@@ -39,6 +39,7 @@ import (
 	"github.com/tianjinhan/blink-gate/internal/server"
 	"github.com/tianjinhan/blink-gate/internal/verify"
 	"github.com/tianjinhan/blink-gate/internal/verify/fetcher"
+	"github.com/tianjinhan/blink-gate/internal/wasm"
 )
 
 // version is injected at build time: -ldflags "-X main.version=v0.1.0"
@@ -183,6 +184,7 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	defer p.ClosePlugins(context.Background())
 	if *packsDir != "" {
 		log.Printf("policy packs: merging rule files from %s after the rules in %s (SIGHUP reloads both)", *packsDir, *policyPath)
 	}
@@ -347,6 +349,13 @@ func logPolicy(p *policy.Policy, path string) {
 	if p.UsesASN() && p.ASN() == nil {
 		log.Printf("policy warning: policy uses match.asn but no -geoip-asn database is loaded; rules with asn conditions will not match")
 	}
+	if p.UsesPlugins() {
+		parts := make([]string, 0, len(p.PluginSpecs()))
+		for _, ps := range p.PluginSpecs() {
+			parts = append(parts, fmt.Sprintf("%s(on_error=%s,timeout=%dms)", ps.Name, ps.OnError, ps.TimeoutMS))
+		}
+		log.Printf("WASM plugins loaded: %d (%s)", len(parts), strings.Join(parts, ", "))
+	}
 	if p.ImportsResolved() > 0 || p.HasLimits() || p.ScoringEnabled() || p.UsesCSSLoad() {
 		log.Printf("policy features: imports=%d limits=%t thresholds=%t css_load=%t", p.ImportsResolved(), p.HasLimits(), p.ScoringEnabled(), p.UsesCSSLoad())
 	}
@@ -397,7 +406,11 @@ func reloadOnSignal(ctx context.Context, path, packsDir, geoipASNPath string, vr
 				log.Printf("reload refused, the policy in force is unchanged: %v", err)
 				continue
 			}
+			prev := store.Get()
 			store.Set(next)
+			if prev != nil {
+				time.AfterFunc(30*time.Second, func() { _ = prev.ClosePlugins(context.Background()) })
+			}
 			reg.ReloadOK()
 			reg.SetPolicy(len(next.Rules), string(next.Mode))
 			logPolicy(next, path)
@@ -454,6 +467,20 @@ func loadPolicy(path, packsDir string, set *verify.Set, rdCache *rdns.Cache, asn
 	}
 	if asnLookup != nil {
 		p.UseASN(asnLookup)
+	}
+	if p.UsesPlugins() {
+		specs := make([]wasm.Spec, 0, len(p.PluginSpecs()))
+		for _, ps := range p.PluginSpecs() {
+			specs = append(specs, wasm.Spec{
+				Name: ps.Name, Path: ps.Path, OnError: ps.OnError,
+				Timeout: time.Duration(ps.TimeoutMS) * time.Millisecond,
+			})
+		}
+		eng, err := wasm.New(context.Background(), specs)
+		if err != nil {
+			return nil, fmt.Errorf("loading WASM plugins: %w", err)
+		}
+		p.UsePluginEvaluator(eng)
 	}
 	return p, nil
 }
@@ -598,6 +625,7 @@ func cmdCheck(args []string) error {
 	if err != nil {
 		return err
 	}
+	defer p.ClosePlugins(context.Background())
 	for _, w := range p.Warnings() {
 		fmt.Fprintf(os.Stderr, "policy warning: %s\n", w)
 	}
@@ -732,6 +760,7 @@ func cmdReplay(args []string) error {
 	if err != nil {
 		return err
 	}
+	defer p.ClosePlugins(context.Background())
 	for _, w := range p.Warnings() {
 		fmt.Fprintf(os.Stderr, "policy warning: %s\n", w)
 	}

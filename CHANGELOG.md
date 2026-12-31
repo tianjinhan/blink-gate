@@ -2,6 +2,15 @@
 
 Notable changes to blink-gate are recorded here. Entries follow the release tags on GitHub. Tag-triggered releases read their notes from `docs/releases/<tag>.md` when that file exists, and fall back to GitHub-generated notes otherwise.
 
+## [Unreleased]
+
+### Changed
+- Minimum Go version to build blink-gate from source is now `go 1.25.0` (required by `wazero v1.12.0`); CI and container builds already use Go 1.26. Policies without `plugins:` are unaffected at runtime apart from binary size.
+
+### Added
+- WebAssembly plugins (ABI v1): top-level `plugins:` declarations (`name`, relative `wasm` path confined to the policy directory, `config`, `on_error`, `timeout_ms`) and per-rule `plugin:` matching. Plugins run in-process via wazero (pure Go, `CGO_ENABLED=0` compatible, WASI preview1 available) on precompiled modules with a fresh instance per evaluation, a 16 MiB linear-memory cap and wall-clock timeouts that close only the offending instance. Plugin tokens: `match` (rule action / weight), `skip`, or direct `allow`/`challenge`/`deny` (non-weight rules). Invalid modules or wrong `blink_abi_version` fail load/reload cleanly; runtime errors use `on_error`. Policy hashes include plugin binary SHA-256 digests when `plugins:` is present and remain unchanged for policies without plugins. Loaded in `serve` (SIGHUP-safe with 30s old-engine grace retirement), `check` and `replay` (`replay` notes that header/query values are absent offline).
+- `internal/wasm` engine and deterministic newline `key=value` input encoding (percent-escaped `%`, LF, CR), plus `sdks/c` (header-only C SDK), `sdks/rust` (`blink-gate-sdk` crate with `blink_plugin!` macro) and `sdks/tinygo` (`blink.Handle` SDK with `go.mod`). Three example plugins under `examples/plugins/` (C query guard, Rust browser header check, TinyGo webhook token guard), `scripts/build-wasm-plugins.sh`, `docs/wasm-plugins.md`, and `.github/workflows/wasm.yml` which rebuilds all plugins from source and runs the Go conformance suite against the fresh binaries.
+
 ## [0.6.0] - 2026-12-31
 
 ### Added

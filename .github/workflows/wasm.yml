@@ -1,0 +1,62 @@
+name: WASM plugins
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'internal/wasm/**'
+      - 'internal/policy/**'
+      - 'cmd/blink/**'
+      - 'sdks/**'
+      - 'examples/plugins/**'
+      - 'scripts/build-wasm-plugins.sh'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/wasm.yml'
+  pull_request:
+    paths:
+      - 'internal/wasm/**'
+      - 'internal/policy/**'
+      - 'cmd/blink/**'
+      - 'sdks/**'
+      - 'examples/plugins/**'
+      - 'scripts/build-wasm-plugins.sh'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/wasm.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test-plugins:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+
+      - name: install Rust wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: install TinyGo 0.45.0
+        run: |
+          curl -fsSL https://github.com/tinygo-org/tinygo/releases/download/v0.45.0/tinygo0.45.0.linux-amd64.tar.gz -o /tmp/tinygo.tar.gz
+          tar -C /tmp -xzf /tmp/tinygo.tar.gz
+          echo /tmp/tinygo/bin >> "$GITHUB_PATH"
+
+      - name: install zig for C-to-wasm compilation
+        run: python3 -m pip install --user --break-system-packages ziglang==0.17.1
+
+      - name: build plugins from source and run conformance tests on fresh binaries
+        run: |
+          export PATH="$HOME/.local/bin:$(python3 -m site --user-base)/bin:$PATH"
+          export GOROOT="$(go env GOROOT)"
+          OUT_DIR="${RUNNER_TEMP:-/tmp}/wasm-built"
+          bash scripts/build-wasm-plugins.sh --out "$OUT_DIR"
+          BLINK_WASM_FIXTURE_DIR="$OUT_DIR" go test -count=1 ./internal/wasm ./internal/policy
+
+      - name: test host against committed fixtures (standard CI path)
+        run: go test ./internal/wasm ./internal/policy
