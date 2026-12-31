@@ -23,6 +23,16 @@ import (
 type Options struct {
 	// Top bounds how many rows the rule-transition table prints. Defaults to 10.
 	Top int
+	// LogFormat selects input format: "" or "blink-json" (decision log, default),
+	// "nginx-combined" (also "combined" / "nginx-main"), "nginx-json".
+	LogFormat string
+	// LogFormatString is an nginx log_format template with $variable names;
+	// when non-empty it overrides LogFormat.
+	LogFormatString string
+	// UseXFF takes the client IP from the first X-Forwarded-For entry instead of
+	// remote_addr when replaying access logs (only safe behind an edge that
+	// overwrites XFF).
+	UseXFF bool
 }
 
 // Transition is one (old verdict/rule -> new verdict/rule) pair and its count.
@@ -48,6 +58,11 @@ type Summary struct {
 	LoggedModes       map[string]int
 	MissingHTTPMethod int
 	BadTimestamps     int
+	// Access-log replay fields (populated when LogFormat is an access format).
+	Format           string
+	CandidateActions map[string]int
+	RestrictedRules  map[string]int
+	StatusMatrix     map[int]map[string]int
 }
 
 // Summarize reads JSONL from r and evaluates every /check decision against p.
@@ -173,6 +188,18 @@ func Run(w io.Writer, path string, opt Options, p *policy.Policy) error {
 		}
 		defer f.Close()
 		r = f
+	}
+	r, _, err := maybeGunzip(r)
+	if err != nil {
+		return fmt.Errorf("opening gzip stream: %w", err)
+	}
+	if _, isAccess := opt.AccessFormat(); isAccess {
+		s, err := SummarizeAccess(r, opt, p)
+		if err != nil {
+			return err
+		}
+		renderAccess(w, path, s, opt, p)
+		return nil
 	}
 	s, err := Summarize(r, opt, p)
 	if err != nil {

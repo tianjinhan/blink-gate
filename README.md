@@ -132,6 +132,18 @@ blink check -doctor -policy policy.yaml
 blink schema -out schema/policy-v1.schema.json
 ```
 
+Test policies offline with declarative YAML suites — each case asserts an action (and optionally the exact rule name), and the runner prints per-policy rule coverage (`--fail-on-uncovered` or `-fail-on-uncovered` makes uncovered rules fail CI):
+
+```bash
+# Run every *.test.yaml under tests/ (file paths or directories also accepted):
+blink test tests/
+
+# Machine-readable JSON summary for CI:
+blink test -json -fail-on-uncovered tests/
+```
+
+Test files set `policy:` (resolved relative to the test file), optional `packs_dir:`/`verifiers:`/`geoip_asn:`/`geoip_country:`, and `cases:` with `request:` (`ip`, `ua`, `path` with optional `?query`, `method`, `host`, `headers`, `query`, `pass: pow|quiz|metarefresh`, `country`, `asn`, `honeypot`, `css_load`) and `expect: { action: allow|challenge|deny, rule: optional-rule-name }`. `blink test` never queries DNS; WASM plugins are not executed. All 6 `builtins` packs and `examples/policy.min.yaml` ship tested suites under `tests/`, enforced by `go test ./...` on every commit.
+
 Policy schema v1 and its golden-hash compatibility contract are documented in [`docs/v1-compatibility.md`](docs/v1-compatibility.md); see [`docs/migration-to-v1.md`](docs/migration-to-v1.md) for upgrading to v0.10.0 and preparing for v1.0.0.
 
 How `-packs-dir` merges ([`examples/rule-packs/`](examples/rule-packs/) has ready-to-use fragments and a base policy in [`examples/packs-base.yaml`](examples/packs-base.yaml)):
@@ -533,6 +545,8 @@ checks
 
 `blink report -explain <ip>` prints a single address's chronological timeline — each decision and each challenge issue/pass/fail event on one row per event, ending with how many pass cookies it earned and how many attempts failed. That is usually the first question when someone says "the challenge keeps coming back": you can see in one second whether their IP changed /24 or their cookie never landed.
 
+To share or archive a report, `-format json` and `-format html` write machine-readable JSON or a **single self-contained HTML page** (inline CSS and class-based bars, strict `Content-Security-Policy` meta, no external scripts, fonts or trackers). `-out report.html` writes atomically with mode `0644` and never truncates an existing file when flags or the log fail. `-anonymize-ip` aggregates client and peer IPs into IPv4 `/24` and IPv6 `/64` prefixes (including `-explain` headers) before output, and `-refresh <seconds>` adds an auto-reload meta tag to HTML reports for shadow-mode live watching.
+
 `blink report -` reads standard input, so a log can also be piped over ssh. The checks are the part worth reading: they are the mistakes that look like working deployments — a deny rule that swallowed `robots.txt`, a proxy that is not actually in front, an empty User-Agent doing all the crawling.
 
 ## Test a policy change on recorded logs
@@ -555,6 +569,51 @@ What replay deliberately does not do:
 
 - **No DNS lookups.** Offline replay never queries reverse DNS, so `verified` conditions for reverse-DNS providers (`baiduspider`, `yandexbot`) are treated as not verified. Range-table providers use the compiled-in snapshot unless you pass `-verifiers <file>`.
 - **No enforcement-ratio simulation.** Candidate actions are policy decisions (`action`), not what a live proxy would return. If the candidate policy is in `shadow` mode, the report says so in its notes instead of hiding that fact.
+
+### Replaying nginx access logs (v0.10.1)
+
+`blink replay` also replays raw web-server access logs — before you have any `decisions.jsonl` at all — so you can evaluate a candidate policy against real traffic recorded by nginx:
+
+```bash
+# Stock nginx combined/main access log (plain text or .gz, or - for stdin):
+blink replay -policy candidate.yaml -log-format nginx-combined -log /var/log/nginx/access.log
+
+# Recommended: log structured JSON with blink's snippet, then replay it:
+blink logfmt   # prints log_format blink_json escape=json ... to paste inside nginx http{}
+blink replay -policy candidate.yaml -log-format nginx-json -log /var/log/nginx/blink-access.json
+
+# Custom nginx log_format template ($remote_addr, $request_uri, $http_user_agent, ...):
+blink replay -policy candidate.yaml -log-format-string '$remote_addr $request_method $request_uri "$http_user_agent"' -log access.log
+
+# Behind a proxy that logs proxy IP in remote_addr and real client in XFF (only if your edge overwrites XFF):
+blink replay -policy candidate.yaml -log-format nginx-combined -xff -log access.log
+```
+
+Access-log replay prints candidate verdict shares, a cross-table of nginx `$status` against candidate action (spot false challenges on genuine `200` pages), and top rules behind candidate challenge/deny. Unlike `decisions.jsonl` replay, the **query string from the URI participates in `match.query`**, and `http_*` variables in a custom format or `nginx-json` participate in `match.headers`. Malformed lines are counted as skipped and never abort the run; gzip is auto-detected from magic bytes. Limits: raw access logs do not record blink pass cookies, `css_load`, honeypot flags or blink's own verdicts, so those fields replay as false/absent, and reverse-DNS checks still never query DNS.
+
+### Doctor profiles, SARIF and stricter CI gates (v0.10.1)
+
+`blink check -doctor` adds four CI-friendly switches:
+
+- **`-doctor-profile <profile.yaml>`**: preset server flags under `deploy:` (explicit CLI flags always override profile values) plus `ignore:` rules for `WARN` codes. Every ignore entry **must** give `code` (no wildcards), a non-empty `reason` and an expiry date `until` (`YYYY-MM-DD`, inclusive that UTC day). Only `WARN` findings can be ignored — trying to ignore a `FAIL` code leaves the `FAIL` in place and adds a `doctor.ignore-blocked-fail` warning. Expired exemptions stop suppressing and add `doctor.ignore-expired`; applied exemptions are listed as an `INFO` finding (`doctor.ignore-applied`) so reports never silently hide context. Relative key/database paths inside `deploy:` resolve relative to the profile file.
+- **`-doctor-fail-on-warn`**: exits non-zero when any `WARN` remains after profile filtering (note: JSON `ok` still means `failures == 0`, so use `warnings` or this flag in scripts).
+- **`-doctor-sarif <file>`**: also writes findings as SARIF 2.1.0 JSON (`FAIL` → `error`, `WARN` → `warning`, `INFO` → `note`; atomic 0644 file) for code-scanning uploaders.
+- **`-listen <addr>` (with `-doctor`)**: checks the server `-listen` address and emits `metrics.exposed-listen` (`WARN`) when blink's listener binds `0.0.0.0`, `::` or a non-loopback IP, which exposes `/metrics` and `/check` off-host.
+
+Example profile:
+
+```yaml
+deploy:
+  challenge: true
+  proxy_upstream: "http://127.0.0.1:8080"
+  challenge_key_file: "./challenge.key"
+  trusted_proxies: "127.0.0.1/32"
+  listen: "127.0.0.1:9100"
+ignore:
+  - code: policy.partial-rollout
+    reason: "gradual rollout during first week"
+    until: "2027-01-07"
+```
 
 ## Turn it on gradually
 

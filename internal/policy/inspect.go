@@ -201,3 +201,24 @@ func (p *Policy) ThresholdsSummary() (configured bool, challenge, deny int) {
 	}
 	return true, p.thresholds.Challenge, p.thresholds.Deny
 }
+
+// MatchedRuleNames returns the names of non-plugin rules whose base conditions
+// match r, without applying verdict selection and without touching limit
+// buckets or running WASM plugins. It exists for offline policy test coverage
+// (`blink test`); plugin rules are attributed via the returned Verdict.Rule.
+func (p *Policy) MatchedRuleNames(r Request) []string {
+	if p == nil {
+		return nil
+	}
+	lower := lowerHeaderMap(r.Headers)
+	var out []string
+	for _, cr := range p.Rules {
+		if cr.plugin != "" {
+			continue
+		}
+		if cr.matchesBase(r, p.Verifiers(), p.rdns, p.asn, p.country, lower) {
+			out = append(out, cr.name)
+		}
+	}
+	return out
+}

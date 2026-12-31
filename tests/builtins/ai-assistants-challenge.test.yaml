@@ -1,0 +1,14 @@
+policy: ../policies/builtin-ai-assistants-challenge.yaml
+cases:
+  - name: ChatGPT-User on-demand fetcher is challenged
+    request: { ip: "198.51.100.20", ua: "Mozilla/5.0 (compatible; ChatGPT-User/1.0)", path: "/post/1" }
+    expect: { action: challenge, rule: bi-ai-assistants-challenge }
+  - name: Claude-User challenged
+    request: { ip: "198.51.100.21", ua: "Claude-User/1.0", path: "/post/2" }
+    expect: { action: challenge, rule: bi-ai-assistants-challenge }
+  - name: regular browser allowed
+    request: { ip: "198.51.100.22", ua: "Mozilla/5.0 Chrome/131.0 Safari/537.36", path: "/post/3" }
+    expect: { action: allow, rule: default }
+  - name: pack does not deny training-only token GPTBot
+    request: { ip: "198.51.100.23", ua: "Mozilla/5.0 GPTBot/1.2", path: "/" }
+    expect: { action: allow, rule: default }

@@ -1,0 +1,14 @@
+policy: ../policies/builtin-keep-internet-working.yaml
+cases:
+  - name: robots.txt allowed
+    request: { ip: "198.51.100.40", path: "/robots.txt", ua: "Mozilla/5.0" }
+    expect: { action: allow, rule: bi-robots-and-sitemaps }
+  - name: sitemap nested path allowed
+    request: { ip: "198.51.100.41", path: "/sitemap/posts.xml", ua: "Mozilla/5.0" }
+    expect: { action: allow, rule: bi-robots-and-sitemaps }
+  - name: .well-known allowed
+    request: { ip: "198.51.100.42", path: "/.well-known/security.txt" }
+    expect: { action: allow, rule: bi-well-known }
+  - name: ordinary page challenged by fallback
+    request: { ip: "198.51.100.43", path: "/article" }
+    expect: { action: challenge, rule: default }

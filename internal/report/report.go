@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"sort"
 	"strings"
@@ -30,6 +31,13 @@ type Options struct {
 	ExplainIP string
 	// ExplainLimit caps timeline rows (default 300, newest kept last).
 	ExplainLimit int
+	// Format selects the output rendering: "" or "text" (default), "json" or "html".
+	Format string
+	// AnonymizeIP masks client and peer addresses to /24 (IPv4) or /64 (IPv6)
+	// networks before aggregation and rendering.
+	AnonymizeIP bool
+	// RefreshSec adds a meta refresh tag to HTML reports when > 0.
+	RefreshSec int
 }
 
 type ruleStat struct {
@@ -98,6 +106,22 @@ func Run(w io.Writer, path string, opt Options) error {
 	if opt.ExplainLimit <= 0 {
 		opt.ExplainLimit = 300
 	}
+	format := strings.ToLower(strings.TrimSpace(opt.Format))
+	if format == "" {
+		format = "text"
+	}
+	switch format {
+	case "text", "json", "html":
+	default:
+		return fmt.Errorf("unsupported report format %q (want text, json or html)", opt.Format)
+	}
+	if opt.RefreshSec < 0 {
+		return fmt.Errorf("refresh interval must be >= 0 seconds, got %d", opt.RefreshSec)
+	}
+	if opt.RefreshSec > 0 && format != "html" {
+		return fmt.Errorf("-refresh only applies to -format html")
+	}
+	opt.Format = format
 
 	var r io.Reader
 	name := path
@@ -129,10 +153,16 @@ func Run(w io.Writer, path string, opt Options) error {
 			continue
 		}
 		if opt.ExplainIP != "" {
-			if e.IP == opt.ExplainIP {
+			if e.IP == opt.ExplainIP || (opt.AnonymizeIP && anonymizeIP(e.IP) == opt.ExplainIP) {
+				if opt.AnonymizeIP {
+					e = maskEntryIPs(e)
+				}
 				explain = append(explain, e)
 			}
 			continue
+		}
+		if opt.AnonymizeIP {
+			e = maskEntryIPs(e)
 		}
 		s.add(e)
 	}
@@ -145,12 +175,57 @@ func Run(w io.Writer, path string, opt Options) error {
 			explainSkipped = len(explain) - opt.ExplainLimit
 			explain = explain[explainSkipped:]
 		}
-		renderExplain(w, name, opt.ExplainIP, explain, explainSkipped)
-		return nil
+		explainLabel := opt.ExplainIP
+		if opt.AnonymizeIP {
+			explainLabel = anonymizeIP(opt.ExplainIP)
+		}
+		switch format {
+		case "json":
+			return renderExplainJSON(w, name, explainLabel, explain, explainSkipped, opt)
+		case "html":
+			return renderExplainHTML(w, name, explainLabel, explain, explainSkipped, opt)
+		default:
+			renderExplain(w, name, explainLabel, explain, explainSkipped)
+			return nil
+		}
 	}
 
-	render(w, name, s, opt)
-	return nil
+	switch format {
+	case "json":
+		return renderJSON(w, name, s, opt)
+	case "html":
+		return renderHTML(w, name, s, opt)
+	default:
+		render(w, name, s, opt)
+		return nil
+	}
+}
+
+func anonymizeIP(raw string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+	if err != nil {
+		return raw
+	}
+	addr = addr.Unmap()
+	bits := 24
+	if addr.Is6() {
+		bits = 64
+	}
+	p, err := addr.Prefix(bits)
+	if err != nil {
+		return raw
+	}
+	return p.String()
+}
+
+func maskEntryIPs(e checklog.Entry) checklog.Entry {
+	if e.IP != "" {
+		e.IP = anonymizeIP(e.IP)
+	}
+	if e.Peer != "" {
+		e.Peer = anonymizeIP(e.Peer)
+	}
+	return e
 }
 
 func (s *summary) add(e checklog.Entry) {

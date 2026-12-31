@@ -10,6 +10,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -50,7 +51,7 @@ import (
 )
 
 // version is injected at build time: -ldflags "-X main.version=v0.1.0"
-var version = "0.10.0"
+var version = "0.10.1"
 
 // defaultVerifiersMaxAge is how old a range-table snapshot may get before
 // `serve` and `verifiers` suggest running `make verifiers`.
@@ -83,6 +84,10 @@ func main() {
 		err = cmdSchema(os.Args[2:])
 	case "replay":
 		err = cmdReplay(os.Args[2:])
+	case "test":
+		err = cmdTest(os.Args[2:])
+	case "logfmt":
+		err = cmdLogfmt(os.Args[2:])
 	case "version":
 		fmt.Printf("blink-gate %s\n", version)
 	case "-h", "--help", "help":
@@ -106,7 +111,9 @@ Subcommands:
   serve     start the service: /check and /healthz
   check     decide one request and print the result, without starting the service
   report    summarise a decision log: what would have happened, and to whom
-  replay    run a candidate policy against a past decision log and diff the verdicts
+  replay    run a candidate policy against a past decision log or nginx access log and diff the verdicts
+  test      run declarative YAML policy test suites and report rule coverage
+  logfmt    print a recommended nginx JSON log_format ready for blink replay -log-format nginx-json
   verifiers list providers usable in verified rules (range table and reverse DNS)
   builtins  list built-in rule fragments, or print one by name (blink builtins ai-training-deny)
   brand     create or preview an appearance pack for the challenge page
@@ -120,6 +127,9 @@ Examples:
   blink check -policy policy.yaml -ip 20.1.2.3 -ua "GPTBot/1.1" -path /novel/1
   blink report decisions.jsonl
   blink replay -policy candidate.yaml -log decisions.jsonl
+  blink replay -policy candidate.yaml -log-format nginx-combined -log /var/log/nginx/access.log
+  blink test tests/
+  blink logfmt
   blink check -policy policy.yaml -validate
   blink verifiers
   blink brand init /etc/blink/brand
@@ -758,6 +768,10 @@ func cmdCheck(args []string) error {
 		dHoneypotPrefix  = fs.String("honeypot-prefix", "/trap/", "with -doctor: server -honeypot-prefix value")
 		asnNum           = fs.Int("asn", 0, "simulate a client from this ASN (1..4294967295) for match.asn rules; overrides -geoip-asn")
 		validate         = fs.Bool("validate", false, "only validate the policy (plus -packs-dir, -verifiers, -geoip-asn, -geoip-country and lists: files) and exit: no request decision and no DNS lookups")
+		doctorProfile    = fs.String("doctor-profile", "", "with -doctor: YAML profile with preset deploy: flags and WARN-only ignore: rules (reason and until required); explicit CLI flags win")
+		doctorFailOnWarn = fs.Bool("doctor-fail-on-warn", false, "with -doctor: exit non-zero when WARN findings remain (even if FAIL count is zero)")
+		doctorSARIF      = fs.String("doctor-sarif", "", "with -doctor: also write findings as SARIF 2.1.0 JSON to this file atomically (mode 0644)")
+		dListen          = fs.String("listen", "", "with -doctor: server -listen address to check whether /metrics binds non-loopback interfaces (metrics.exposed-listen)")
 	)
 	var headerFlags, queryFlags stringListFlag
 	fs.Var(&headerFlags, "header", "header value to simulate for match.headers, repeatable: -header \"X-Client: mobile\"")
@@ -766,7 +780,9 @@ func cmdCheck(args []string) error {
 		return err
 	}
 	asnSet := false
+	visited := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
 		if f.Name == "asn" {
 			asnSet = true
 		}
@@ -781,25 +797,48 @@ func cmdCheck(args []string) error {
 		}
 	}
 	if *doctorMode {
+		dflags := doctor.DeployFlags{
+			Challenge:        *dChallenge,
+			ChallengeKeySet:  *dChalKey != "",
+			ChallengeKeyFile: *dChalKeyFile,
+			EnvKeySet:        os.Getenv("BLINK_CHALLENGE_KEY") != "",
+			ProxyUpstream:    *dProxyUpstream,
+			TrustedProxies:   *dTrustedProxies,
+			CSSProbe:         *dCSSProbe,
+			Honeypot:         *honeypotFlag,
+			HoneypotRobots:   *dHoneypotRobots,
+			HoneypotPrefix:   *dHoneypotPrefix,
+			GeoIPASNPath:     *geoipASNPath,
+			GeoIPCountryPath: *geoipCountryPath,
+			ListenAddr:       *dListen,
+		}
+		var prof doctor.Profile
+		if *doctorProfile != "" {
+			var err error
+			prof, err = doctor.LoadProfile(*doctorProfile)
+			if err != nil {
+				return err
+			}
+			dflags = doctor.MergeDeployFlags(dflags, prof.Deploy, visited)
+		}
 		rep := doctor.Run(doctor.Input{
 			PolicyPath: *policyPath,
 			PacksDir:   *packsDir,
 			Verifiers:  set,
-			Flags: doctor.DeployFlags{
-				Challenge:        *dChallenge,
-				ChallengeKeySet:  *dChalKey != "",
-				ChallengeKeyFile: *dChalKeyFile,
-				EnvKeySet:        os.Getenv("BLINK_CHALLENGE_KEY") != "",
-				ProxyUpstream:    *dProxyUpstream,
-				TrustedProxies:   *dTrustedProxies,
-				CSSProbe:         *dCSSProbe,
-				Honeypot:         *honeypotFlag,
-				HoneypotRobots:   *dHoneypotRobots,
-				HoneypotPrefix:   *dHoneypotPrefix,
-				GeoIPASNPath:     *geoipASNPath,
-				GeoIPCountryPath: *geoipCountryPath,
-			},
+			Flags:      dflags,
 		})
+		if *doctorProfile != "" {
+			rep = doctor.ApplyProfile(rep, prof, time.Now())
+		}
+		if *doctorSARIF != "" {
+			sb, err := doctor.RenderSARIF(rep, *policyPath)
+			if err != nil {
+				return err
+			}
+			if err := writeAtomicFile(*doctorSARIF, sb, 0o644); err != nil {
+				return fmt.Errorf("writing SARIF file: %w", err)
+			}
+		}
 		if *doctorJSON {
 			b, err := json.MarshalIndent(rep, "", "  ")
 			if err != nil {
@@ -820,6 +859,9 @@ func cmdCheck(args []string) error {
 		}
 		if !rep.OK {
 			return fmt.Errorf("doctor found %d failing check(s); see findings above", rep.Failures)
+		}
+		if *doctorFailOnWarn && rep.Warnings > 0 {
+			return fmt.Errorf("doctor found %d WARN finding(s) and -doctor-fail-on-warn is set", rep.Warnings)
 		}
 		return nil
 	}
@@ -954,13 +996,34 @@ func cmdReport(args []string) error {
 	top := fs.Int("top", 8, "rows kept in each ranking")
 	explain := fs.String("explain", "", "print the timeline for one IP address instead of the site-wide report")
 	exLimit := fs.Int("explain-limit", 300, "maximum timeline rows printed by -explain (the newest are kept)")
+	format := fs.String("format", "text", "output format: text, json or html")
+	outPath := fs.String("out", "", "write report to this file atomically (mode 0644) instead of stdout")
+	anonIP := fs.Bool("anonymize-ip", false, "aggregate client and peer IPs into /24 (IPv4) or /64 (IPv6) prefixes")
+	refreshSec := fs.Int("refresh", 0, "with -format html: auto-reload page every N seconds (0 disables)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() > 0 {
 		*logPath = fs.Arg(0)
 	}
-	return report.Run(os.Stdout, *logPath, report.Options{Top: *top, ExplainIP: *explain, ExplainLimit: *exLimit})
+	// Render into memory first so an invalid format or unreadable log never
+	// truncates an existing -out report file.
+	var buf bytes.Buffer
+	if err := report.Run(&buf, *logPath, report.Options{
+		Top: *top, ExplainIP: *explain, ExplainLimit: *exLimit,
+		Format: *format, AnonymizeIP: *anonIP, RefreshSec: *refreshSec,
+	}); err != nil {
+		return err
+	}
+	if *outPath != "" {
+		if err := writeAtomicFile(*outPath, buf.Bytes(), 0o644); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "wrote %s report to %s\n", *format, *outPath)
+		return nil
+	}
+	_, err := os.Stdout.Write(buf.Bytes())
+	return err
 }
 
 func cmdReplay(args []string) error {
@@ -970,8 +1033,11 @@ func cmdReplay(args []string) error {
 	verifiersPath := fs.String("verifiers", "", "range table JSON file for the candidate policy; empty uses the compiled-in snapshot")
 	geoipASNPath := fs.String("geoip-asn", "", "MaxMind ASN .mmdb file for evaluating match.asn rules")
 	geoipCountryPath := fs.String("geoip-country", "", "MaxMind Country .mmdb file for evaluating match.country rules")
-	logPath := fs.String("log", "decisions.jsonl", "decision log to replay; - reads stdin")
+	logPath := fs.String("log", "decisions.jsonl", "log to replay (.jsonl or nginx access log, plain or .gz); - reads stdin")
 	top := fs.Int("top", 10, "rows kept in the changed-transitions table")
+	logFormat := fs.String("log-format", "blink-json", "input format: blink-json (decisions.jsonl), nginx-combined (also nginx-main/combined), nginx-json (see blink logfmt)")
+	logFormatString := fs.String("log-format-string", "", "custom nginx log_format template with $variables (overrides -log-format)")
+	useXFF := fs.Bool("xff", false, "for access logs: take client IP from first X-Forwarded-For entry instead of remote_addr (only when your edge overwrites XFF)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -1016,7 +1082,9 @@ func cmdReplay(args []string) error {
 	if p.UsesCountry() && p.Country() == nil {
 		fmt.Fprintln(os.Stderr, "warning: policy uses match.country but no -geoip-country was given; rules with country conditions will not match")
 	}
-	return replay.Run(os.Stdout, *logPath, replay.Options{Top: *top}, p)
+	return replay.Run(os.Stdout, *logPath, replay.Options{
+		Top: *top, LogFormat: *logFormat, LogFormatString: *logFormatString, UseXFF: *useXFF,
+	}, p)
 }
 
 func cmdVerifiers(args []string) error {

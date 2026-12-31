@@ -3,6 +3,14 @@
 Notable changes to blink-gate are recorded here. Entries follow the release tags on GitHub. Tag-triggered releases read their notes from `docs/releases/<tag>.md` when that file exists, and fall back to GitHub-generated notes otherwise.
 
 
+## [0.10.1] - 2026-12-31
+
+### Added
+- `blink replay` nginx access-log support (`I1`): `-log-format nginx-combined` (aliases `combined`, `nginx-main`), `-log-format nginx-json` and `-log-format-string` for custom nginx `log_format` templates; `-xff` to take client IP from first `X-Forwarded-For` hop; gzip auto-detection from magic bytes (files and `-` stdin); malformed lines counted as skipped without aborting; `request_uri` query string participates in `match.query` and captured `http_*` variables in `match.headers`; dedicated access-log report with candidate action shares, nginx `$status` × candidate action cross-table and top rules behind challenge/deny. New `blink logfmt` subcommand prints a ready-to-paste `log_format blink_json escape=json` snippet.
+- `blink test` offline policy test runner with rule coverage (`I2`): runs `*.test.yaml` files or directories (recursive for directories), strict `KnownFields(true)` YAML validation, `policy` paths resolved relative to the test file, simulated `pass`/`passed`/`verified`, `country`, `asn`, `headers`, `query`, `css_load` and `honeypot` fields, optional exact `expect.rule` matching, `-json` output and `-fail-on-uncovered`. Hard rules count as covered when they produce a decision; weight rules when their conditions match. Ships `tests/builtins/*.test.yaml` covering all 6 built-in packs plus `tests/policy-min.test.yaml` for `examples/policy.min.yaml`, enforced by `go test ./...` via `tests/policies_test.go`. No DNS queries or WASM plugin execution in `blink test`.
+- `blink report` export formats (`I3`): `-format text|json|html` (default `text` unchanged), `-out <file>` atomic write at mode `0644` that never truncates existing files on error, `-anonymize-ip` aggregating client/peer IPs to IPv4 `/24` and IPv6 `/64` before counting (including `-explain` labels and rows), and `-refresh <seconds>` meta refresh on HTML. HTML reports are single self-contained pages with inline CSS, strict Content-Security-Policy meta, zero external resources and `html/template` auto-escaping of log-derived strings.
+- `blink check -doctor` CI profile features (`I4`): `-doctor-profile` with `deploy:` presets (explicit CLI flags always override) and `ignore:` rules requiring non-wildcard `code`, non-empty `reason` and `until` expiry date (WARN-only; FAIL codes never silenced; expired/unused/ignored exemptions surfaced in report findings), `-doctor-fail-on-warn` non-zero exit when WARNs remain, `-doctor-sarif <file>` atomic SARIF 2.1.0 export (levels `error`/`warning`/`note`, PASS findings omitted, `-doctor-json` stdout stays pure JSON), and `-listen` / `deploy.listen` check emitting WARN `metrics.exposed-listen` when blink's listener binds non-loopback interfaces.
+
 ## [0.10.0] - 2026-12-31
 
 ### Added
@@ -186,6 +194,7 @@ Notable changes to blink-gate are recorded here. Entries follow the release tags
 - `/check` and `/healthz` HTTP endpoints designed for nginx `auth_request`, returning `200`/`401`/`403` in enforce mode.
 - JSONL decision log and single static Go binary with no runtime dependencies.
 
+[0.10.1]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.10.1
 [0.10.0]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.10.0
 [0.9.0]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.9.0
 [0.8.0]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.8.0

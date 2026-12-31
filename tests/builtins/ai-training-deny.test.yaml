@@ -1,0 +1,14 @@
+policy: ../policies/builtin-ai-training-deny.yaml
+cases:
+  - name: GPTBot denied
+    request: { ip: "203.0.113.40", ua: "Mozilla/5.0 (compatible; GPTBot/1.2)", path: "/post" }
+    expect: { action: deny, rule: bi-ai-training-deny }
+  - name: Bytespider denied on query URL
+    request: { ip: "203.0.113.41", ua: "Bytespider", path: "/p?ref=x" }
+    expect: { action: deny, rule: bi-ai-training-deny }
+  - name: OAI-SearchBot allowed (search indexing is not training)
+    request: { ip: "203.0.113.42", ua: "OAI-SearchBot/1.0", path: "/" }
+    expect: { action: allow, rule: default }
+  - name: pass cookie does not exempt hard UA deny rule
+    request: { ip: "203.0.113.43", ua: "GPTBot", pass: pow }
+    expect: { action: deny, rule: bi-ai-training-deny }

@@ -1,0 +1,17 @@
+# Offline notes:
+# - bi-verified-search-ranges uses the compiled Googlebot/Bingbot IP ranges, so
+#   an official-range IP verifies offline without DNS.
+# - bi-verified-search-rdns needs rDNS for baiduspider/yandexbot; blink test never
+#   queries DNS, so a fake UA from a non-listed IP is denied (and that rDNS rule
+#   is intentionally reported as uncovered offline).
+policy: ../policies/builtin-search-verified-allow.yaml
+cases:
+  - name: official Googlebot range IP allowed by range table
+    request: { ip: "192.178.4.1", ua: "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)" }
+    expect: { action: allow, rule: bi-verified-search-ranges }
+  - name: official Bingbot range IP allowed even without matching UA
+    request: { ip: "13.66.139.1", ua: "curl/8.0" }
+    expect: { action: allow, rule: bi-verified-search-ranges }
+  - name: spoofed Googlebot UA from non-Google IP denied
+    request: { ip: "198.51.100.99", ua: "Mozilla/5.0 (compatible; Googlebot/2.1)" }
+    expect: { action: deny, rule: default }

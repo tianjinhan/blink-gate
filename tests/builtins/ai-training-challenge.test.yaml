@@ -1,0 +1,11 @@
+policy: ../policies/builtin-ai-training-challenge.yaml
+cases:
+  - name: GPTBot challenged not hard-denied
+    request: { ip: "203.0.113.30", ua: "Mozilla/5.0 AppleWebKit/537.36 (compatible; GPTBot/1.2)", path: "/" }
+    expect: { action: challenge, rule: bi-ai-training-challenge }
+  - name: ClaudeBot challenged
+    request: { ip: "203.0.113.31", ua: "ClaudeBot/1.0", path: "/a" }
+    expect: { action: challenge, rule: bi-ai-training-challenge }
+  - name: OAI-SearchBot not in training pack
+    request: { ip: "203.0.113.32", ua: "OAI-SearchBot/1.0", path: "/" }
+    expect: { action: allow, rule: default }

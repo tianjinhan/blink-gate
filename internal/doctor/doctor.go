@@ -58,6 +58,7 @@ type DeployFlags struct {
 	HoneypotPrefix   string // server -honeypot-prefix
 	GeoIPASNPath     string // server -geoip-asn
 	GeoIPCountryPath string // server -geoip-country
+	ListenAddr       string // server -listen address (for metrics.exposed-listen check)
 }
 
 type Input struct {
@@ -323,11 +324,16 @@ func Run(in Input) Report {
 		c.add(LevelPass, "honeypot.wiring", "honeypot server flag and policy match.honeypot usage are consistent", "", "")
 	}
 
+	checkListenAddr(c, in.Flags.ListenAddr)
 	return finish(c)
 }
 
 func finish(c *collector) Report {
-	r := Report{Findings: c.findings}
+	return recount(Report{Findings: c.findings})
+}
+
+func recount(r Report) Report {
+	r.Pass, r.Warnings, r.Failures, r.Infos = 0, 0, 0, 0
 	for _, f := range r.Findings {
 		switch f.Level {
 		case LevelPass:

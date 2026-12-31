@@ -1,0 +1,14 @@
+policy: ../policies/builtin-sensitive-files-deny.yaml
+cases:
+  - name: dotenv root denied
+    request: { ip: "203.0.113.50", path: "/.env" }
+    expect: { action: deny, rule: bi-dotenv-deny }
+  - name: git config nested denied
+    request: { ip: "203.0.113.51", path: "/.git/config" }
+    expect: { action: deny, rule: bi-dotenv-deny }
+  - name: aws credentials dir denied
+    request: { ip: "203.0.113.52", path: "/.aws/credentials" }
+    expect: { action: deny, rule: bi-dotenv-deny }
+  - name: lookalike normal file .env.example is not denied by anchor
+    request: { ip: "203.0.113.53", path: "/docs/env.example" }
+    expect: { action: allow, rule: default }

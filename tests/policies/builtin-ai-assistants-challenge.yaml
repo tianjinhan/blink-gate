@@ -1,0 +1,4 @@
+version: 1
+default: allow
+rules:
+  - import: builtin:ai-assistants-challenge

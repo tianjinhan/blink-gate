@@ -1,0 +1,4 @@
+version: 1
+default: deny
+rules:
+  - import: builtin:search-verified-allow

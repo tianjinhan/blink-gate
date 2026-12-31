@@ -1,0 +1,29 @@
+policy: ../examples/policy.min.yaml
+cases:
+  - name: site owner bypasses content challenge by IP
+    request: { ip: "203.0.113.10", ua: "Mozilla/5.0 GPTBot", path: "/novel/1" }
+    expect: { action: allow, rule: owner }
+  - name: robots.txt never challenged
+    request: { ip: "198.51.100.1", path: "/robots.txt" }
+    expect: { action: allow, rule: infrastructure }
+  - name: sitemap allowed
+    request: { ip: "198.51.100.2", path: "/sitemap.xml" }
+    expect: { action: allow, rule: infrastructure }
+  - name: search engine UA allowed
+    request: { ip: "198.51.100.3", ua: "Mozilla/5.0 (compatible; Googlebot/2.1)", path: "/novel/2" }
+    expect: { action: allow, rule: search-engines }
+  - name: training bot denied before pass rule
+    request: { ip: "198.51.100.4", ua: "Mozilla/5.0 (compatible; GPTBot/1.2)", path: "/novel/3", pass: pow }
+    expect: { action: deny, rule: ai-training-crawlers }
+  - name: pass cookie holder allowed on heavy content
+    request: { ip: "198.51.100.5", ua: "Mozilla/5.0 Chrome/131.0", path: "/novel/4", pass: pow }
+    expect: { action: allow, rule: passed-humans }
+  - name: quiz pass also satisfies challenge pass
+    request: { ip: "198.51.100.6", ua: "Mozilla/5.0 Chrome/131.0", path: "/essays/1", passed: true }
+    expect: { action: allow, rule: passed-humans }
+  - name: unknown visitor on heavy content challenged
+    request: { ip: "198.51.100.7", ua: "Mozilla/5.0 Chrome/131.0", path: "/essays/2" }
+    expect: { action: challenge, rule: heavy-content }
+  - name: ordinary static page allowed by default
+    request: { ip: "198.51.100.8", ua: "Mozilla/5.0 Chrome/131.0", path: "/about.html" }
+    expect: { action: allow, rule: default }

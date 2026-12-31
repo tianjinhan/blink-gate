@@ -1,0 +1,4 @@
+version: 1
+default: challenge
+rules:
+  - import: builtin:keep-internet-working

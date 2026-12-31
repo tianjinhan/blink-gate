@@ -107,6 +107,32 @@ blink serve -policy /etc/blink/policy.yaml -packs-dir /etc/blink/packs \
 blink check -validate -policy policy.yaml -packs-dir examples/rule-packs
 ```
 
+还可以用声明式 YAML 给策略写测试并检查规则覆盖率：
+
+```bash
+# 跑 tests/ 下所有 *.test.yaml（也可以直接传测试文件路径）：
+blink test tests/
+
+# 输出机器可读 JSON，或要求任何规则零覆盖就返回非零退出码：
+blink test -json -fail-on-uncovered tests/
+```
+
+测试文件里写 `policy:`（相对测试文件所在目录解析），可选 `packs_dir:` / `verifiers:` / `geoip_asn:` / `geoip_country:`，以及 `cases:` 列表：每条用例的 `request:` 支持 `ip`、`ua`、`path`（可带 `?query`）、`method`、`host`、`headers`、`query`、`pass: pow|quiz|metarefresh`、`country`、`asn`、`honeypot`、`css_load`，`expect:` 写必填的 `action`（`allow` / `challenge` / `deny`）和可选的精确规则名 `rule`。`blink test` 全程不查 DNS、不执行 WASM 插件；未覆盖规则默认只报告，加 `-fail-on-uncovered` 才会判失败。仓库在 `tests/` 下自带全部 6 个内置规则和 `examples/policy.min.yaml` 的测试集，CI 跑 `go test ./...` 时会自动执行。
+
+离线部署体检也可以接 `-doctor-profile`（预设 `deploy:` 参数和带 `reason` + 过期日 `until` 的 `WARN` 豁免列表，显式 CLI flag 优先；`FAIL` 项永远不能被豁免，过期豁免自动失效并告警，被豁免的项以 INFO 形式留在报告里）、`-doctor-fail-on-warn`（有 WARN 就返回非零退出码）、`-doctor-sarif <文件>`（额外导出 SARIF 2.1.0）以及 `-listen <地址>`（检查 `-doctor` 时服务监听非回环地址导致 `/metrics` 暴露的 `metrics.exposed-listen` 告警）：
+
+```yaml
+deploy:
+  challenge: true
+  proxy_upstream: "http://127.0.0.1:8080"
+  challenge_key_file: "./challenge.key"
+  listen: "127.0.0.1:9100"
+ignore:
+  - code: policy.partial-rollout
+    reason: "首周灰度观察中"
+    until: "2027-01-07"
+```
+
 `-packs-dir` 的合并规则（可直接抄的片段在 [`examples/rule-packs/`](examples/rule-packs/)，配套基础策略是 [`examples/packs-base.yaml`](examples/packs-base.yaml)）：
 
 - 基础策略的规则排在**最前**，随后按文件名的字典序排各个片段文件（`10-...` 在 `20-...` 前）。本地例外放在基础策略里，优先级一定高于后叠上去的片段。
@@ -505,6 +531,8 @@ checks
 
 `blink report -explain <ip>` 用来排单 IP 问题：把这一个地址每次的判定结果和每次挑战阶段（签票、验证成功、失败原因）按时间排成一列，末尾汇总它拿到了几张 pass cookie、失败过几次，排查「一直循环弹验证」时比肉眼 grep 快得多。
 
+想导出或分享报告时加 `-format json` 或 `-format html`：前者输出结构化 JSON，后者输出**单文件自包含 HTML**（纯内联 CSS 和进度条、带严格 `Content-Security-Policy`，不引用任何外部脚本、字体或统计代码）。配 `-out report.html` 原子写入（权限 `0644`，格式或日志读取出错时绝不覆盖已有文件）；`-anonymize-ip` 在统计前把客户端和对端 IP 归并为 IPv4 `/24`、IPv6 `/64` 网段（`-explain` 输出里的 IP 也会打码），`-refresh <秒数>` 给 HTML 页面加上定时自动刷新，方便盯 shadow 期流量。
+
 `blink report -` 从标准输入读，日志可以直接 ssh 管道过来。最该看的是末尾的 checks：那几条都不是攻击，而是「看起来在正常工作」的配置错误——某条 deny 规则顺手把 `robots.txt` 也拒了、反向代理其实没在链路里、所有抓取都来自一个空 UA。
 
 ## 拿真实日志预演新策略
@@ -528,6 +556,24 @@ ssh web1 tail -n 200000 /var/log/blink/decisions.jsonl | blink replay -policy ca
 - **不查 DNS。** 回放过程完全不发 DNS 查询，所以反向 DNS 核验的服务方（`baiduspider`、`yandexbot`）在回放里一律按未通过核验算；按网段核验的服务方默认用二进制内置快照，想换新快照就加 `-verifiers <文件>`。
 - **不模拟灰度比例。** 报告算的是策略计算出的动作，不是代理最终执行的响应；候选策略是 `shadow` 模式时，报告末尾的 notes 会明确提醒这一点。
 - **不改日志。** 只读输入文件（`-log` 传 `-` 时读标准输入），不往原日志里写任何东西。
+
+### 直接回放 nginx 访问日志（v0.10.1）
+
+除了 blink 自己的 `decisions.jsonl`，`blink replay` 也能直接回放 nginx / Apache 访问日志——还没接 blink 之前，就能拿真实流量先评估候选策略：
+
+```bash
+# 默认 combined / nginx 自带 main 格式（支持明文、.gz 压缩文件，或 - 读标准输入）：
+blink replay -policy candidate.yaml -log-format nginx-combined -log /var/log/nginx/access.log
+
+# 推荐做法：用 blink logfmt 生成结构化 JSON 日志格式，再用 nginx-json 回放：
+blink logfmt   # 输出 log_format blink_json escape=json ...，粘贴到 nginx 的 http{} 块里
+blink replay -policy candidate.yaml -log-format nginx-json -log /var/log/nginx/blink-access.json
+
+# 自定义 nginx log_format 模板（支持 $remote_addr、$request_uri、$http_user_agent 等变量）：
+blink replay -policy candidate.yaml -log-format-string '$remote_addr $request_method $request_uri "$http_user_agent"' -log access.log
+```
+
+访问日志回放会给出候选动作比例表、nginx `$status` 与候选动作交叉表（一眼看出正常 `200` 页面里有多少会被误挑战）以及导致 challenge / deny 最多的规则排行。和 `decisions.jsonl` 回放相比，访问日志自带的 **URI query 串会参与 `match.query`**，自定义格式或 `nginx-json` 里的 `http_*` 变量也会参与 `match.headers`。解析不了的坏行只计入跳过数，绝不会中断运行；gzip 文件靠文件头自动识别。边界同样明确：原始访问日志里没有 blink pass cookie、`css_load`、蜜罐标记和 blink 当时的判定结果，这些字段一律按未携带处理，rDNS 核验规则仍然不查 DNS；`-xff` 可在日志 `remote_addr` 是代理地址时取 `X-Forwarded-For` 第一个 IP 当客户端（仅限边缘层会覆写 XFF 的环境，防伪造）。
 
 ## 慢慢开闸
 
