@@ -9,10 +9,10 @@ Charts are published to GHCR as OCI artifacts (no `helm repo add` step):
 ```bash
 helm install blink-gate oci://ghcr.io/tianjinhan/charts/blink-gate \
   --namespace blink-gate --create-namespace \
-  --version 0.6.0
+  --version 0.6.1
 ```
 
-With `image.tag` left empty the chart uses its `appVersion` (`v0.10.0` for chart `0.6.0`). Set `image.tag` to a release tag or `sha-<short>` to pin a different build, and pin the exact chart `--version`. Verify the image signature before you trust it:
+With `image.tag` left empty the chart uses its `appVersion` (`v0.10.0` for the `0.6.x` chart line; `0.6.1` is a docs/NOTES-only patch over `0.6.0`). Set `image.tag` to a release tag or `sha-<short>` to pin a different build, and pin the exact chart `--version`. Verify the image signature before you trust it:
 
 ```bash
 cosign verify \

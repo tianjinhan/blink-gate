@@ -1,6 +1,6 @@
 # Upgrading to v0.10.0 and preparing for v1.0.0
 
-This guide covers upgrading existing deployments to **blink-gate v0.10.0** (Helm Chart `0.6.0`) and preparing policy and deployment habits for the v1.0.0 stability line.
+This guide covers upgrading existing deployments to **blink-gate v0.10.0** (Helm Chart `0.6.x`, latest `0.6.1`) and preparing policy and deployment habits for the v1.0.0 stability line.
 
 ## 1. Will existing v0.8–v0.9 policies break?
 
@@ -78,16 +78,16 @@ Note: pass-cookie holders are automatically exempt from `limits` rate buckets, a
 - Prefer `-challenge-key-file` (mode `0600`, owned by the blink service user) or `BLINK_CHALLENGE_KEY` over `-challenge-key` on the command line — inline keys show up in `ps` and shell history. Doctor warns on `keys.inline-cli-key` and group/world-readable key files (`keys.file-permissions`).
 - Key file format (`ParseKeys`): one `kid=<base64>` line per key (≥ 32 bytes after decoding, base64 or hex or raw; bare base64 lines are also accepted and get `k1`, `k2` ids). Newly issued cookies are signed with the **first** non-comment line (`kid=<base64>`) of `-challenge-key-file`; all lines in the file are accepted when verifying existing cookies. To rotate: prepend a new line for the new key, restart the service, keep the old key line in the file until the cookie TTL has elapsed (so existing visitors stay logged in), then remove the old line and restart again.
 
-## 6. Helm Chart `0.5.0` → `0.6.0`
+## 6. Helm Chart `0.5.0` → `0.6.x`
 
-Chart `0.6.0` pairs with image `ghcr.io/tianjinhan/blink-gate:v0.10.0` (`appVersion: "v0.10.0"`).
+Chart `0.6.0` pairs with image `ghcr.io/tianjinhan/blink-gate:v0.10.0` (`appVersion: "v0.10.0"`). `0.6.1` is a patch release with the same image, values and templates: it only fixes a dead documentation link in the install NOTES. There is no reason to upgrade from `0.6.0` for cluster behavior, but new installs can pin `0.6.1`.
 
 - All `0.5.0` values remain compatible.
 - New values in `0.6.0`: `lists` (mount CIDR allow/block list ConfigMaps or files for `lists:` policies) and `extraArgs` (pass additional `blink serve` flags such as `-geoip-country`, `-honeypot`, `-honeypot-robots` or `-css-probe`).
 
 ```bash
 helm upgrade blink-gate oci://ghcr.io/tianjinhan/charts/blink-gate \
-  --version 0.6.0 --namespace blink-gate --reuse-values
+  --version 0.6.1 --namespace blink-gate --reuse-values
 ```
 
 After rollout, check `blink_policy_reloads_total{result="ok"}` increases on `SIGHUP` (and `result="failed"` stays flat) and verify the policy hash in `blink check -validate` matches the `policy` column in new decision-log lines.
