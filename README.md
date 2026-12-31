@@ -35,7 +35,7 @@ In `shadow` mode all three verdicts are returned as `200`, so nothing is blocked
 Prebuilt static binaries for Linux (`amd64`, `arm64`) are attached to each [GitHub Release](https://github.com/tianjinhan/blink-gate/releases) with `SHA256SUMS` (`v0.6.0` and later also ship `darwin/arm64` binaries and per-binary SPDX SBOMs):
 
 ```bash
-TAG=v0.6.0
+TAG=v0.7.0
 ARCH=amd64   # or arm64
 curl -LO "https://github.com/tianjinhan/blink-gate/releases/download/${TAG}/blink-gate-${TAG}-linux-${ARCH}"
 curl -LO "https://github.com/tianjinhan/blink-gate/releases/download/${TAG}/SHA256SUMS"
@@ -45,7 +45,7 @@ sudo install -m 0755 "blink-gate-${TAG}-linux-${ARCH}" /usr/local/bin/blink
 
 Releases after v0.3.0 are built automatically when a `v*.*.*` tag is pushed; see [`CHANGELOG.md`](CHANGELOG.md) for what changed. Release workflows never commit to git.
 
-Official multi-arch container images (`linux/amd64` and `linux/arm64`) are published to `ghcr.io/tianjinhan/blink-gate`: `:edge` tracks `main`, and release tags also get `:<tag>` (for example `:v0.6.0`), `:<version-without-v>` and `:latest` on non-prereleases:
+Official multi-arch container images (`linux/amd64` and `linux/arm64`) are published to `ghcr.io/tianjinhan/blink-gate`: `:edge` tracks `main`, and release tags also get `:<tag>` (for example `:v0.7.0`), `:<version-without-v>` and `:latest` on non-prereleases:
 
 ```bash
 docker run --rm ghcr.io/tianjinhan/blink-gate:edge version
@@ -536,6 +536,8 @@ blink_policy_mode{mode="enforce"} 1
 
 `/metrics` is Prometheus text on the same listener as `/check`. Request decision latency is exported as `blink_decision_duration_seconds` — a histogram with fixed buckets from `0.00001` (10µs) to `0.01` (10ms) so you can compute `histogram_quantile()` SLOs. (`v0.5.0` changed it from a summary with quantiles to a histogram; `_sum` and `_count` are unchanged. If you alert on summary quantiles, switch to `histogram_quantile()`.) Keep the location internal in nginx, or scrape it from localhost: it reports what the gate decided, and that is reconnaissance for whoever is being decided about.
 
+A ready-to-import Grafana dashboard (`integrations/grafana/blink-gate-overview.json`) and Prometheus alert rules (`integrations/prometheus/blink-gate-alerts.yml`) cover all of these metrics, including challenge funnel, reload failures, range-table staleness and log drops. Import and setup steps are in [`docs/observability.md`](docs/observability.md).
+
 Before enforcing anything, one last check that the challenge endpoint is real: a `401` that lands on a 404 is a wall with a hole in it. The reference page is there to be that endpoint, and [the section above](#a-challenge-page-that-ends-the-loop) is what it costs.
 
 ## WebAssembly plugins (Rust, C, TinyGo)
@@ -576,8 +578,8 @@ SDKs and example plugins for C (`sdks/c`), Rust (`sdks/rust`) and TinyGo (`sdks/
 - `v0.3` — reverse DNS for providers without published ranges, `-any-path` with Traefik and Envoy configs, a reference challenge page
 - `v0.4` — built-in challenge page (`-challenge`) with PoW, no-JS question fallback, key rotation, two themes and cookie binding; `match.host`; benchmark suite and measured README figures; tag-triggered GitHub Releases; `report` challenge funnel and `-explain`; range-table hot reload (`-verifiers-poll`) and staleness warnings
 - `v0.5` — composable rule packs (`-packs-dir`), `blink replay` policy replay against logs, `blink check -validate` compile-only mode, Docker Compose / Kubernetes sidecar / HAProxy Lua examples (`examples/rule-packs/`, `examples/docker/`, `examples/k8s/`, `examples/haproxy/`), and `blink_decision_duration_seconds` as a histogram with fixed buckets
-- `v0.6` — official multi-arch GHCR images with cosign signatures and SBOMs, Helm chart (`charts/blink-gate`) and `verifiers -update`; `match.asn` with `-geoip-asn`; `match.method` / `headers` / `query` / `css_load`; `import:` built-in packs (`blink builtins`) and safe local fragments; `thresholds`/`weight` scoring and bounded `limits` leaky-bucket rate limiting; `metarefresh` no-JS auto-redirect challenge and optional `-css-probe`; OpenResty Lua connector (`integrations/openresty/blink_gate.lua`); Playwright real-browser E2E including no-JS `metarefresh` and method/query/header cases *(current release)*
-- *Unreleased* — WebAssembly plugins (ABI v1, wazero): `plugins:` + rule `plugin:` matching with per-plugin `config`, `timeout_ms` and `on_error`, C / Rust / TinyGo SDKs and examples (`sdks/`, `examples/plugins/`), verified in CI from source builds
+- `v0.6` — official multi-arch GHCR images with cosign signatures and SBOMs, Helm chart (`charts/blink-gate`) and `verifiers -update`; `match.asn` with `-geoip-asn`; `match.method` / `headers` / `query` / `css_load`; `import:` built-in packs (`blink builtins`) and safe local fragments; `thresholds`/`weight` scoring and bounded `limits` leaky-bucket rate limiting; `metarefresh` no-JS auto-redirect challenge and optional `-css-probe`; OpenResty Lua connector (`integrations/openresty/blink_gate.lua`); Playwright real-browser E2E including no-JS `metarefresh` and method/query/header cases
+- `v0.7` — WebAssembly plugins (ABI v1, wazero): `plugins:` + rule `plugin:` matching with per-plugin `config`, `timeout_ms` and `on_error`, C / Rust / TinyGo SDKs and examples (`sdks/`, `examples/plugins/`), verified in CI from source builds; Grafana dashboard (`integrations/grafana/blink-gate-overview.json`) and Prometheus alert rules (`integrations/prometheus/blink-gate-alerts.yml`) *(current release)*
 - `wink-sakura` — a theme pack for the challenge page: a few CSS variables and three images, applied over an existing challenge rather than replacing it
 
 ## Development

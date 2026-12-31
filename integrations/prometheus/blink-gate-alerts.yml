@@ -1,0 +1,87 @@
+# Prometheus alerting rules for blink-gate (/metrics).
+# Matches job names containing "blink-gate" (including the job_name: blink-gate
+# example in docs/observability.md); tighten the job regex to your deployment.
+groups:
+  - name: blink-gate.health
+    interval: 30s
+    rules:
+      - alert: BlinkGateTargetDown
+        expr: up{job=~".*blink-gate.*"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "blink-gate scrape target {{ $labels.instance }} is unreachable"
+          description: "Prometheus has failed to scrape blink-gate /metrics on {{ $labels.instance }} for 5 minutes. Check the blink-gate process and reverse-proxy upstream."
+
+      - alert: BlinkGateDecisionLogDropping
+        expr: sum(increase(blink_log_dropped_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "blink-gate is dropping decision-log records"
+          description: "Decision-log queue is full and dropping records ({{ $value | printf \"%.0f\" }} dropped in 5m). Check disk or log-shipper throughput."
+
+      - alert: BlinkGateDecisionLogWriteErrors
+        expr: sum(increase(blink_log_write_errors_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "blink-gate is failing to write decision logs"
+          description: "Decision-log writes returned errors ({{ $value | printf \"%.0f\" }} errors in 5m). Check disk space and permissions on the log directory."
+
+      - alert: BlinkGatePolicyReloadFailed
+        expr: sum(increase(blink_policy_reloads_total{result="failed"}[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "blink-gate rejected a policy reload"
+          description: "A SIGHUP policy reload failed validation; the previous policy is still in force. Run blink check -validate against the new file."
+
+      - alert: BlinkGateRangeTableReloadFailing
+        expr: sum(increase(blink_verifiers_reloads_total{result=~"refused|failed"}[30m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "blink-gate range-table reload refused or failed"
+          description: "A range-table reload was refused or failed to parse (missing policy-required provider or malformed JSON); the previous range table remains active."
+
+      - alert: BlinkGateRangeTableStale
+        expr: (time() - avg(blink_verifiers_snapshot_timestamp_seconds)) > (90 * 86400)
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "blink-gate range table is older than 90 days"
+          description: "The range-table snapshot in force was generated more than 90 days ago (matches the default -verifiers-max-age). Run blink verifiers -update."
+
+      - alert: BlinkGateDecisionLatencyHighP99
+        expr: histogram_quantile(0.99, sum(rate(blink_decision_duration_seconds_bucket[5m])) by (le)) > 0.005
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "blink-gate decision p99 latency exceeds 5ms"
+          description: "Policy decision p99 latency has been above 5ms for 15 minutes (histogram ceiling is 10ms). Check CPU throttling or slow external lookups."
+
+      - alert: BlinkGateEnforcedDenyShareHigh
+        expr: sum(rate(blink_decisions_total{verdict="deny",enforced="true"}[10m])) / clamp_min(sum(rate(blink_decisions_total{enforced="true"}[10m])), 0.001) > 0.8
+        for: 15m
+        labels:
+          severity: info
+        annotations:
+          summary: "Over 80% of enforced decisions are denies"
+          description: "A large share of enforced traffic is being denied on blink-gate; verify whether this is an expected bot wave or a rule false positive. Tune or remove this threshold for your baseline."
+
+      - alert: BlinkGateRDNSDropping
+        expr: sum(increase(blink_rdns_dropped_total[10m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "blink-gate reverse-DNS lookups are being dropped"
+          description: "Reverse-DNS queue or cache is full and dropping lookups; providers without published ranges may fall back or fail verification. Check resolver health."

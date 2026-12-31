@@ -27,7 +27,7 @@ nginx 通过 `auth_request` 把每个页面请求发给 `GET /check`，带上访
 不想编译可以直接下编译好的静态二进制：每个 [GitHub Release](https://github.com/tianjinhan/blink-gate/releases) 都挂了 Linux 的 amd64 和 arm64 产物与 `SHA256SUMS`（`v0.6.0` 及之后的 tag 会附带 `darwin/arm64` 二进制和逐二进制的 SPDX SBOM）：
 
 ```bash
-TAG=v0.6.0
+TAG=v0.7.0
 ARCH=amd64   # arm64 机器改成 arm64
 curl -LO "https://github.com/tianjinhan/blink-gate/releases/download/${TAG}/blink-gate-${TAG}-linux-${ARCH}"
 curl -LO "https://github.com/tianjinhan/blink-gate/releases/download/${TAG}/SHA256SUMS"
@@ -37,7 +37,7 @@ sudo install -m 0755 "blink-gate-${TAG}-linux-${ARCH}" /usr/local/bin/blink
 
 `v0.3.0` 之后的版本在推送 `v*.*.*` 标签时会由 GitHub Actions 自动构建发布，工作流不会往仓库里写任何 git commit。更新记录见 [`CHANGELOG.md`](CHANGELOG.md)。
 
-官方多架构容器镜像（`linux/amd64` 和 `linux/arm64`）发布在 `ghcr.io/tianjinhan/blink-gate`：`:edge` 跟随 `main` 分支构建；在镜像工作流上线之后推送的 tag 还会生成 `:<tag>`（例如 `:v0.6.0`）、`:<不带 v 的版本号>`，正式版 tag 同时更新 `:latest`：
+官方多架构容器镜像（`linux/amd64` 和 `linux/arm64`）发布在 `ghcr.io/tianjinhan/blink-gate`：`:edge` 跟随 `main` 分支构建；在镜像工作流上线之后推送的 tag 还会生成 `:<tag>`（例如 `:v0.7.0`）、`:<不带 v 的版本号>`，正式版 tag 同时更新 `:latest`：
 
 ```bash
 docker run --rm ghcr.io/tianjinhan/blink-gate:edge version
@@ -517,6 +517,8 @@ blink_policy_mode{mode="enforce"} 1
 
 `/metrics` 是 Prometheus 文本，和数据面 `/check` 同一个监听端口。单次判定耗时指标 `blink_decision_duration_seconds` 从 `v0.5.0` 起已从带分位数的 summary 改成固定桶直方图（`0.00001` 即 10µs 到 `0.01` 即 10ms 共 10 个桶），可以直接用 `histogram_quantile()` 算延迟 SLO；`_sum` 和 `_count` 指标名不变（如果原来按 summary 分位数配了告警，需要改成 `histogram_quantile`）。在 nginx 里把这个 location 设成 internal，或者只从本机抓：它报的正是门对每个人做了什么，对被判定的一方来说是侦察材料。
 
+现成的 Grafana 面板（`integrations/grafana/blink-gate-overview.json`）和 Prometheus 告警规则（`integrations/prometheus/blink-gate-alerts.yml`）覆盖了上面这些指标，包括验证挑战漏斗、重载失败、范围表过期与日志丢弃；导入与接入步骤见 [`docs/observability.md`](docs/observability.md)。
+
 开闸前还有最后一件事：确认那个验证入口是真的。401 落到 404 上，就是一道带洞的墙。示例页就是拿来当那个入口的，代价写在上面「一份把圈走完的验证页」那一节里。
 
 ## WebAssembly 插件（Rust、C、TinyGo）
@@ -557,7 +559,8 @@ rules:
 - `v0.3` — 给不公布网段的服务方补反向 DNS、`-any-path` 与 Traefik / Envoy 配置、一份参考验证页
 - `v0.4` — `-challenge` 内置挑战页（PoW、能真正提交的免 JS 问答兜底、多密钥轮换、`capybara` / `clean` 两套主题、默认按 `ip` 网段绑 cookie）；`match.host` 域名匹配；`make bench` 基准测试与 README 实测数据；推送 tag 自动发版并注入版本号；`report` 挑战漏斗与 `-explain`；范围表运行期热刷新（`-verifiers-poll`）与快照过期提醒
 - `v0.5` — 可叠加规则片段（`-packs-dir`）、拿历史日志预演策略的 `blink replay`、`blink check -validate` 纯校验模式、Docker Compose / K8s sidecar / HAProxy Lua 三套部署示例与 `examples/rule-packs/` 片段、延迟指标改为固定桶直方图
-- `v0.6` — 官方多架构 GHCR 镜像（cosign 签名 + SBOM）与 Helm Chart（`oci://ghcr.io/tianjinhan/charts/blink-gate`）；`match.asn` 配合 `-geoip-asn`；`blink verifiers -update` 原子刷新范围表；`match.method` / `headers` / `query` / `css_load`；`import:` 内置规则包（`blink builtins`）与本地安全引用；`thresholds`/`weight` 打分与有界 `limits` 漏桶限流；免 JS 自动跳转的 `metarefresh` 挑战与可选 `-css-probe`；OpenResty Lua 连接器（`integrations/openresty/blink_gate.lua`）；Playwright 真浏览器 E2E（含禁 JS 跳转与方法条件用例）（当前最新 tag）
+- `v0.6` — 官方多架构 GHCR 镜像（cosign 签名 + SBOM）与 Helm Chart（`oci://ghcr.io/tianjinhan/charts/blink-gate`）；`match.asn` 配合 `-geoip-asn`；`blink verifiers -update` 原子刷新范围表；`match.method` / `headers` / `query` / `css_load`；`import:` 内置规则包（`blink builtins`）与本地安全引用；`thresholds`/`weight` 打分与有界 `limits` 漏桶限流；免 JS 自动跳转的 `metarefresh` 挑战与可选 `-css-probe`；OpenResty Lua 连接器（`integrations/openresty/blink_gate.lua`）；Playwright 真浏览器 E2E（含禁 JS 跳转与方法条件用例）
+- `v0.7` — WebAssembly 插件（ABI v1，wazero）：顶层 `plugins:` 声明与规则 `plugin:` 匹配，支持按插件 `config`、`timeout_ms` 和 `on_error`，附 C / Rust / TinyGo SDK 与示例（`sdks/`、`examples/plugins/`），CI 从源码重编验证；Grafana 面板（`integrations/grafana/blink-gate-overview.json`）与 Prometheus 告警规则（`integrations/prometheus/blink-gate-alerts.yml`）（当前最新 tag）
 - *未发布* — WebAssembly 插件（ABI v1，wazero）：顶层 `plugins:` 声明与规则 `plugin:` 匹配，支持 `config`、`timeout_ms`、`on_error` 与二进制哈希入指纹；附带 C / Rust / TinyGo SDK 与示例（`sdks/`、`examples/plugins/`），CI 从源码重编验证
 - `wink-sakura` — 验证页的可换肤主题包：几个 CSS 变量加三张图，套在已有验证页上，而不是替换它
 
