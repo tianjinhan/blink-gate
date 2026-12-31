@@ -75,6 +75,13 @@ type Brand struct {
 	ContactURL string
 	// ContactLabel is the link text for ContactURL.
 	ContactLabel string
+	// FooterBy is the credit line under FooterText ("Made by …").
+	FooterBy string
+	// FooterByURL turns FooterBy into a link. https: only.
+	FooterByURL string
+	// Lang pins the page language of the pack itself: "en", "zh-CN" or empty
+	// to keep following the browser. -challenge-lang still wins over it.
+	Lang string
 	// HideMascot drops the illustration but keeps everything else.
 	HideMascot bool
 	// CSS is the contents of override.css, appended after the theme.
@@ -91,6 +98,9 @@ type brandFile struct {
 	FooterText   string                       `yaml:"footer_text"`
 	ContactURL   string                       `yaml:"contact_url"`
 	ContactLabel string                       `yaml:"contact_label"`
+	FooterBy     string                       `yaml:"footer_by"`
+	FooterByURL  string                       `yaml:"footer_by_url"`
+	Lang         string                       `yaml:"lang"`
 	HideMascot   bool                         `yaml:"hide_mascot"`
 	Strings      map[string]map[string]string `yaml:"strings"`
 }
@@ -187,12 +197,28 @@ func (b *Brand) loadYAML(root string) error {
 	if err := checkBrandText("contact_label", f.ContactLabel, 40); err != nil {
 		return err
 	}
+	if err := checkBrandText("footer_by", f.FooterBy, 80); err != nil {
+		return err
+	}
 	if f.ContactURL != "" {
-		if err := checkContactURL(f.ContactURL); err != nil {
+		if err := checkBrandURL("contact_url", f.ContactURL, true); err != nil {
 			return err
 		}
 	}
+	if f.FooterByURL != "" {
+		if err := checkBrandURL("footer_by_url", f.FooterByURL, false); err != nil {
+			return err
+		}
+	}
+	if f.Lang != "" {
+		lang, err := normalizeBrandLang(f.Lang)
+		if err != nil {
+			return err
+		}
+		b.Lang = lang
+	}
 	b.SiteName, b.FooterText, b.ContactURL, b.ContactLabel = f.SiteName, strings.TrimSpace(f.FooterText), f.ContactURL, f.ContactLabel
+	b.FooterBy, b.FooterByURL = strings.TrimSpace(f.FooterBy), f.FooterByURL
 	b.HideMascot = f.HideMascot
 
 	for lang, entries := range f.Strings {
@@ -300,27 +326,32 @@ func checkBrandText(field, value string, max int) error {
 	return nil
 }
 
-func checkContactURL(raw string) error {
+func checkBrandURL(field, raw string, allowMailto bool) error {
 	if len(raw) > 512 {
-		return fmt.Errorf("brand: brand.yaml: contact_url is longer than 512 bytes")
+		return fmt.Errorf("brand: brand.yaml: %s is longer than 512 bytes", field)
 	}
 	for _, r := range raw {
 		if unicode.IsControl(r) || unicode.IsSpace(r) {
-			return fmt.Errorf("brand: brand.yaml: contact_url contains a space or control character")
+			return fmt.Errorf("brand: brand.yaml: %s contains a space or control character", field)
 		}
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("brand: brand.yaml: contact_url: %w", err)
+		return fmt.Errorf("brand: brand.yaml: %s: %w", field, err)
 	}
-	switch u.Scheme {
-	case "https", "mailto":
+	if u.Scheme == "https" || (allowMailto && u.Scheme == "mailto") {
 		return nil
-	case "":
-		return errors.New("brand: brand.yaml: contact_url needs an https:// or mailto: scheme")
-	default:
-		return fmt.Errorf("brand: brand.yaml: contact_url scheme %q is not allowed (use https or mailto)", u.Scheme)
 	}
+	if u.Scheme == "" {
+		if allowMailto {
+			return fmt.Errorf("brand: brand.yaml: %s needs an https:// or mailto: scheme", field)
+		}
+		return fmt.Errorf("brand: brand.yaml: %s needs an https:// scheme", field)
+	}
+	if allowMailto {
+		return fmt.Errorf("brand: brand.yaml: %s scheme %q is not allowed (use https or mailto)", field, u.Scheme)
+	}
+	return fmt.Errorf("brand: brand.yaml: %s scheme %q is not allowed (use https)", field, u.Scheme)
 }
 
 func normalizeBrandLang(lang string) (string, error) {

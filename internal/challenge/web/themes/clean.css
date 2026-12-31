@@ -34,7 +34,7 @@ input[type="text"] {
 .question { font-weight: 600; margin: 12px 0 4px; }
 .alert { border: 1px solid var(--border); padding: 8px 12px; border-radius: 8px; font-size: 0.85rem; margin-bottom: 12px; }
 
-.mascot { transition: transform .18s ease; }
+.mascot { width: 168px; height: 168px; object-fit: contain; margin: -4px auto 2px; display: block; transition: transform .18s ease; }
 body[data-phase="done"] { --accent: #2f7d43; }
 body[data-phase="fail"] { --accent: #b34232; }
 .meter:empty { display: none; }
@@ -46,6 +46,8 @@ body[data-phase="fail"] { --accent: #b34232; }
 .explain summary { cursor: pointer; color: var(--fg); }
 .explain p { margin: 6px 0 0; }
 .foot { margin: 16px 0 0; font-size: 0.72rem; color: var(--muted); }
+.foot-line { display: block; }
+.foot-by { margin-top: 5px; font-size: 0.68rem; opacity: 0.7; letter-spacing: 0.06em; }
 .foot a { color: var(--fg); }
 .preview {
   display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: center;
@@ -53,3 +55,9 @@ body[data-phase="fail"] { --accent: #b34232; }
 }
 .preview-label { letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); }
 .preview button { padding: 4px 10px; font-size: 0.75rem; }
+
+@media (max-width: 420px) {
+  .mascot { width: 128px; height: 128px; }
+}
+/* Author display rules beat the UA [hidden] rule, so state it here. */
+[hidden] { display: none !important; }

@@ -174,8 +174,8 @@ func TestWebpSizeReadsEveryLayout(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", variant, err)
 		}
-		if w != 256 || h != 256 {
-			t.Fatalf("%s is %dx%d, want 256x256", variant, w, h)
+		if w != 384 || h != 384 {
+			t.Fatalf("%s is %dx%d, want 384x384", variant, w, h)
 		}
 	}
 
@@ -447,5 +447,68 @@ func TestBrandStringsMatchTheLanguageInForce(t *testing.T) {
 	en.ServeHTTP(rrEn, httptest.NewRequest("GET", "/challenge", nil))
 	if !strings.Contains(rrEn.Body.String(), "Checking your browser") {
 		t.Fatal("the English page should keep the default heading")
+	}
+}
+
+func TestPackLanguagePinsThePage(t *testing.T) {
+	dir := t.TempDir()
+	writeBrandFile(t, dir, "brand.yaml", []byte(`lang: en
+strings:
+  en:
+    heading: "Pinned copy"
+`))
+	h := testHandler(t, func(c *Config) { c.BrandDir = dir })
+
+	req := httptest.NewRequest("GET", "/challenge", nil)
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	body := rr.Body.String()
+	if !strings.Contains(body, "Pinned copy") || !strings.Contains(body, `lang="en"`) {
+		t.Fatalf("a pack-level lang should beat the Accept-Language header: %s", body[:400])
+	}
+
+	// The command line still has the last word over the pack.
+	forced := testHandler(t, func(c *Config) { c.BrandDir = dir; c.Lang = "zh-CN" })
+	rrZh := httptest.NewRecorder()
+	forced.ServeHTTP(rrZh, httptest.NewRequest("GET", "/challenge", nil))
+	if !strings.Contains(rrZh.Body.String(), `lang="zh-CN"`) {
+		t.Fatal("-challenge-lang should override the language pinned by the pack")
+	}
+
+	bad := t.TempDir()
+	writeBrandFile(t, bad, "brand.yaml", []byte("lang: fr\n"))
+	if _, err := LoadBrand(bad); err == nil {
+		t.Fatal("an unsupported pack lang should be refused")
+	}
+}
+
+func TestFooterCreditLine(t *testing.T) {
+	dir := t.TempDir()
+	writeBrandFile(t, dir, "brand.yaml", []byte(`footer_text: "blink-gate"
+footer_by: "Made by JinhanTian"
+footer_by_url: "https://github.com/tianjinhan"
+`))
+	h := testHandler(t, func(c *Config) { c.BrandDir = dir })
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest("GET", "/challenge", nil))
+	body := rr.Body.String()
+	if !strings.Contains(body, `foot-line foot-by`) || !strings.Contains(body, "Made by JinhanTian") {
+		t.Fatalf("credit line missing: %s", body)
+	}
+	if !strings.Contains(body, `href="https://github.com/tianjinhan"`) || !strings.Contains(body, `rel="noopener noreferrer"`) {
+		t.Fatal("the credit line should link to footer_by_url")
+	}
+	// Without a URL the line stays plain text.
+	plain := t.TempDir()
+	writeBrandFile(t, plain, "brand.yaml", []byte("footer_by: \"Made by JinhanTian\"\n"))
+	hPlain := testHandler(t, func(c *Config) { c.BrandDir = plain })
+	rrPlain := httptest.NewRecorder()
+	hPlain.ServeHTTP(rrPlain, httptest.NewRequest("GET", "/challenge", nil))
+	if strings.Contains(rrPlain.Body.String(), "Made by JinhanTian</a>") {
+		t.Fatal("footer_by without footer_by_url should not be a link")
+	}
+	if _, err := LoadBrand(t.TempDir()); err != nil {
+		t.Fatalf("empty pack: %v", err)
 	}
 }

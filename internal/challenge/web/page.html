@@ -10,7 +10,7 @@
 {{end}}</head>
 <body data-phase="working">
 <main class="card">
-  {{if .ShowMascot}}<img class="mascot" id="mascot" src="{{.MascotWork}}" data-working="{{.MascotWork}}" data-done="{{.MascotDone}}" data-fail="{{.MascotFail}}" alt="" width="96" height="96" decoding="async">{{end}}
+  {{if .ShowMascot}}<img class="mascot" id="mascot" src="{{.MascotWork}}" data-working="{{.MascotWork}}" data-done="{{.MascotDone}}" data-fail="{{.MascotFail}}" alt="" width="168" height="168" decoding="async">{{end}}
   <div class="eyebrow">{{.SiteName}}</div>
 
   <section id="pow-box">
@@ -62,7 +62,10 @@
     <button type="button" data-phase="run">Run real check</button>
   </div>{{end}}
 
-  {{if or .FooterText .ContactURL}}<footer class="foot">{{if .FooterText}}<span>{{.FooterText}}</span>{{end}}{{if .ContactURL}}{{if .FooterText}} · {{end}}<a href="{{.ContactURL}}">{{.ContactLabel}}</a>{{end}}</footer>{{end}}
+  {{if or .FooterText .ContactURL .FooterBy}}<footer class="foot">
+    {{if or .FooterText .ContactURL}}<div class="foot-line">{{if .FooterText}}<span class="foot-main">{{.FooterText}}</span>{{end}}{{if .ContactURL}}{{if .FooterText}} · {{end}}<a href="{{.ContactURL}}" rel="noopener">{{.ContactLabel}}</a>{{end}}</div>{{end}}
+    {{if .FooterBy}}<div class="foot-line foot-by">{{if .FooterByURL}}<a href="{{.FooterByURL}}" rel="noopener noreferrer">{{.FooterBy}}</a>{{else}}{{.FooterBy}}{{end}}</div>{{end}}
+  </footer>{{end}}
 </main>
 
 <script type="application/json" id="blink-config" nonce="{{.Nonce}}">{{.ConfigJSON}}</script>
@@ -159,6 +162,10 @@
         if (!data || !data.ok) { throw new Error("rejected"); }
         setPhase("done");
         el.status.textContent = s.passed;
+        // The quiz button belongs to the "still working" state; offering it
+        // next to "you're through" reads like the check failed.
+        if (el.toggle) { el.toggle.hidden = true; }
+        if (el.retryBox) { el.retryBox.hidden = true; }
         window.setTimeout(function () {
           window.location.replace(data.next || config.next || "/");
         }, 700);
@@ -233,6 +240,7 @@
       }
       el.rate.textContent = "";
       setPhase(next);
+      if (el.toggle) { el.toggle.hidden = next === "done"; }
       if (next === "done") {
         el.bar.value = 100;
         el.status.textContent = s.passed;

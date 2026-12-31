@@ -402,6 +402,8 @@ type pageData struct {
 	FooterText   string
 	ContactURL   string
 	ContactLabel string
+	FooterBy     string
+	FooterByURL  string
 	S            stringsUI
 }
 
@@ -480,8 +482,14 @@ func sanitizeNext(raw string) string {
 }
 
 func (h *Handler) langFor(r *http.Request) string {
+	// An explicit flag wins over the pack, which wins over the browser: a pack
+	// that pins a language should not flip per visitor, but an operator who
+	// forces one on the command line still has the last word.
 	if h.cfg.Lang != "" {
 		return h.cfg.Lang
+	}
+	if bv := h.brandView(); bv != nil && bv.lang != "" {
+		return bv.lang
 	}
 	return negotiateLang(r.Header.Get("Accept-Language"))
 }
@@ -677,6 +685,7 @@ func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, status int,
 		QuizQuestion: q.Question, Error: errText, ForceQuiz: forceQuiz,
 		VerifyPath: "/challenge/verify", Preview: h.cfg.Preview,
 		FooterText: bv.footerText, ContactURL: bv.contactURL, ContactLabel: contactLabel,
+		FooterBy: bv.footerBy, FooterByURL: bv.footerByURL,
 		S: s,
 	}
 

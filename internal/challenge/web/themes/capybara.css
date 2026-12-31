@@ -24,7 +24,7 @@ body {
   box-shadow: 0 18px 45px rgba(120, 80, 45, 0.10);
   text-align: center;
 }
-.mascot { width: 96px; height: 96px; object-fit: contain; margin-bottom: 4px; }
+.mascot { width: 168px; height: 168px; object-fit: contain; margin: -8px auto 2px; display: block; }
 .eyebrow { font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); margin-bottom: 6px; }
 h1 { font-size: 1.45rem; line-height: 1.35; margin: 0 0 10px; font-weight: 700; }
 p { margin: 0 0 14px; }
@@ -75,6 +75,10 @@ body[data-phase="done"] .mascot { transform: translateY(-2px); }
 .explain summary { cursor: pointer; color: var(--accent-strong); }
 .explain p { margin: 8px 0 0; line-height: 1.55; }
 .foot { margin: 18px 0 0; font-size: 0.74rem; color: var(--muted); }
+.foot-line { display: block; }
+.foot-main { letter-spacing: 0.02em; }
+.foot-by { margin-top: 5px; font-size: 0.68rem; opacity: 0.72; letter-spacing: 0.06em; }
+.foot-by a { border-bottom: 0; }
 .foot a { color: var(--accent-strong); text-decoration: none; border-bottom: 1px solid var(--border); }
 .preview {
   display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: center;
@@ -83,3 +87,9 @@ body[data-phase="done"] .mascot { transform: translateY(-2px); }
 }
 .preview-label { letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); }
 .preview button { padding: 5px 12px; font-size: 0.78rem; }
+
+@media (max-width: 420px) {
+  .mascot { width: 128px; height: 128px; }
+}
+/* Author display rules beat the UA [hidden] rule, so state it here. */
+[hidden] { display: none !important; }

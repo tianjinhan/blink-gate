@@ -2,8 +2,40 @@
 # It is a plain directory: copy it, edit the files, point -challenge-brand-dir
 # at the copy. Nothing in here is compiled into the binary.
 theme: capybara
+
+# Pin the page language here so the pack looks the same for every visitor;
+# -challenge-lang on the command line still overrides it.
+lang: en
+
 site_name: ""
-footer_text: "blink-gate · wink-sakura"
+footer_text: "blink-gate"
+footer_by: "Made by JinhanTian"
+footer_by_url: "https://github.com/tianjinhan"
 contact_url: ""
 contact_label: ""
 hide_mascot: false
+
+strings:
+  en:
+    title: "Quick check"
+    heading: "Just checking you're human"
+    lead: "Your browser is solving a tiny maths puzzle — usually a second or two. Nothing about you is collected or stored."
+    starting: "Solving…"
+    verifying: "Checking your answer…"
+    retrying: "That didn't work — trying once more"
+    retry: "Try again"
+    passed: "You're through — taking you back"
+    manual_hint: "The check didn't finish — try again, or answer a question instead"
+    quiz_toggle: "No JavaScript? Take the short quiz instead"
+    quiz_heading: "One quick question"
+    quiz_lead: "Answer this and you're through — no script needed."
+    quiz_label: "Answer"
+    quiz_submit: "Submit"
+    err_wrong: "Not quite — try again"
+    err_too_fast: "That was too quick — give it a moment and resubmit"
+    err_expired: "That took too long — here's a fresh one"
+    err_bad_token: "Something went stale — reloading"
+    err_rate: "Too many attempts — wait a minute"
+    explain_title: "Why am I seeing this?"
+    explain_body: "New visitors get a small check so scrapers and bulk crawlers can't just walk in. It costs your browser a fraction of a second and asks nothing about you: no account, no tracking, just a short-lived pass that lets you through."
+    contact: "Contact the site owner"

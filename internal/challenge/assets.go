@@ -16,6 +16,9 @@ type brandView struct {
 	footerText   string
 	contactURL   string
 	contactLabel string
+	footerBy     string
+	footerByURL  string
+	lang         string
 	hideMascot   bool
 	css          string
 	brandCSS     string
@@ -50,6 +53,9 @@ func (h *Handler) applyBrand(b *Brand) {
 		v.footerText = b.FooterText
 		v.contactURL = b.ContactURL
 		v.contactLabel = b.ContactLabel
+		v.footerBy = b.FooterBy
+		v.footerByURL = b.FooterByURL
+		v.lang = b.Lang
 		v.hideMascot = b.HideMascot
 		if b.CSS != "" {
 			v.css += "\n" + b.CSS

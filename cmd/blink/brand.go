@@ -30,11 +30,20 @@ const brandYAMLTemplate = `# Appearance pack for the blink-gate challenge page.
 # capybara (warm cream, illustration on) or clean (system colours, no art).
 theme: capybara
 
+# Pins the page language to en or zh-CN. Empty keeps following the browser,
+# and -challenge-lang on the command line overrides this either way.
+lang: ""
+
 # Replaces the label above the card. Empty uses the request's Host.
 site_name: ""
 
 # One short line under the card.
 footer_text: ""
+
+# A second, smaller line under footer_text — a credit. footer_by_url is https:
+# only and turns that line into a link.
+footer_by: ""
+footer_by_url: ""
 
 # Where a visitor can ask about the check. Only https: and mailto: are accepted.
 contact_url: ""

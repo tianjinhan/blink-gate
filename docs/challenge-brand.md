@@ -38,6 +38,10 @@ changes nothing.
 | `done.webp` / `.png` | illustration once the visitor is through | 512 KiB, 16–1024 px per side |
 | `fail.webp` / `.png` | illustration when the check gave up | 512 KiB, 16–1024 px per side |
 
+The built-in illustrations ship at 384×384 and are displayed at 168 px (128 px
+on narrow screens), so a pack's own art can be anywhere in the same range — a
+square 384 works well.
+
 `working`/`done`/`fail` are independent: supply one and the other two fall back
 to the illustrations compiled into the binary. When both `working.webp` and
 `working.png` exist, the WebP wins.
@@ -46,8 +50,11 @@ to the illustrations compiled into the binary. When both `working.webp` and
 
 ```yaml
 theme: capybara                 # capybara (default) or clean
+lang: en                        # en or zh-CN; empty follows the browser
 site_name: "example.org"        # label above the card; empty uses the Host
-footer_text: "Protected by blink-gate"
+footer_text: "blink-gate"       # small line under the card
+footer_by: "Made by JinhanTian" # second, smaller line — a credit
+footer_by_url: "https://github.com/tianjinhan"   # https: only; links footer_by
 contact_url: "mailto:ops@example.org"   # https: or mailto: only
 contact_label: "Write to us"
 hide_mascot: false              # keep the palette, drop the illustration
@@ -68,6 +75,15 @@ Copy keys available under `strings.<lang>`:
 `retry`, `passed`, `quiz_toggle`, `quiz_heading`, `quiz_lead`, `quiz_label`,
 `quiz_submit`, `err_wrong`, `err_too_fast`, `err_expired`, `err_bad_token`,
 `err_rate`, `explain_title`, `explain_body`, `contact`.
+
+`footer_text` is one line, `footer_by` is the smaller line under it: a credit
+that stays plain text unless `footer_by_url` (https only) is set, in which case
+it becomes a link with `rel="noopener noreferrer"`.
+
+`lang` pins the language for the pack instead of following each visitor's
+`Accept-Language`: a pack that ships English copy should not flip to Chinese
+because one reader has a Chinese browser. Precedence is
+`-challenge-lang` → `lang` in the pack → the browser's header.
 
 Languages are `en` and `zh-CN` (the page speaks those two). A pack that defines
 only `zh-CN` also covers a forced `zh` variant. Text is always rendered escaped
@@ -141,12 +157,14 @@ The page picks `zh-CN` when the browser asks for Chinese and `en` otherwise,
 now honouring q values: `en;q=0.9, zh-CN;q=0.8` gets English even though Chinese
 comes first in the string, and `zh;q=0` means "not Chinese, please". Force one
 language for the whole site with `-challenge-lang zh-CN` (or `en`, or `auto` to
-go back to the header).
+go back to the header), or pin it in the pack with `lang:` — the flag wins.
 
 ## Worked example
 
 [`examples/brand/wink-sakura/`](../examples/brand/wink-sakura/) is a complete
-pack: the same capybara in a sakura palette with three replaced illustrations.
+pack: the same full-body capybara in a sakura palette, three replaced
+illustrations, `lang: en`, English copy for every key, and a footer that reads
+`blink-gate` over `Made by JinhanTian`.
 
 ```bash
 blink brand preview examples/brand/wink-sakura
