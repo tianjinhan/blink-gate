@@ -18,14 +18,14 @@ services:
     restart: unless-stopped
 
   policy-check:
-    image: ${BLINK_IMAGE:-ghcr.io/tianjinhan/blink-gate:v0.9.0}
+    image: ${BLINK_IMAGE:-ghcr.io/tianjinhan/blink-gate:v0.10.0}
     command: ["check", "-validate", "-policy", "/etc/blink/policy.yaml"]
     volumes:
       - ./policy.yaml:/etc/blink/policy.yaml:ro
     restart: "no"
 
   blink:
-    image: ${BLINK_IMAGE:-ghcr.io/tianjinhan/blink-gate:v0.9.0}
+    image: ${BLINK_IMAGE:-ghcr.io/tianjinhan/blink-gate:v0.10.0}
     depends_on:
       app:
         condition: service_started
