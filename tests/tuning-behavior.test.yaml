@@ -1,0 +1,34 @@
+policy: policies/tuning-behavior.yaml
+
+cases:
+  - name: noisy UA denied on normal path
+    request: {ip: "198.51.100.1", ua: "NoisyBot/1.0", path: "/article"}
+    expect: {action: deny, rule: deny-noisy-ua}
+
+  - name: exclude path skips noisy rule on public path
+    request: {ip: "198.51.100.1", ua: "NoisyBot/1.0", path: "/public/feed"}
+    expect: {action: allow}
+
+  - name: ignored legacy rule no longer fires
+    request: {ip: "198.51.100.3", ua: "LegacyBot/1.0", path: "/"}
+    expect: {action: allow}
+
+  - name: shadow simulation rule logs candidate without enforcing
+    request: {ip: "203.0.113.10", ua: "CanaryBot/1.0", path: "/"}
+    expect: {action: allow, simulated_rule: shadow-canary}
+
+  - name: ratio 1 canary rule is enforced
+    request: {ip: "203.0.113.11", ua: "RolloutBot/1.0", path: "/"}
+    expect: {action: challenge, rule: full-rollout-canary}
+
+  - name: behavior honeypot penalty below threshold stays allow
+    request: {ip: "203.0.113.200", ua: "browser", path: "/p", events: [honeypot]}
+    expect: {action: allow}
+
+  - name: second honeypot penalty crosses behavior challenge threshold
+    request: {ip: "203.0.113.200", ua: "browser", path: "/p", events: [honeypot]}
+    expect: {action: challenge, rule: behavior-challenge}
+
+  - name: behavior half life decay drops below challenge threshold
+    request: {ip: "203.0.113.200", ua: "browser", path: "/p", advance: "10m"}
+    expect: {action: allow}

@@ -79,8 +79,8 @@ func resolveImports(rules []Rule, originDir, originLabel string, ctx *importCont
 			continue
 		}
 		// Import entries may not mix with rule fields.
-		if r.Name != "" || r.Action != "" || r.Weight != nil || r.Challenge != nil || r.Plugin != "" || r.Note != "" || !matchIsEmpty(r.Match) {
-			return nil, fmt.Errorf("import entry %q cannot also set name, action, weight, challenge, plugin, note or match", ref)
+		if r.Name != "" || r.Action != "" || r.Weight != nil || r.Challenge != nil || r.Plugin != "" || r.Note != "" || !matchIsEmpty(r.Match) || r.Exclude != nil || r.Simulation != nil {
+			return nil, fmt.Errorf("import entry %q cannot also set name, action, weight, challenge, plugin, note, match, exclude or simulation", ref)
 		}
 		if strings.HasPrefix(ref, "builtin:") {
 			name := strings.TrimSpace(strings.TrimPrefix(ref, "builtin:"))

@@ -1,5 +1,111 @@
 {
   "$defs": {
+    "behaviorPenalties": {
+      "additionalProperties": false,
+      "description": "Omitted keys keep their defaults; explicit 0 disables that penalty source. Pass-cookie holders never accumulate points.",
+      "properties": {
+        "challenge": {
+          "description": "Points added on a policy challenge verdict (default 0)",
+          "maximum": 1000000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "challenge_fail": {
+          "description": "Points added when a built-in challenge solve fails (default 10; 0 disables)",
+          "maximum": 1000000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "deny": {
+          "description": "Points added on a policy deny verdict (default 5; 0 disables)",
+          "maximum": 1000000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "honeypot": {
+          "description": "Points added on a fresh honeypot trap visit (default 10; 0 disables)",
+          "maximum": 1000000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rate_limit": {
+          "description": "Points added when limits rejects the request (default 5; 0 disables)",
+          "maximum": 1000000,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "behaviorSpec": {
+      "additionalProperties": false,
+      "description": "Optional active behavior penalty accumulator. Decay is computed lazily from the half-life; state lives in a bounded TTL-style in-memory table shared across SIGHUP reloads.",
+      "properties": {
+        "exempt_paths": {
+          "description": "Path regexes exempt from behavior score accumulation and behavior thresholds",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "half_life": {
+          "description": "Score half-life duration, \u003e= 1s (default 10m): points decay by half every half_life",
+          "type": "string"
+        },
+        "key": {
+          "description": "Tracking key: ip (default, /32 or /128) or ip_prefix (IPv4 /24, IPv6 /64)",
+          "enum": [
+            "",
+            "ip",
+            "ip_prefix"
+          ],
+          "type": "string"
+        },
+        "max_entries": {
+          "description": "Maximum tracked keys across all shards (default 65536, min 256; live entries are never evicted by floods)",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "penalties": {
+          "$ref": "#/$defs/behaviorPenalties"
+        },
+        "thresholds": {
+          "$ref": "#/$defs/behaviorThresholds"
+        }
+      },
+      "required": [
+        "thresholds"
+      ],
+      "type": "object"
+    },
+    "behaviorThresholds": {
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "challenge"
+          ]
+        },
+        {
+          "required": [
+            "deny"
+          ]
+        }
+      ],
+      "properties": {
+        "challenge": {
+          "description": "Escalate allow verdicts to challenge when decayed score reaches this value",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "deny": {
+          "description": "Escalate allow/challenge verdicts to deny when decayed score reaches this value (must exceed challenge when both set)",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "challengeSpec": {
       "additionalProperties": false,
       "description": "Per-rule challenge method and difficulty (action: challenge only).",
@@ -25,7 +131,7 @@
     },
     "importEntry": {
       "additionalProperties": false,
-      "description": "Import entry: mixes with no other keys (name, action, weight, challenge, plugin, note and match are all forbidden).",
+      "description": "Import entry: mixes with no other keys (name, action, weight, challenge, plugin, note, match, exclude and simulation are all forbidden).",
       "properties": {
         "import": {
           "description": "Local fragment filename (relative to policy dir, inside policy root) or builtin:\u003cname\u003e",
@@ -327,6 +433,10 @@
         "challenge": {
           "$ref": "#/$defs/challengeSpec"
         },
+        "exclude": {
+          "$ref": "#/$defs/match",
+          "description": "Negative condition block with the same syntax as match; when exclude matches the request this rule is skipped (also applies to weight rules and plugin rules)"
+        },
         "import": {
           "description": "Import-only entry key (not allowed together with other rule keys); normal rules use match",
           "type": "string"
@@ -345,6 +455,33 @@
         "plugin": {
           "description": "Declared plugins[].name; a rule may use plugin alone or together with match",
           "type": "string"
+        },
+        "simulation": {
+          "description": "Single-rule simulation / canary rollout: true (or ratio 0) reports matches as simulated without enforcing them; a ratio 0..1 or {ratio: r} enforces only for the deterministic sample of client IPs, reporting unsampled matches as simulated",
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "ratio": {
+                  "maximum": 1,
+                  "minimum": 0,
+                  "type": "number"
+                }
+              },
+              "required": [
+                "ratio"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "weight": {
           "description": "Score weight when matched (requires top-level thresholds; mutually exclusive with action)",
@@ -459,6 +596,9 @@
   "additionalProperties": false,
   "description": "JSON Schema for blink-gate policy.yaml files. Strict field names mirror the Go compiler; semantic checks (file imports, CIDR lists, GeoIP DBs) belong to `blink check -validate`.",
   "properties": {
+    "behavior": {
+      "$ref": "#/$defs/behaviorSpec"
+    },
     "default": {
       "description": "Action when no rule matches (default when omitted: challenge)",
       "enum": [
@@ -473,6 +613,14 @@
       "maximum": 1,
       "minimum": 0,
       "type": "number"
+    },
+    "ignore_rules": {
+      "description": "Rule names (from rules, imports or -packs-dir merges) to disable entirely without editing imported files; missing names produce a warning",
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "type": "array"
     },
     "limits": {
       "$ref": "#/$defs/limits"

@@ -14,7 +14,7 @@ rules:
     action: allow | challenge | deny  # OR use weight: <int> with top-level thresholds (§2.4)
     challenge: {method: pow, bits: 22}  # optional, only with action: challenge (§3)
     note: <optional, copied into the log>
-    match:
+    match:                             # conditions to match (see §4)
       ua:       [<regex>, ...]
       ip:       [<address or CIDR>, ...]
       asn:      [<number>, ...]        # autonomous system numbers, requires -geoip-asn (§4)
@@ -25,6 +25,8 @@ rules:
       query:    {<query key>: [<regex>, ...], ...}
       css_load: true | false           # CSS-probe cookie seen, requires -css-probe (§4)
       verified: [<provider>, ...]      # official ranges, reverse DNS or "challenge", see §4
+    exclude:                           # optional: same fields as match; when exclude ALSO matches, this rule is skipped (§3)
+    simulation: true                   # optional: shadow simulate (true) or canary ratio 0..1 / {ratio: 0.2} (§3)
 
 plugins:                     # optional WebAssembly plugins (§2.6)
   - name: <plugin name>
@@ -34,6 +36,15 @@ plugins:                     # optional WebAssembly plugins (§2.6)
 
   # Instead of an inline rule, pull in a built-in or local fragment (§2.3):
   - import: builtin:keep-internet-working
+
+# Optional rule-name filter applied after imports and -packs-dir merging (§2.8, base policy only):
+# ignore_rules: [bi-dotenv-deny]
+
+# Optional active behavior scoring with decay (§2.9, base policy only):
+# behavior:
+#   half_life: 5m
+#   penalties: {honeypot: 15, challenge_fail: 10, rate_limit: 5, deny: 5, challenge: 0}
+#   thresholds: {challenge: 30, deny: 60}
 
 # Optional score bands on top of thresholds (§2.4):
 # thresholds:
@@ -57,6 +68,8 @@ plugins:                     # optional WebAssembly plugins (§2.6)
 | `limits` | no | mapping | unset | Bounded per-client request rate limit (§2.5) |
 | `plugins` | no | list | `[]` | Declares WebAssembly plugin modules referenced by rule `plugin` (§2.6) |
 | `lists` | no | mapping `{name: {file: <rel path>, format: cidr}}` | `{}` | Local CIDR list files for `match.ip_list` (§2.7). Only allowed when loading a policy from a file on disk |
+| `ignore_rules` | no | list of rule names | `[]` | Removes rules by name after `import:` expansion and `-packs-dir` merging, before compilation (§2.8). Base policy file only; unknown names log a warning. `null` is rejected (only `ignore_rules: []` means empty) |
+| `behavior` | no | mapping | unset | Active per-client decaying penalty score and `challenge`/`deny` escalation thresholds (§2.9). Base policy file only |
 
 The defaults are deliberately cautious: leaving `mode` out gives you `shadow` (nothing is blocked), leaving `default` out gives you `challenge` (unknown requests are not let through). A half-written file under-blocks rather than over-blocks.
 
@@ -96,7 +109,7 @@ rules:
   - import: packs/local-training-deny.yaml   # relative to the base policy file
 ```
 
-An entry with `import:` must set **nothing else** (`name`, `action`, `weight`, `challenge`, `plugin`, `note` and `match` must all be omitted). Fragments on disk may contain only `version` (optional, must be `1` if present) and `rules:` — a fragment that tries to set `default`, `mode`, `enforce_ratio`, `thresholds` or `limits` is rejected, so an imported file can never flip your site out of `shadow` mode.
+An entry with `import:` must set **nothing else** (`name`, `action`, `weight`, `challenge`, `plugin`, `note`, `match`, `exclude` and `simulation` must all be omitted). Fragments on disk may contain only `version` (optional, must be `1` if present) and `rules:` — a fragment that tries to set `default`, `mode`, `enforce_ratio`, `thresholds`, `limits`, `ignore_rules` or `behavior` is rejected, so an imported file can never flip your site out of `shadow` mode.
 
 Two kinds of import source exist:
 
@@ -224,6 +237,44 @@ Full ABI specification, input encoding, SDKs and examples: [wasm-plugins.md](was
 - CIDR list contents are folded into the policy hash after canonical merging. Policies without `lists:` keep their historical hash.
 - Reloaded atomically on `SIGHUP`: a missing, unreadable, oversized or syntactically invalid list file (or a path escaping the policy directory) **refuses the whole policy reload**, keeping the previous policy and its previous CIDR lists serving.
 
+### 2.8 `ignore_rules` — disable named rules without editing fragments
+
+`ignore_rules: [<rule name>, ...]` filters out rules by their final compiled name **after** `import:` fragments and `-packs-dir` files are merged into `rules:`, and before duplicate-name checks and compilation. It works on inline rules, rules expanded from `builtin:` or local `import:` fragments, and rules merged from `-packs-dir`. Inline-only and offline tools (`blink check -validate`, `blink test`, `blink replay`, doctor) use the exact same filter.
+
+- Every entry must be a non-empty string. An explicit YAML `ignore_rules:` with `null` value is rejected (write `ignore_rules: []` to clear it).
+- Names that match no rule do **not** fail loading; blink emits a warning (`ignore_rules names rule "<name>" which is not present after imports/packs; nothing to ignore`) so a typo or a rule renamed in an upstream pack is visible in logs without taking the gate down. When rules are removed, a warning lists them (`ignore_rules disabled N rule(s): ...`).
+- Filtering changes the active rule set (so omitted `ignore_rules` never changes policy hash, while an effective filter removes those rules from compilation). Use it to drop one rule from a built-in or shared pack instead of forking the pack.
+
+### 2.9 `behavior` — decaying active penalties and escalation
+
+`behavior:` adds a bounded, in-memory penalty ledger per client key on top of stateless policy rules (fail2ban/CrowdSec-style short-term memory without an external daemon):
+
+```yaml
+behavior:
+  half_life: 5m            # duration >= 1s (default 10m): score halves after this interval
+  key: ip                  # ip (default, per IP) | ip_prefix (IPv4 /24, IPv6 /64)
+  max_entries: 65536       # >= 256; sharded 32 ways (>= 8 buckets per shard); full shards drop only dead entries (score < 0.05)
+  penalties:
+    honeypot: 10           # added only on a request that ACTUALLY hits a trap (not from cached honeypot flag)
+    challenge_fail: 10     # added from the built-in challenge endpoint when a solve fails (needs -challenge)
+    rate_limit: 5          # added on a request rejected by limits:
+    deny: 5                # added on a policy deny verdict (admin-ban returns before scoring)
+    challenge: 0           # added on a policy challenge verdict (explicit 0 disables)
+  thresholds:
+    challenge: 30          # score >= 30 escalates allow -> challenge
+    deny: 60               # score >= 60 escalates allow/challenge -> deny (thresholds block is REQUIRED, >=1 entry)
+  exempt_paths:
+    - "^/healthz$"
+```
+
+Semantics and anti-poisoning guarantees:
+
+- **Feedback-loop safe**: the score delta added by this request is computed from the verdict produced by `rules` + `limits` **before** behavior escalation is applied — behavior-denied requests never pile more `deny` penalties onto themselves on every retry. A policy `deny` is never downgraded by behavior; only `allow` (and `challenge` when reaching `thresholds.deny`) is escalated. Escalated verdicts carry rule name `behavior-challenge` or `behavior-deny` in `Verdict.Rule` / `X-Blink-Rule` and logs.
+- **Exemptions**: clients presenting a valid challenge pass cookie (`verified: [challenge]` present, or exempt via `exempt_paths`) are **neither scored nor penalised** and never get behavior-escalated (`BehaviorScore` left unset).
+- **Penalties optional pointers**: omitting a key in `penalties:` uses the defaults shown above (`deny: 5`, `challenge: 0`, `honeypot: 10`, `rate_limit: 5`, `challenge_fail: 10`); setting a key explicitly to `0` disables that source. All values must be `0..1000000` integers. `challenge_fail` events only fire from the live challenge server (`-challenge`) and are ignored for pass-cookie holders.
+- **Decay & bounds**: entries decay exponentially by `half_life` (`exp(-ln2 * dt / half_life)`), so a quiet client naturally drops below thresholds without timers or cleanup goroutines. Each of 32 shards holds up to `max(8, ceil(max_entries/32))` buckets; when a shard is full and an unseen key arrives, blink only evicts entries already decayed below `0.05` — never a live entry — so random-IP floods cannot flush real penalties. Unexpired manual bans are bounded separately (`4096` max, live entries never evicted by floods).
+- **Lifetime & concurrency**: scores and manual bans live in process memory. They survive `SIGHUP` policy reloads (inherited into the next compiled policy before atomic swap) and are cleared on process restart. Full per-shard mutexes make concurrent updates race-free. `thresholds` is required and must set `challenge` or `deny` to a positive integer; when both are > 0, `deny` must be greater than `challenge`. Pass-cookie holders and manual admin bans short-circuit earlier (a manual ban overrides every other verdict, including pass cookies).
+
 ## 3. Rules
 
 | Field | Required | Notes |
@@ -236,6 +287,8 @@ Full ABI specification, input encoding, SDKs and examples: [wasm-plugins.md](was
 | `challenge` | no | Mapping `{method: pow\|quiz\|metarefresh, bits: 4..30}` customising how this challenge is run; only valid with `action: challenge` |
 | `import` | no | `builtin:<name>` or a relative fragment path; must be the only key on the entry (§2.3) |
 | `plugin` | no | Name of a plugin declared under top-level `plugins:`. Runs after non-plugin `match` conditions pass; without `match:` it runs on every request reaching the rule |
+| `exclude` | no | Same condition fields as `match` (§4), must be non-empty. If `match` (or `plugin`) matches **and** `exclude` matches, this rule does not fire (it acts as a per-rule allowlist exception). `verified` inside `exclude` also supports `challenge` |
+| `simulation` | no | `true` / `false`, a number `0..1` (ratio), or `{ratio: <0..1>}`. Runs the rule as shadow/canary (see below) |
 
 ### Matching semantics
 
@@ -259,6 +312,14 @@ Only allowed when `action: challenge` (rejected on `allow`, `deny` and `weight` 
 - **Between rules:** by default top-down, **first match wins**. Order is priority; an `allow` above a `deny` wins. With `thresholds:` configured, explicit `action` rules still win first-match in pass 1, and `weight` rules accumulate in pass 2 (§2.4).
 - **Within a rule:** different fields are **AND**.
 - **Within a field:** multiple values are **OR**.
+- **`exclude` veto:** a rule matches its base condition only when `match` (and `plugin`, if set) matches AND (`exclude` is absent OR `exclude` does not match). `exclude` is never a separate rule or action.
+
+#### `simulation:` on a rule — shadow logging and single-rule canary rollout
+
+- `simulation: true` (or `0`): the rule still **evaluates and records** matches (`Verdict.Simulated` — up to 8 per request, exposed via `X-Blink-Simulated: <comma-separated rule names>` on `/check`, `simulated` array in JSONL decision logs, `blink admin rules` counters, and `blink test` rule coverage via `expect.simulated_rule`), but its `action`/`weight` is **not** applied to the request's verdict — evaluation continues to later rules / `default`.
+- `simulation: <r>` or `simulation: {ratio: <r>}` with `0 < r < 1`: a deterministic hash of `"blink.rule-sim.v1/<rule>/<ip>"` decides whether this client IP is in the rule's sample. **Sampled** clients get the real rule effect (like an ordinary rule); **unsampled** clients skip the rule (continuing to later rules/default) and see the candidate match in `simulated` / `X-Blink-Simulated`. The sample never flips over time for the same IP and rule name.
+- `simulation: false` (or omitted) disables simulation; unknown keys in `{ratio: ...}` or out-of-range ratios outside `0..1` fail compilation. `simulation` works on `action` rules and `weight` rules alike. Because simulated matches are recorded on non-enforcing verdicts even when `mode: enforce` and `enforce_ratio` sample the client in, you can measure a new deny/challenge rule's blast radius before enforcing it.
+- Note: simulation changes enforcement of the simulated rule only; if `behavior:` is enabled, an unsampled/hard rule that did not fire produces no policy verdict for behavior scoring either (weight penalties are also skipped for unsampled matches).
 
 A rule with both `ip` and `path` matches only when the address is in range **and** the path matches.
 

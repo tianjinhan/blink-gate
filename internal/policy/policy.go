@@ -65,6 +65,8 @@ type File struct {
 	Limits       *Limits             `yaml:"limits"`
 	Lists        map[string]ListSpec `yaml:"lists,omitempty"`
 	Plugins      []PluginSpec        `yaml:"plugins,omitempty"`
+	IgnoreRules  []string            `yaml:"ignore_rules,omitempty"`
+	Behavior     *BehaviorSpec       `yaml:"behavior,omitempty"`
 	Rules        []Rule              `yaml:"rules"`
 }
 
@@ -75,14 +77,16 @@ type Thresholds struct {
 }
 
 type Rule struct {
-	Name      string         `yaml:"name"`
-	Action    Action         `yaml:"action"`
-	Weight    *int           `yaml:"weight,omitempty"`
-	Challenge *ChallengeSpec `yaml:"challenge,omitempty"`
-	Import    string         `yaml:"import,omitempty"`
-	Plugin    string         `yaml:"plugin,omitempty"`
-	Note      string         `yaml:"note,omitempty"`
-	Match     Match          `yaml:"match,omitempty"`
+	Name       string          `yaml:"name"`
+	Action     Action          `yaml:"action"`
+	Weight     *int            `yaml:"weight,omitempty"`
+	Challenge  *ChallengeSpec  `yaml:"challenge,omitempty"`
+	Import     string          `yaml:"import,omitempty"`
+	Plugin     string          `yaml:"plugin,omitempty"`
+	Note       string          `yaml:"note,omitempty"`
+	Match      Match           `yaml:"match,omitempty"`
+	Exclude    *Match          `yaml:"exclude,omitempty"`
+	Simulation *SimulationSpec `yaml:"simulation,omitempty"`
 }
 
 type Match struct {
@@ -118,12 +122,7 @@ type queryCond struct {
 	res []*regexp.Regexp
 }
 
-type compiledRule struct {
-	name      string
-	action    Action
-	weight    int
-	isWeight  bool
-	note      string
+type matchConds struct {
 	uas       []*regexp.Regexp
 	paths     []*regexp.Regexp
 	hosts     []*regexp.Regexp
@@ -137,8 +136,21 @@ type compiledRule struct {
 	countries []string
 	honeypot  *bool
 	verified  []string
-	plugin    string
-	challenge *ChallengeSpec
+}
+
+type compiledRule struct {
+	matchConds
+	exclude    matchConds
+	hasExclude bool
+	hasSim     bool
+	simRatio   float64
+	name       string
+	action     Action
+	weight     int
+	isWeight   bool
+	note       string
+	plugin     string
+	challenge  *ChallengeSpec
 }
 
 type ASNLookup interface {
@@ -158,6 +170,8 @@ type Policy struct {
 	country      CountryLookup
 	lists        map[string]*cidrSet
 	limiter      *rateLimiter
+	behavior     *compiledBehavior
+	bans         *banTable
 	thresholds   *Thresholds
 	tiers        []compiledTier
 	scoring      bool
@@ -185,10 +199,8 @@ func (p *Policy) UsesVerifiedProvider(name string) bool {
 		return false
 	}
 	for _, cr := range p.Rules {
-		for _, v := range cr.verified {
-			if v == name {
-				return true
-			}
+		if containsString(cr.verified, name) || containsString(cr.exclude.verified, name) {
+			return true
 		}
 	}
 	return false
@@ -201,7 +213,8 @@ func (p *Policy) MissingRangeProviders(s *verify.Set) []string {
 	seen := make(map[string]bool)
 	var missing []string
 	for _, cr := range p.Rules {
-		for _, name := range cr.verified {
+		both := append(append([]string(nil), cr.verified...), cr.exclude.verified...)
+		for _, name := range both {
 			if seen[name] || name == "challenge" || rdns.Supported(name) {
 				continue
 			}
@@ -230,7 +243,7 @@ func (p *Policy) Country() CountryLookup     { return p.country }
 // UsesCountry reports whether any rule uses match.country.
 func (p *Policy) UsesCountry() bool {
 	for _, cr := range p.Rules {
-		if len(cr.countries) > 0 {
+		if len(cr.countries) > 0 || len(cr.exclude.countries) > 0 {
 			return true
 		}
 	}
@@ -250,7 +263,7 @@ func (p *Policy) ListNames() []string {
 // UsesHoneypot reports whether any rule matches on the honeypot signal.
 func (p *Policy) UsesHoneypot() bool {
 	for _, cr := range p.Rules {
-		if cr.honeypot != nil {
+		if cr.honeypot != nil || cr.exclude.honeypot != nil {
 			return true
 		}
 	}
@@ -259,7 +272,7 @@ func (p *Policy) UsesHoneypot() bool {
 
 func (p *Policy) UsesASN() bool {
 	for _, cr := range p.Rules {
-		if len(cr.asns) > 0 {
+		if len(cr.asns) > 0 || len(cr.exclude.asns) > 0 {
 			return true
 		}
 	}
@@ -268,7 +281,7 @@ func (p *Policy) UsesASN() bool {
 
 func (p *Policy) UsesCSSLoad() bool {
 	for _, cr := range p.Rules {
-		if cr.cssLoad != nil {
+		if cr.cssLoad != nil || cr.exclude.cssLoad != nil {
 			return true
 		}
 	}
@@ -277,7 +290,7 @@ func (p *Policy) UsesCSSLoad() bool {
 
 func (p *Policy) UsesMethod() bool {
 	for _, cr := range p.Rules {
-		if len(cr.methods) > 0 {
+		if len(cr.methods) > 0 || len(cr.exclude.methods) > 0 {
 			return true
 		}
 	}
@@ -286,7 +299,7 @@ func (p *Policy) UsesMethod() bool {
 
 func (p *Policy) UsesHeadersOrQuery() bool {
 	for _, cr := range p.Rules {
-		if len(cr.headers) > 0 || len(cr.queries) > 0 {
+		if len(cr.headers) > 0 || len(cr.queries) > 0 || len(cr.exclude.headers) > 0 || len(cr.exclude.queries) > 0 {
 			return true
 		}
 	}
@@ -306,7 +319,8 @@ func (p *Policy) ImportsResolved() int {
 func (p *Policy) RDNSProviders() []string {
 	seen := map[string]bool{}
 	for _, r := range p.Rules {
-		for _, name := range r.verified {
+		both := append(append([]string(nil), r.verified...), r.exclude.verified...)
+		for _, name := range both {
 			if rdns.Supported(name) && name != "challenge" {
 				seen[name] = true
 			}
@@ -486,7 +500,7 @@ func compileFile(f File, hashBytes []byte, verifiers *verify.Set, rootDir string
 		hashInput = append(append([]byte(nil), hashInput...), listHash...)
 	}
 	sum := sha256.Sum256(hashInput)
-	p := &Policy{Version: f.Version, Rules: make([]*compiledRule, 0, len(f.Rules)), hash: hex.EncodeToString(sum[:])}
+	p := &Policy{Version: f.Version, Rules: make([]*compiledRule, 0, len(f.Rules)), hash: hex.EncodeToString(sum[:]), bans: newBanTable()}
 	p.verifiers.Store(verifiers)
 	p.lists = lists
 	p.pluginCfg = pluginCfg
@@ -552,6 +566,56 @@ func compileFile(f File, hashBytes []byte, verifiers *verify.Set, rootDir string
 		p.hasLimits = true
 	}
 
+	if len(f.IgnoreRules) > 0 {
+		ignoreSet := make(map[string]bool, len(f.IgnoreRules))
+		for _, raw := range f.IgnoreRules {
+			name := strings.TrimSpace(raw)
+			if name == "" || name != raw {
+				if name == "" {
+					return nil, fmt.Errorf("ignore_rules entries must be non-empty rule names")
+				}
+			}
+			ignoreSet[name] = true
+		}
+		allNames := make(map[string]bool, len(f.Rules))
+		for _, r := range f.Rules {
+			if r.Name != "" {
+				allNames[r.Name] = true
+			}
+		}
+		var unknown []string
+		for name := range ignoreSet {
+			if !allNames[name] {
+				unknown = append(unknown, name)
+			}
+		}
+		sort.Strings(unknown)
+		for _, name := range unknown {
+			p.warnings = append(p.warnings, fmt.Sprintf("ignore_rules names rule %q which is not present after imports/packs; nothing to ignore", name))
+		}
+		kept := make([]Rule, 0, len(f.Rules))
+		var removed []string
+		for _, r := range f.Rules {
+			if ignoreSet[r.Name] {
+				removed = append(removed, r.Name)
+				continue
+			}
+			kept = append(kept, r)
+		}
+		sort.Strings(removed)
+		if len(removed) > 0 {
+			p.warnings = append(p.warnings, fmt.Sprintf("ignore_rules disabled %d rule(s): %s", len(removed), strings.Join(removed, ", ")))
+		}
+		f.Rules = kept
+	}
+	if f.Behavior != nil {
+		cb, err := compileBehavior(f.Behavior)
+		if err != nil {
+			return nil, err
+		}
+		p.behavior = cb
+	}
+
 	seen := make(map[string]bool, len(f.Rules))
 	for i, r := range f.Rules {
 		idx := i + 1
@@ -605,25 +669,31 @@ func compileFile(f File, hashBytes []byte, verifiers *verify.Set, rootDir string
 			return nil, fmt.Errorf("rule %q has no match condition, so it would catch every request", r.Name)
 		}
 		cr.plugin = rp
-		if err := cr.compileMatch(r.Name, r.Match, lists); err != nil {
+		mc, err := p.buildMatchConds(r.Name, "match", r.Match, lists)
+		if err != nil {
 			return nil, err
 		}
-		for _, name := range r.Match.Verified {
-			provider := strings.ToLower(strings.TrimSpace(name))
-			if provider == "" {
-				return nil, fmt.Errorf("rule %q has an empty verified provider", r.Name)
+		cr.matchConds = mc
+		if r.Exclude != nil {
+			if matchIsEmpty(*r.Exclude) {
+				return nil, fmt.Errorf("rule %q has an empty exclude block (it would veto every request matching match)", r.Name)
 			}
-			if provider == "challenge" {
-				cr.verified = append(cr.verified, provider)
-				continue
+			ec, err := p.buildMatchConds(r.Name, "exclude", *r.Exclude, lists)
+			if err != nil {
+				return nil, err
 			}
-			if !p.Verifiers().Has(provider) && !rdns.Supported(provider) {
-				return nil, fmt.Errorf("rule %q wants verified provider %q, which is neither in the range table nor DNS-verified; known providers in the range table: %s (refresh with `make verifiers`), reverse-DNS providers: %s, plus the built-in challenge pass (verified: [challenge])",
-					r.Name, provider, strings.Join(p.Verifiers().Providers(), ", "), strings.Join(rdns.ProviderNames(), ", "))
-			}
-			cr.verified = append(cr.verified, provider)
+			cr.exclude = ec
+			cr.hasExclude = true
 		}
-		if len(cr.headers) > 0 {
+		if r.Simulation != nil && r.Simulation.Enabled {
+			if r.Simulation.Ratio < 0 || r.Simulation.Ratio > 1 {
+				return nil, fmt.Errorf("rule %q simulation.ratio must be between 0 and 1", r.Name)
+			}
+			cr.hasSim = true
+			cr.simRatio = r.Simulation.Ratio
+			p.warnings = append(p.warnings, fmt.Sprintf("rule %q simulation enabled (ratio %g): unsampled matches are reported as simulated and do not affect the verdict", r.Name, r.Simulation.Ratio))
+		}
+		if len(cr.headers) > 0 || len(cr.exclude.headers) > 0 {
 			p.hasHeaderMap = true
 		}
 		p.Rules = append(p.Rules, cr)
@@ -631,42 +701,47 @@ func compileFile(f File, hashBytes []byte, verifiers *verify.Set, rootDir string
 	return p, nil
 }
 
-func (cr *compiledRule) compileMatch(ruleName string, m Match, lists map[string]*cidrSet) error {
+func (p *Policy) buildMatchConds(ruleName, field string, m Match, lists map[string]*cidrSet) (matchConds, error) {
+	mc := matchConds{}
+	label := ruleName
+	if field == "exclude" {
+		label = ruleName + " (exclude)"
+	}
 	for _, expr := range m.UA {
 		re, err := regexp.Compile("(?i)" + expr)
 		if err != nil {
-			return fmt.Errorf("rule %q has an invalid ua regex %q: %w", ruleName, expr, err)
+			return matchConds{}, fmt.Errorf("rule %q has an invalid ua regex %q: %w", label, expr, err)
 		}
-		cr.uas = append(cr.uas, re)
+		mc.uas = append(mc.uas, re)
 	}
 	for _, expr := range m.Path {
 		re, err := regexp.Compile(expr)
 		if err != nil {
-			return fmt.Errorf("rule %q has an invalid path regex %q: %w", ruleName, expr, err)
+			return matchConds{}, fmt.Errorf("rule %q has an invalid path regex %q: %w", label, expr, err)
 		}
-		cr.paths = append(cr.paths, re)
+		mc.paths = append(mc.paths, re)
 	}
 	for _, expr := range m.Host {
 		re, err := regexp.Compile("(?i)" + expr)
 		if err != nil {
-			return fmt.Errorf("rule %q has an invalid host regex %q: %w", ruleName, expr, err)
+			return matchConds{}, fmt.Errorf("rule %q has an invalid host regex %q: %w", label, expr, err)
 		}
-		cr.hosts = append(cr.hosts, re)
+		mc.hosts = append(mc.hosts, re)
 	}
 	for _, cidr := range m.IP {
 		pfx, err := parsePrefix(cidr)
 		if err != nil {
-			return fmt.Errorf("rule %q has an invalid ip %q: %w", ruleName, cidr, err)
+			return matchConds{}, fmt.Errorf("rule %q has an invalid ip %q: %w", label, cidr, err)
 		}
-		cr.ips = append(cr.ips, pfx)
+		mc.ips = append(mc.ips, pfx)
 	}
 	for _, mth := range m.Method {
 		v := strings.ToUpper(strings.TrimSpace(mth))
 		if !validToken(v) || len(v) > 64 {
-			return fmt.Errorf("rule %q has an invalid HTTP method %q", ruleName, mth)
+			return matchConds{}, fmt.Errorf("rule %q has an invalid HTTP method %q", label, mth)
 		}
-		if !containsString(cr.methods, v) {
-			cr.methods = append(cr.methods, v)
+		if !containsString(mc.methods, v) {
+			mc.methods = append(mc.methods, v)
 		}
 	}
 
@@ -679,21 +754,21 @@ func (cr *compiledRule) compileMatch(ruleName string, m Match, lists map[string]
 	for _, k := range headerKeys {
 		kc := canonicalHeader(k)
 		if kc == "" {
-			return fmt.Errorf("rule %q has an invalid HTTP header name %q", ruleName, k)
+			return matchConds{}, fmt.Errorf("rule %q has an invalid HTTP header name %q", label, k)
 		}
 		if seenHeader[kc] {
-			return fmt.Errorf("rule %q lists header %q twice under different capitalisations", ruleName, kc)
+			return matchConds{}, fmt.Errorf("rule %q lists header %q twice under different capitalisations", label, kc)
 		}
 		seenHeader[kc] = true
 		pats := m.Headers[k]
 		if len(pats) == 0 {
-			return fmt.Errorf("rule %q header %q has an empty regex list", ruleName, kc)
+			return matchConds{}, fmt.Errorf("rule %q header %q has an empty regex list", label, kc)
 		}
 		res, err := compileListRegex(pats)
 		if err != nil {
-			return fmt.Errorf("rule %q header %q: %w", ruleName, kc, err)
+			return matchConds{}, fmt.Errorf("rule %q header %q: %w", label, kc, err)
 		}
-		cr.headers = append(cr.headers, headerCond{keyLower: strings.ToLower(kc), res: res})
+		mc.headers = append(mc.headers, headerCond{keyLower: strings.ToLower(kc), res: res})
 	}
 
 	queryKeys := make([]string, 0, len(m.Query))
@@ -703,65 +778,80 @@ func (cr *compiledRule) compileMatch(ruleName string, m Match, lists map[string]
 	sort.Strings(queryKeys)
 	for _, k := range queryKeys {
 		if k == "" || len(k) > 128 || strings.ContainsAny(k, "=&\r\n\x00") {
-			return fmt.Errorf("rule %q has an invalid query parameter name %q", ruleName, k)
+			return matchConds{}, fmt.Errorf("rule %q has an invalid query parameter name %q", label, k)
 		}
 		pats := m.Query[k]
 		if len(pats) == 0 {
-			return fmt.Errorf("rule %q query parameter %q has an empty regex list", ruleName, k)
+			return matchConds{}, fmt.Errorf("rule %q query parameter %q has an empty regex list", label, k)
 		}
 		res, err := compileListRegex(pats)
 		if err != nil {
-			return fmt.Errorf("rule %q query parameter %q: %w", ruleName, k, err)
+			return matchConds{}, fmt.Errorf("rule %q query parameter %q: %w", label, k, err)
 		}
-		cr.queries = append(cr.queries, queryCond{key: k, res: res})
+		mc.queries = append(mc.queries, queryCond{key: k, res: res})
 	}
 
 	if m.CSSLoad != nil {
 		v := *m.CSSLoad
-		cr.cssLoad = &v
+		mc.cssLoad = &v
 	}
 	if m.Honeypot != nil {
 		v := *m.Honeypot
-		cr.honeypot = &v
+		mc.honeypot = &v
 	}
 	seenList := make(map[string]bool, len(m.IPList))
 	for _, ln := range m.IPList {
 		ln = strings.TrimSpace(ln)
 		if ln == "" {
-			return fmt.Errorf("rule %q has an empty ip_list name", ruleName)
+			return matchConds{}, fmt.Errorf("rule %q has an empty ip_list name", label)
 		}
 		set, ok := lists[ln]
 		if !ok {
-			return fmt.Errorf("rule %q references CIDR list %q which is not declared under top-level lists: (available: %s)", ruleName, ln, strings.Join(sortedListNames(lists), ", "))
+			return matchConds{}, fmt.Errorf("rule %q references CIDR list %q which is not declared under top-level lists: (available: %s)", label, ln, strings.Join(sortedListNames(lists), ", "))
 		}
 		if !seenList[ln] {
 			seenList[ln] = true
-			cr.ipSets = append(cr.ipSets, set)
+			mc.ipSets = append(mc.ipSets, set)
 		}
 	}
 	seenCountry := make(map[string]bool, len(m.Country))
 	for _, c := range m.Country {
 		code := strings.ToUpper(strings.TrimSpace(c))
 		if len(code) != 2 || code[0] < 'A' || code[0] > 'Z' || code[1] < 'A' || code[1] > 'Z' {
-			return fmt.Errorf("rule %q has an invalid country code %q (want 2-letter ISO code like CN, US, DE)", ruleName, c)
+			return matchConds{}, fmt.Errorf("rule %q has an invalid country code %q (want 2-letter ISO code like CN, US, DE)", label, c)
 		}
 		if !seenCountry[code] {
 			seenCountry[code] = true
-			cr.countries = append(cr.countries, code)
+			mc.countries = append(mc.countries, code)
 		}
 	}
 
 	seenASN := make(map[int]bool, len(m.ASN))
 	for _, a := range m.ASN {
 		if a <= 0 || uint64(a) > 4294967295 {
-			return fmt.Errorf("rule %q has an invalid asn %d (want 1..4294967295)", ruleName, a)
+			return matchConds{}, fmt.Errorf("rule %q has an invalid asn %d (want 1..4294967295)", label, a)
 		}
 		if !seenASN[a] {
 			seenASN[a] = true
-			cr.asns = append(cr.asns, a)
+			mc.asns = append(mc.asns, a)
 		}
 	}
-	return nil
+	for _, name := range m.Verified {
+		provider := strings.ToLower(strings.TrimSpace(name))
+		if provider == "" {
+			return matchConds{}, fmt.Errorf("rule %q has an empty verified provider (%s)", ruleName, field)
+		}
+		if provider == "challenge" {
+			mc.verified = append(mc.verified, provider)
+			continue
+		}
+		if !p.Verifiers().Has(provider) && !rdns.Supported(provider) {
+			return matchConds{}, fmt.Errorf("rule %q (%s) wants verified provider %q, which is neither in the range table nor DNS-verified; known providers in the range table: %s (refresh with `make verifiers`), reverse-DNS providers: %s, plus the built-in challenge pass (verified: [challenge])",
+				ruleName, field, provider, strings.Join(p.Verifiers().Providers(), ", "), strings.Join(rdns.ProviderNames(), ", "))
+		}
+		mc.verified = append(mc.verified, provider)
+	}
+	return mc, nil
 }
 
 func sortedListNames(lists map[string]*cidrSet) []string {

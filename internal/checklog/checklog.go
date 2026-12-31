@@ -87,6 +87,12 @@ type Entry struct {
 	CSSLoad bool `json:"css_load,omitempty"`
 	// Score is the weight sum when the policy uses `thresholds` scoring.
 	Score *int `json:"score,omitempty"`
+	// Simulated lists rule names whose conditions matched but were held back by
+	// `simulation` for this request.
+	Simulated []string `json:"simulated,omitempty"`
+	// BehaviorScore is the decayed behavior penalty score after this request
+	// (present only when policy behavior: applies).
+	BehaviorScore *float64 `json:"behavior_score,omitempty"`
 }
 
 // Logger is a concurrency-safe JSONL writer with a bounded queue.

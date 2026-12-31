@@ -1,0 +1,59 @@
+# Tuning and gradual rollout example (v0.10.2+): safety tuning with ignore_rules
+# and exclude, single-rule canary simulation, and active behavior penalties.
+version: 1
+default: allow
+mode: shadow
+
+# Disable specific rules pulled from imported packs (or packs-dir) by exact name
+# without editing the imported fragment. Unknown names only log a warning.
+ignore_rules:
+  - bi-dotenv-deny
+
+behavior:
+  # Score decays by half every 5m; state is in memory and survives SIGHUP reloads.
+  half_life: 5m
+  # Track individual client IPs (default); use ip_prefix for IPv4 /24, IPv6 /64.
+  key: ip
+  max_entries: 65536
+  penalties:
+    honeypot: 15        # a fresh visit to a honeypot trap (requires -honeypot)
+    challenge_fail: 10  # a failed built-in challenge solve (requires -challenge)
+    rate_limit: 5       # a request rejected by limits:
+    deny: 5             # a policy deny verdict (pass-cookie holders exempt)
+    challenge: 0        # optionally penalise unresolved challenge verdicts
+  thresholds:
+    challenge: 30       # allow verdicts escalate to challenge at score >= 30
+    deny: 60            # allow/challenge verdicts escalate to deny at score >= 60
+  exempt_paths:
+    - "^/healthz$"
+
+rules:
+  - import: builtin:sensitive-files-deny
+
+  # Exclude block uses the exact same syntax as match (AND across fields,
+  # OR within a list). If exclude matches, this rule is skipped for the request.
+  - name: challenge-scrapers
+    action: challenge
+    match:
+      ua: ["(?i)scraper|spider"]
+    exclude:
+      verified: [googlebot, bingbot]
+      path: ["^/public-feed/"]
+
+  # Shadow simulation: every match is logged and shown in X-Blink-Simulated,
+  # admin counters and `blink test` coverage, but never enforced by itself.
+  - name: shadow-aggressive-deny
+    action: deny
+    simulation: true
+    match:
+      headers:
+        x-batch-job: ["yes"]
+
+  # Single-rule canary: enforce this rule for a stable 20% of client IPs.
+  # Unsampled clients fall through to the remaining rules as if it had not
+  # fired, while the candidate match is reported as simulated.
+  - name: canary-challenge-suspect-ua
+    action: challenge
+    simulation: {ratio: 0.2}
+    match:
+      ua: ["(?i)curl|wget"]

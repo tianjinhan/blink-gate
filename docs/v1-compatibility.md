@@ -8,8 +8,8 @@ Once a release guarantees v1 compatibility, a policy that loads and compiles on 
 
 Frozen surface:
 
-- **Top-level fields**: `version`, `mode`, `default`, `enforce_ratio`, `thresholds` (`challenge`, `deny`, `tiers`), `limits` (`key`, `rate_per_min`, `burst`, `window_min`, `action`, `exempt_paths`, `max_entries`), `plugins` (`name`, `wasm`, `config`, `on_error`, `timeout_ms`), `lists` (`file`, `format`), `import`, `rules`.
-- **Rule fields**: `name`, `action` (`allow` / `challenge` / `deny`), `weight`, `challenge` (`method`, `bits`), `plugin`, `note`, `match`, `import`.
+- **Top-level fields**: `version`, `mode`, `default`, `enforce_ratio`, `thresholds` (`challenge`, `deny`, `tiers`), `limits` (`key`, `rate_per_min`, `burst`, `window_min`, `action`, `exempt_paths`, `max_entries`), `plugins` (`name`, `wasm`, `config`, `on_error`, `timeout_ms`), `lists` (`file`, `format`), `import`, `rules`, plus additive optional `ignore_rules` and `behavior` (`half_life`, `key`, `max_entries`, `penalties`, `thresholds`, `exempt_paths`) added in `v0.10.2` (base policy file only).
+- **Rule fields**: `name`, `action` (`allow` / `challenge` / `deny`), `weight`, `challenge` (`method`, `bits`), `plugin`, `note`, `match`, `import`, plus additive optional `exclude` and `simulation` added in `v0.10.2`. All four v0.10.2 additions are strictly optional: policies omitting them compile to the **exact same hash and verdicts** as before `v0.10.2` (guarded by golden hash tests).
 - **Match conditions**: `ua`, `ua_regex`, `ip`, `ip_cidr`, `ip_list`, `asn`, `country`, `honeypot`, `verified`, `method`, `host`, `path_prefix`, `path_regex`, `query`, `header`, `css_load`, `ratio` (with `verified`). Missing input data (e.g. no GeoIP DB loaded, missing request header) means *condition does not match* — never *policy error*.
 - **Default values** when omitted:
   - `mode: shadow` (logs and evaluates, never blocks on the wire)
@@ -18,10 +18,12 @@ Frozen surface:
   - `tiers.action: challenge` when a tier entry omits `action`
   - `limits.burst` defaults to `rate_per_min`; `limits.max_entries: 0` selects the default 65536 buckets
   - WASM plugin `on_error` omitted selects `skip` (plugin error leaves other rules and score unaffected)
+  - `behavior.half_life` defaults to `10m` (min `1s`), `behavior.key` to `ip`, `behavior.max_entries` to `65536` (min `256`); `behavior.penalties` defaults to `{deny: 5, challenge: 0, honeypot: 10, rate_limit: 5, challenge_fail: 10}` (an explicit `0` disables that penalty)
 - **Evaluation order**:
   - Non-scoring policies (no `thresholds`): hard rules (`action:` without `weight:`) run top-to-bottom, first match wins; unmatched requests fall back to `default`.
   - Scoring policies (with `thresholds`): non-weight hard rules are evaluated first in order (first hit decides immediately). Only if no hard rule matched are `weight` values summed, then compared against `thresholds.deny` (>0, score ≥ deny), `thresholds.tiers` (score bands, highest matching band), `thresholds.challenge` (>0, score ≥ challenge), and finally `default`.
-  - `limits` rate buckets run **last** on the resulting verdict, and only after exempting: visitors holding a verified challenge pass cookie, requests with invalid/absent client IP, and `exempt_paths` matches. A rate-limit hit never upgrades an `allow` to `deny` — it applies `limits.action` (default `challenge`, or `deny` when configured; `deny` verdicts stay `deny`).
+  - `limits` rate buckets run after rules on the resulting verdict, and only after exempting: visitors holding a verified challenge pass cookie, requests with invalid/absent client IP, and `limits.exempt_paths` matches. A rate-limit hit never upgrades an `allow` to `deny` — it applies `limits.action` (default `challenge`, or `deny` when configured; `deny` verdicts stay `deny`).
+  - With v0.10.2 additions enabled: manual admin bans (`admin-ban`) are checked before rules; rule `simulation` skips unsampled/fully-simulated rules without changing the verdict (recording `Verdict.Simulated`); and after rules and `limits`, `behavior` thresholds (`behavior-challenge` / `behavior-deny`) may **only escalate** non-deny verdicts for non-exempt clients. Omitting these features leaves evaluation identical to pre-v0.10.2.
 - **Pass-cookie semantics**: a valid `blink_pass` cookie is verified against HMAC signing keys, client binding (per cookie settings), TTL and original challenge method. Passing verification appends `"challenge"` to `verified` on the request — **policy rules must explicitly allow `verified: [challenge]`** to let pass-cookie holders through a `default: challenge` or scoring policy. The compiler never silently bypasses policy rules for cookie holders.
 
 ## Machine-readable JSON Schema
@@ -43,7 +45,7 @@ blink schema -out schema/policy-v1.schema.json
 
 Use it in an editor with `yaml-language-server` (`# yaml-language-server: $schema=./schema/policy-v1.schema.json` at the top of your policy YAML, or via VS Code `yaml.schemas` settings) or in CI to check JSON-converted policies. JSON Schema validates structure and allowed values; `blink check -validate` remains the authoritative check because it also compiles regexes, resolves `import:` fragments and packs, loads CIDR list files and checks WASM file hashes.
 
-`internal/policy/schema_test.go` verifies via reflection that every YAML field on `File`, `Rule`, `Match`, `Thresholds`, `Tier`, `ChallengeSpec`, `Limits`, `PluginSpec` and `ListSpec` exists in the schema with zero drift — adding a compiler field without updating the schema breaks `go test`. The same test compiles all repository example policies against the schema (positive cases) and 12 malformed policies that must be rejected (negative cases).
+`internal/policy/schema_test.go` verifies via reflection that every YAML field on `File`, `Rule`, `Match`, `Thresholds`, `Tier`, `ChallengeSpec`, `Limits`, `PluginSpec`, `ListSpec`, `BehaviorSpec`, `BehaviorPenalties` and `BehaviorThresholds` exists in the schema with zero drift (`simulation` is validated as a bool/number/object `oneOf` and exercised by compile tests) — adding a compiler field without updating the schema breaks `go test`. The same test compiles all repository example policies against the schema (positive cases) and 12 malformed policies that must be rejected (negative cases).
 
 ## How policy hashes are computed
 

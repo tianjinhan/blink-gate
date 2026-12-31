@@ -111,6 +111,33 @@ func JSONSchema() ([]byte, error) {
 	})
 	match["description"] = "All fields in one match block are AND-ed together. Values inside a single list are OR-ed. For country codes uppercase normalisation applies at compile time."
 
+	behaviorPenalties := obj(map[string]any{
+		"honeypot":       map[string]any{"type": "integer", "minimum": 0, "maximum": 1000000, "description": "Points added on a fresh honeypot trap visit (default 10; 0 disables)"},
+		"rate_limit":     map[string]any{"type": "integer", "minimum": 0, "maximum": 1000000, "description": "Points added when limits rejects the request (default 5; 0 disables)"},
+		"deny":           map[string]any{"type": "integer", "minimum": 0, "maximum": 1000000, "description": "Points added on a policy deny verdict (default 5; 0 disables)"},
+		"challenge":      map[string]any{"type": "integer", "minimum": 0, "maximum": 1000000, "description": "Points added on a policy challenge verdict (default 0)"},
+		"challenge_fail": map[string]any{"type": "integer", "minimum": 0, "maximum": 1000000, "description": "Points added when a built-in challenge solve fails (default 10; 0 disables)"},
+	})
+	behaviorPenalties["description"] = "Omitted keys keep their defaults; explicit 0 disables that penalty source. Pass-cookie holders never accumulate points."
+	behaviorThresholds := obj(map[string]any{
+		"challenge": map[string]any{"type": "integer", "minimum": 0, "description": "Escalate allow verdicts to challenge when decayed score reaches this value"},
+		"deny":      map[string]any{"type": "integer", "minimum": 0, "description": "Escalate allow/challenge verdicts to deny when decayed score reaches this value (must exceed challenge when both set)"},
+	})
+	behaviorThresholds["anyOf"] = []any{
+		map[string]any{"required": []string{"challenge"}},
+		map[string]any{"required": []string{"deny"}},
+	}
+	behaviorSpec := obj(map[string]any{
+		"half_life":    map[string]any{"type": "string", "description": "Score half-life duration, >= 1s (default 10m): points decay by half every half_life"},
+		"key":          map[string]any{"type": "string", "enum": []any{"", "ip", "ip_prefix"}, "description": "Tracking key: ip (default, /32 or /128) or ip_prefix (IPv4 /24, IPv6 /64)"},
+		"max_entries":  map[string]any{"type": "integer", "minimum": 0, "description": "Maximum tracked keys across all shards (default 65536, min 256; live entries are never evicted by floods)"},
+		"penalties":    map[string]any{"$ref": "#/$defs/behaviorPenalties"},
+		"thresholds":   map[string]any{"$ref": "#/$defs/behaviorThresholds"},
+		"exempt_paths": strArr("Path regexes exempt from behavior score accumulation and behavior thresholds"),
+	})
+	behaviorSpec["required"] = []string{"thresholds"}
+	behaviorSpec["description"] = "Optional active behavior penalty accumulator. Decay is computed lazily from the half-life; state lives in a bounded TTL-style in-memory table shared across SIGHUP reloads."
+
 	rule := obj(map[string]any{
 		"name":      map[string]any{"type": "string", "minLength": 1},
 		"action":    map[string]any{"type": "string", "enum": actionEnum},
@@ -120,6 +147,15 @@ func JSONSchema() ([]byte, error) {
 		"plugin":    map[string]any{"type": "string", "description": "Declared plugins[].name; a rule may use plugin alone or together with match"},
 		"note":      map[string]any{"type": "string", "description": "Free-text annotation carried into logs/report notes"},
 		"match":     map[string]any{"$ref": "#/$defs/match"},
+		"exclude":   map[string]any{"$ref": "#/$defs/match", "description": "Negative condition block with the same syntax as match; when exclude matches the request this rule is skipped (also applies to weight rules and plugin rules)"},
+		"simulation": map[string]any{
+			"description": "Single-rule simulation / canary rollout: true (or ratio 0) reports matches as simulated without enforcing them; a ratio 0..1 or {ratio: r} enforces only for the deterministic sample of client IPs, reporting unsampled matches as simulated",
+			"oneOf": []any{
+				map[string]any{"type": "boolean"},
+				map[string]any{"type": "number", "minimum": 0, "maximum": 1},
+				map[string]any{"type": "object", "additionalProperties": false, "required": []string{"ratio"}, "properties": map[string]any{"ratio": map[string]any{"type": "number", "minimum": 0, "maximum": 1}}},
+			},
+		},
 	})
 	rule["allOf"] = []any{
 		map[string]any{"not": map[string]any{"required": []string{"import"}}},
@@ -133,7 +169,7 @@ func JSONSchema() ([]byte, error) {
 	importEntry := obj(map[string]any{
 		"import": map[string]any{"type": "string", "minLength": 1, "description": "Local fragment filename (relative to policy dir, inside policy root) or builtin:<name>"},
 	}, "import")
-	importEntry["description"] = "Import entry: mixes with no other keys (name, action, weight, challenge, plugin, note and match are all forbidden)."
+	importEntry["description"] = "Import entry: mixes with no other keys (name, action, weight, challenge, plugin, note, match, exclude and simulation are all forbidden)."
 
 	root := obj(map[string]any{
 		"version":       map[string]any{"const": 1},
@@ -144,6 +180,8 @@ func JSONSchema() ([]byte, error) {
 		"limits":        map[string]any{"$ref": "#/$defs/limits"},
 		"lists":         map[string]any{"type": "object", "additionalProperties": map[string]any{"$ref": "#/$defs/listSpec"}, "propertyNames": map[string]any{"minLength": 1}},
 		"plugins":       map[string]any{"type": "array", "items": map[string]any{"$ref": "#/$defs/pluginSpec"}},
+		"ignore_rules":  map[string]any{"type": "array", "items": map[string]any{"type": "string", "minLength": 1}, "description": "Rule names (from rules, imports or -packs-dir merges) to disable entirely without editing imported files; missing names produce a warning"},
+		"behavior":      map[string]any{"$ref": "#/$defs/behaviorSpec"},
 		"rules":         map[string]any{"type": "array", "items": map[string]any{"oneOf": []any{map[string]any{"$ref": "#/$defs/importEntry"}, map[string]any{"$ref": "#/$defs/rule"}}}},
 	}, "version")
 	root["$schema"] = "https://json-schema.org/draft/2020-12/schema"
@@ -151,15 +189,18 @@ func JSONSchema() ([]byte, error) {
 	root["title"] = "blink-gate policy (version 1)"
 	root["description"] = "JSON Schema for blink-gate policy.yaml files. Strict field names mirror the Go compiler; semantic checks (file imports, CIDR lists, GeoIP DBs) belong to `blink check -validate`."
 	root["$defs"] = map[string]any{
-		"rule":          rule,
-		"importEntry":   importEntry,
-		"match":         match,
-		"thresholds":    thresholds,
-		"tier":          tier,
-		"challengeSpec": challengeSpec,
-		"limits":        limits,
-		"pluginSpec":    pluginSpec,
-		"listSpec":      listSpec,
+		"rule":               rule,
+		"importEntry":        importEntry,
+		"match":              match,
+		"thresholds":         thresholds,
+		"tier":               tier,
+		"challengeSpec":      challengeSpec,
+		"limits":             limits,
+		"pluginSpec":         pluginSpec,
+		"listSpec":           listSpec,
+		"behaviorSpec":       behaviorSpec,
+		"behaviorPenalties":  behaviorPenalties,
+		"behaviorThresholds": behaviorThresholds,
 	}
 
 	out, err := json.MarshalIndent(root, "", "  ")

@@ -19,6 +19,9 @@ type RuleSummary struct {
 	Verified       []string `json:"verified,omitempty"` // lowercased provider tokens as compiled
 	OtherCondCount int      `json:"other_conditions"`   // condition groups other than verified and plugin
 	ConditionKey   string   `json:"-"`                  // canonical, order-insensitive condition signature
+	HasExclude     bool     `json:"has_exclude,omitempty"`
+	Simulation     bool     `json:"simulation,omitempty"`
+	SimRatio       float64  `json:"simulation_ratio,omitempty"` // 0 means pure shadow simulation (ratio 0)
 }
 
 // HasChallengePass reports whether this rule's verified condition can match a
@@ -77,12 +80,23 @@ func (p *Policy) RuleSummaries() []RuleSummary {
 			Verified:       append([]string(nil), cr.verified...),
 			OtherCondCount: other,
 			ConditionKey:   conditionKeyOf(cr),
+			HasExclude:     cr.hasExclude,
+			Simulation:     cr.hasSim,
+			SimRatio:       cr.simRatio,
 		})
 	}
 	return out
 }
 
 func conditionKeyOf(cr *compiledRule) string {
+	key := conditionKeyOfConds(&cr.matchConds, cr.plugin)
+	if cr.hasExclude {
+		key += "\nexclude\n" + conditionKeyOfConds(&cr.exclude, "")
+	}
+	return key
+}
+
+func conditionKeyOfConds(cr *matchConds, plugin string) string {
 	var parts []string
 	strList := func(prefix string, vals []string) {
 		if len(vals) == 0 {
@@ -172,7 +186,7 @@ func conditionKeyOf(cr *compiledRule) string {
 	if cr.honeypot != nil {
 		parts = append(parts, fmt.Sprintf("honeypot=%v", *cr.honeypot))
 	}
-	parts = append(parts, "plugin="+cr.plugin)
+	parts = append(parts, "plugin="+plugin)
 	return strings.Join(parts, "\n")
 }
 

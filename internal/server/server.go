@@ -54,6 +54,9 @@ type Config struct {
 	// without a valid pass cookie) into a bounded TTL reputation table and feeds
 	// the flag into match.honeypot policy rules.
 	Honeypot *honeypot.Tracker
+	// OnResult is an optional observer called after every Evaluate with the
+	// active policy and decision (used by local admin rule counters).
+	OnResult func(p *policy.Policy, v policy.Verdict, enforced bool)
 }
 
 // Handler returns a handler serving /check, /healthz and optionally /metrics.
@@ -153,8 +156,11 @@ func Evaluate(c Config, r *http.Request) CheckResult {
 	now := time.Now()
 	if c.Honeypot != nil {
 		if passMethod == "" {
-			if c.Honeypot.IsTrapPath(req.Path) && c.Honeypot.Record(client, now) && c.Metrics != nil {
-				c.Metrics.ObserveHoneypot()
+			if c.Honeypot.IsTrapPath(req.Path) && c.Honeypot.Record(client, now) {
+				req.Events = append(req.Events, "honeypot")
+				if c.Metrics != nil {
+					c.Metrics.ObserveHoneypot()
+				}
 			}
 			req.Honeypot = c.Honeypot.Flagged(client, now)
 		} else {
@@ -163,7 +169,7 @@ func Evaluate(c Config, r *http.Request) CheckResult {
 		}
 	}
 
-	v := p.Decide(req)
+	v := p.DecideAt(req, now)
 
 	// The verdict is always computed; enforcement is a second decision, taken
 	// per visitor so a ratio rollout does not flip one reader on and off.
@@ -208,6 +214,17 @@ func Evaluate(c Config, r *http.Request) CheckResult {
 			score := v.Score
 			entry.Score = &score
 		}
+		if len(v.Simulated) > 0 {
+			names := make([]string, 0, len(v.Simulated))
+			for _, sm := range v.Simulated {
+				names = append(names, sm.Rule)
+			}
+			entry.Simulated = names
+		}
+		if v.BehaviorScore != nil {
+			bs := *v.BehaviorScore
+			entry.BehaviorScore = &bs
+		}
 		if passMethod != "" {
 			entry.Method = passMethod
 		}
@@ -218,6 +235,10 @@ func Evaluate(c Config, r *http.Request) CheckResult {
 				log.Printf("writing decision log: %v", err)
 			}
 		}
+	}
+
+	if c.OnResult != nil {
+		c.OnResult(p, v, enforced)
 	}
 
 	if c.Verbose {
@@ -241,6 +262,16 @@ func handleCheck(c Config, w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Blink-Rule", v.Rule)
 	if v.Scored {
 		w.Header().Set("X-Blink-Score", strconv.Itoa(v.Score))
+	}
+	if len(v.Simulated) > 0 {
+		names := make([]string, 0, len(v.Simulated))
+		for _, sm := range v.Simulated {
+			names = append(names, sm.Rule)
+		}
+		w.Header().Set("X-Blink-Simulated", strings.Join(names, ","))
+	}
+	if v.BehaviorScore != nil {
+		w.Header().Set("X-Blink-Behavior-Score", strconv.FormatFloat(*v.BehaviorScore, 'f', -1, 64))
 	}
 	if passMethod != "" {
 		w.Header().Set("X-Blink-Pass", passMethod)

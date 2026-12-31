@@ -602,6 +602,43 @@ blink_policy_mode{mode="enforce"} 1
 
 开闸前还有最后一件事：确认那个验证入口是真的。401 落到 404 上，就是一道带洞的墙。示例页就是拿来当那个入口的，代价写在上面「一份把圈走完的验证页」那一节里。
 
+### 安全调优、单规则灰度与主动行为计罚
+
+下面四个策略字段都是 `version: 1` 上的纯增量可选字段——不配它们的旧策略，编译后的 hash 和判定结果与之前完全一致。完整说明见 [`docs/policy-schema.md`](docs/policy-schema.md#28-ignore_rules--disable-named-rules-without-editing-fragments)（§2.8、§2.9、§3，英文参考）和示例文件 [`examples/policy-tuning-behavior.yaml`](examples/policy-tuning-behavior.yaml)。
+
+- **`exclude:`（写在单条规则上）** — 字段和 `match:` 完全一样。只有 `match` 命中**且** `exclude` 未命中时，这条规则才生效，不用在规则表最上面放一条全局 allow 去让开例外（那样会把后面的规则一并短路）。
+- **`ignore_rules:`（顶层）** — 在 `import:` 展开和 `-packs-dir` 合并**之后**、编译之前，按最终规则名删掉指定规则，对本条内联规则、内置包、本地片段和规则包里的规则都有效。名字写错或上游包删了对应规则只输出 warning，不会阻塞加载或热重载。只允许写在基础策略文件里。
+- **`simulation:`（写在单条规则上）** — 写 `true`（或 `0`）是**影子模拟**：规则照常判定，命中记录写进 `Verdict.Simulated`、`/check` 响应头 `X-Blink-Simulated`、决策日志的 `simulated` 数组、`blink admin rules` 计数和 `blink test` 覆盖率，但**不改变本次请求的裁决**，继续走后面的规则或 `default`。写 `0.2` 或 `{ratio: 0.2}` 是**单规则灰度**：按 `<规则名, IP>` 的确定性哈希抽出稳定 20% 的客户端真正执行这条规则，其余 80% 照常放行到后续规则、同时把「本来会命中」记成 simulated。同一个 IP 对同一条规则永远要么在样本内、要么在样本外。
+
+```yaml
+rules:
+  - name: challenge-new-scrapers
+    action: challenge
+    simulation: 0.1              # 单规则灰度：对稳定抽出的 10% IP 生效，其余只记录候选命中
+    match: { ua: ["(?i)scrapy"] }
+    exclude: { verified: [googlebot, bingbot], path: ["^/public/"] }
+```
+
+**`behavior:` — 主动计分与随时间衰减的处罚。** 给每个客户端维护一个内存中的动态罚分：蜜罐新命中（默认 +10，只在本次请求真正踩中陷阱时加，不因缓存的蜜罐标记反复加分）、内置挑战页解题失败 `challenge_fail`（默认 +10，需开 `-challenge`）、触发 `limits` 限速 `rate_limit`（默认 +5）和策略拒绝 `deny`（默认 +5，`challenge` 默认 0 不加分）各自累加，每过一个 `half_life`（默认 `10m`，最短 `1s`）分数减半。分数达到 `thresholds.challenge` 时把非拒绝裁决升级为 `challenge`（规则名记作 `behavior-challenge`），达到 `thresholds.deny` 时升级为 `deny`（`behavior-deny`）。防护误伤和反馈循环的细节都已内置：原本的 `deny` 不会被降级；本次加分在阈值升级**之前**按 `rules + limits` 的原始裁决计算，不会因为已经被行为封禁而每次重试又叠加罚分；持有有效 pass cookie 的访客和 `exempt_paths` 匹配路径既不计分也不受处罚；32 分片有界表满员时只清理已衰减的死条目，随机 IP 洪泛冲不掉真实罚分。行为分和手动封禁在 `SIGHUP` 热重载后保留、进程重启后清空。分数会出现在 `/check` 的 `X-Blink-Behavior-Score` 响应头和日志 `behavior_score` 字段里；离线可用 `blink check -event honeypot -event challenge_fail ...` 注入事件预演。
+
+**`blink test` 新增字段：** `request.events: [honeypot, ...]` 注入行为事件、`request.advance: 5m` 推进测试时钟（验证半衰期衰减），以及 `expect.simulated_rule: <规则名>` 断言某规则以模拟方式命中；模拟命中的规则同样计入规则覆盖率。仓库自带套件在 `tests/tuning-behavior.test.yaml`，可直接运行 `blink test tests/tuning-behavior.test.yaml`。
+
+### 本机管理接口与 `blink admin`（只走 Unix socket，不暴露到网络）
+
+给 `blink serve` 加 `-admin-socket /run/blink/admin.sock` 才会开启管理接口。它**只监听一个 Unix domain socket**：父目录权限 `0750`、socket 权限 `0660`、路径已存在但不是 socket 文件时拒绝覆盖；管理路由永远不会挂到对外的 `-listen` HTTP 服务上（有测试断言公网路径拿不到管理 JSON）。不传 `-admin-socket` 时完全不开启。
+
+```bash
+blink admin -socket /run/blink/admin.sock status
+blink admin -socket /run/blink/admin.sock rules      # 查看每条规则的 decided / enforced / simulated 计数
+blink admin -socket /run/blink/admin.sock ban 198.51.100.23 -ttl 30m -reason "扫描 .env"   # 也支持 CIDR、-action challenge
+blink admin -socket /run/blink/admin.sock bans       # 当前手动封禁列表 + 分数最高的行为记录
+blink admin -socket /run/blink/admin.sock unban 198.51.100.23    # 解封单个，或用 -all 清空手动封禁
+blink admin -socket /run/blink/admin.sock reset 198.51.100.23    # 清零单个行为分，或用 -all 清空
+# 任意子命令加 -json 可输出原始 JSON，方便写运维脚本调用。
+```
+
+使用与边界说明：手动封禁产生 `admin-ban` 裁决（支持 `deny` 或 `challenge`），在策略规则**之前**判定，所以对持 pass cookie 的访客同样生效；但真正在线上拦截仍受服务本身的 `mode` 和 `enforce_ratio` 门控——策略处于 `shadow` 时封禁只记日志不拦截（`ban` 命令的输出里也会明确打印这一行提示）。手动封禁时长默认 `30m`（最大 `720h`），最多同时保留 4096 条活跃记录。行为分和手动封禁在 `SIGHUP` 后保留、进程重启后清空。接口的访问控制就是这台机器上的文件权限：谁能在系统上打开这个 socket 文件，谁就能管理 blink，因此建议用 systemd 的 `RuntimeDirectory=blink` 和 `Group=` 把目录属组收窄到运维账户。
+
 ## WebAssembly 插件（Rust、C、TinyGo）
 
 正则规则不够表达时，可以用 C、Rust 或 TinyGo 写自定义判定逻辑，编译成 `.wasm` 挂到规则上。插件由内置的纯 Go wazero 运行时直接在进程内执行，不引入 cgo，单文件静态二进制和 distroless 镜像照旧自包含。
@@ -630,6 +667,7 @@ rules:
 - 服务端不建会话表、不存状态。内置 pass cookie 是自带 HMAC 签名的票据，gate 每次收到 `/check` 用密钥环现场验签名、有效期和绑定前缀。想让某张票提前失效，做不到精确到单张拉黑（没有服务端黑名单要维护），只能收紧规则或轮换密钥（轮换第一把钥匙不会让老访客失效，删掉旧钥匙会让持旧钥匙签发 cookie 的所有人一起失效——这是用「一键全员下线」换来的无状态）。
 - 图片和静态资源默认不经过判定：一个页面几十个资源，逐个判都要多一次子请求。护页面，不护像素。
 - `limits` 桶和 CSS 探针状态都在单个进程内存里：多副本部署时每个副本各自计数，不共享桶余量。`blink_css` 是粗粒度的浏览器行为信号，不是身份凭证。
+- `behavior` 行为分与手动封禁同样只存在单进程的有界内存表里：多副本之间不共享，进程重启清空，`SIGHUP` 热重载保留。持 pass cookie 的访客不参与行为计分。
 - 大部分判定依据仍是请求自己声称的身份，例外有两处：连接上来的地址对 `-trusted-proxies` 校验，`verified` 拿服务方公布的网段校验声称本身。自称浏览器 UA 的爬虫还是会被当成浏览器；目前支持网络核验的是网段表里的九家（含 `applebot` 和 `duckduckbot`），加上走反向 DNS 的 `baiduspider` 和 `yandexbot`。
 
 ## 路线

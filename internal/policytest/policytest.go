@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/tianjinhan/blink-gate/internal/asn"
 	"github.com/tianjinhan/blink-gate/internal/country"
@@ -70,12 +71,18 @@ type RequestSpec struct {
 	ASN      *int           `yaml:"asn"`
 	CSSLoad  bool           `yaml:"css_load"`
 	Honeypot bool           `yaml:"honeypot"`
+	// Events simulates external penalty events on this request (e.g. honeypot).
+	Events []string `yaml:"events"`
+	// Advance moves the suite's simulated clock forward by a duration (e.g.
+	// 10m) before evaluating this case, so behavior half-life decay can be tested.
+	Advance string `yaml:"advance"`
 }
 
 // ExpectSpec declares the expected action and optionally the exact rule name.
 type ExpectSpec struct {
-	Action string `yaml:"action"`
-	Rule   string `yaml:"rule"` // optional; empty or "*" means any rule
+	Action        string `yaml:"action"`
+	Rule          string `yaml:"rule"`                     // optional; empty or "*" means any rule
+	SimulatedRule string `yaml:"simulated_rule,omitempty"` // optional: expect this rule name to appear in simulated matches
 }
 
 // CaseResult reports one executed case.
@@ -206,7 +213,16 @@ func RunPaths(paths []string, opt Options) (*Report, error) {
 
 		baseLookup := lp.p.ASN()
 		baseCountry := lp.p.Country()
+		clock := time.Now()
 		for _, c := range spec.Cases {
+			if strings.TrimSpace(c.Request.Advance) != "" {
+				d, derr := time.ParseDuration(c.Request.Advance)
+				if derr != nil || d < 0 {
+					rep.Cases = append(rep.Cases, CaseResult{Name: c.Name, Policy: spec.Policy, ExpectedAction: c.Expect.Action, ExpectedRule: c.Expect.Rule, Err: fmt.Sprintf("invalid request.advance %q (want non-negative duration)", c.Request.Advance)})
+					continue
+				}
+				clock = clock.Add(d)
+			}
 			if spec.Country != "" && c.Request.Country == "" {
 				c.Request.Country = spec.Country
 			}
@@ -231,12 +247,15 @@ func RunPaths(paths []string, opt Options) (*Report, error) {
 			lp.p.UseASN(curASN)
 			lp.p.UseCountry(curCountry)
 
-			res, v, reqForCov := runCase(lp.p, c, spec.Policy)
+			res, v, reqForCov := runCaseAt(lp.p, c, spec.Policy, clock)
 			rep.Cases = append(rep.Cases, res)
 			// Hard rules count as covered only when they actually produced a
 			// decision; weight rules count when their condition matched.
 			if v.Rule != "" {
 				lp.cov.covered[v.Rule] = true
+			}
+			for _, sm := range v.Simulated {
+				lp.cov.covered[sm.Rule] = true
 			}
 			if reqForCov.IP.IsValid() || res.Err == "" {
 				for _, mn := range lp.p.MatchedRuleNames(reqForCov) {
@@ -355,7 +374,7 @@ func loadFileSpec(path string) (FileSpec, error) {
 	return spec, nil
 }
 
-func runCase(p *policy.Policy, c CaseSpec, polLabel string) (CaseResult, policy.Verdict, policy.Request) {
+func runCaseAt(p *policy.Policy, c CaseSpec, polLabel string, now time.Time) (CaseResult, policy.Verdict, policy.Request) {
 	res := CaseResult{
 		Name: c.Name, Policy: polLabel,
 		ExpectedAction: c.Expect.Action, ExpectedRule: c.Expect.Rule,
@@ -375,11 +394,24 @@ func runCase(p *policy.Policy, c CaseSpec, polLabel string) (CaseResult, policy.
 		res.Err = err.Error()
 		return res, policy.Verdict{}, policy.Request{}
 	}
-	v := p.Decide(req)
+	v := p.DecideAt(req, now)
 	res.GotAction = string(v.Action)
 	res.GotRule = v.Rule
 	res.GotScore = v.Score
 	res.OK = res.GotAction == c.Expect.Action && (c.Expect.Rule == "" || c.Expect.Rule == "*" || c.Expect.Rule == v.Rule)
+	if res.OK && c.Expect.SimulatedRule != "" {
+		found := false
+		for _, sm := range v.Simulated {
+			if sm.Rule == c.Expect.SimulatedRule {
+				found = true
+				break
+			}
+		}
+		if !found {
+			res.OK = false
+			res.Err = fmt.Sprintf("expected simulated rule %q, got simulated=%v", c.Expect.SimulatedRule, v.Simulated)
+		}
+	}
 	return res, v, req
 }
 
@@ -420,6 +452,7 @@ func buildRequest(rs RequestSpec) (policy.Request, error) {
 	req := policy.Request{
 		UA: rs.UA, Path: ckPath, Host: rs.Host, Method: method,
 		Headers: headers, Query: ckQuery, CSSLoad: rs.CSSLoad, Honeypot: rs.Honeypot,
+		Events: append([]string(nil), rs.Events...),
 	}
 	if rs.Pass != "" {
 		switch rs.Pass {

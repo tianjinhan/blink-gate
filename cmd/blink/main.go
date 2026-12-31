@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/tianjinhan/blink-gate/builtins"
+	"github.com/tianjinhan/blink-gate/internal/admin"
 	"github.com/tianjinhan/blink-gate/internal/asn"
 	"github.com/tianjinhan/blink-gate/internal/challenge"
 	"github.com/tianjinhan/blink-gate/internal/checklog"
@@ -51,7 +52,7 @@ import (
 )
 
 // version is injected at build time: -ldflags "-X main.version=v0.1.0"
-var version = "0.10.1"
+var version = "0.10.2"
 
 // defaultVerifiersMaxAge is how old a range-table snapshot may get before
 // `serve` and `verifiers` suggest running `make verifiers`.
@@ -88,6 +89,8 @@ func main() {
 		err = cmdTest(os.Args[2:])
 	case "logfmt":
 		err = cmdLogfmt(os.Args[2:])
+	case "admin":
+		err = cmdAdmin(os.Args[2:])
 	case "version":
 		fmt.Printf("blink-gate %s\n", version)
 	case "-h", "--help", "help":
@@ -114,6 +117,7 @@ Subcommands:
   replay    run a candidate policy against a past decision log or nginx access log and diff the verdicts
   test      run declarative YAML policy test suites and report rule coverage
   logfmt    print a recommended nginx JSON log_format ready for blink replay -log-format nginx-json
+  admin     query or operate a running server over its local -admin-socket (status, rules, bans, ban, unban, reset)
   verifiers list providers usable in verified rules (range table and reverse DNS)
   builtins  list built-in rule fragments, or print one by name (blink builtins ai-training-deny)
   brand     create or preview an appearance pack for the challenge page
@@ -130,6 +134,7 @@ Examples:
   blink replay -policy candidate.yaml -log-format nginx-combined -log /var/log/nginx/access.log
   blink test tests/
   blink logfmt
+  blink admin -socket /run/blink-gate/admin.sock status
   blink check -policy policy.yaml -validate
   blink verifiers
   blink brand init /etc/blink/brand
@@ -145,6 +150,7 @@ func cmdServe(args []string) error {
 	var (
 		policyPath     = fs.String("policy", "policy.yaml", "path to the policy file")
 		listen         = fs.String("listen", "127.0.0.1:9100", "listen address (defaults to loopback only)")
+		adminSocket    = fs.String("admin-socket", "", "serve local-only management HTTP API on this absolute Unix socket path (mode 0660; optional)")
 		logPath        = fs.String("log", "decisions.jsonl", "decision log path; - writes to stdout")
 		trustedProxies = fs.String("trusted-proxies", "127.0.0.0/8,::1/128",
 			"comma-separated addresses/CIDRs whose X-Real-IP and X-Forwarded-For are believed; none trusts no peer")
@@ -375,6 +381,13 @@ func cmdServe(args []string) error {
 			},
 			Log:     lg,
 			OnEvent: reg.ObserveChallenge,
+			OnIPEvent: func(stage, method string, ip netip.Addr) {
+				if stage == "failed" {
+					if cur := store.Get(); cur != nil {
+						cur.RecordExternalEvent(ip, "challenge_fail", time.Now())
+					}
+				}
+			},
 		})
 		if err != nil {
 			return err
@@ -406,6 +419,8 @@ func cmdServe(args []string) error {
 		Challenge:      chalHandler,
 		Honeypot:       hpTracker,
 	}
+	adminStats := admin.NewStats()
+	srvCfg.OnResult = adminStats.Record
 	var rootHandler http.Handler = server.Handler(srvCfg)
 	if *proxyUpstream != "" {
 		pcfg := srvCfg
@@ -438,6 +453,22 @@ func cmdServe(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	// Local-only management API on a Unix domain socket: never mounted on -listen.
+	if strings.TrimSpace(*adminSocket) != "" {
+		ln, cleanup, err := admin.ListenUnix(*adminSocket, 0o660)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		adminAPI := admin.New(admin.Config{Store: store, Version: version, Stats: adminStats})
+		go func() {
+			if err := admin.Serve(ctx, ln, adminAPI.Handler()); err != nil {
+				log.Printf("admin socket server stopped with error: %v", err)
+			}
+		}()
+		log.Printf("admin socket listening on unix://%s (mode 0660, manage with: blink admin -socket %s status)", *adminSocket, *adminSocket)
+	}
 
 	// Say out loud when the log is losing entries, otherwise a full queue is
 	// invisible until the numbers stop making sense.
@@ -578,6 +609,7 @@ func reloadOnce(path, packsDir, geoipASNPath, geoipCountryPath string, vrel *ref
 		next.UseCountry(nextCountry)
 	}
 	prev := store.Get()
+	next.InheritRuntimeFrom(store.Get())
 	store.Set(next)
 	if prev != nil {
 		time.AfterFunc(30*time.Second, func() { _ = prev.ClosePlugins(context.Background()) })
@@ -775,6 +807,8 @@ func cmdCheck(args []string) error {
 	)
 	var headerFlags, queryFlags stringListFlag
 	fs.Var(&headerFlags, "header", "header value to simulate for match.headers, repeatable: -header \"X-Client: mobile\"")
+	eventFlags := &stringListFlag{}
+	fs.Var(eventFlags, "event", "behavior event to include on this check request, repeatable (honeypot, challenge_fail)")
 	fs.Var(&queryFlags, "query", "query parameter for match.query, repeatable: -query preview=1")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -947,6 +981,7 @@ func cmdCheck(args []string) error {
 	req := policy.Request{
 		UA: *ua, Path: ckPath, Host: *host, Method: strings.ToUpper(strings.TrimSpace(*method)),
 		Headers: ckHeaders, Query: ckQuery, CSSLoad: *cssLoad, Honeypot: *honeypotFlag,
+		Events: append([]string(nil), (*eventFlags)...),
 	}
 	if *pass != "" {
 		if *pass != "pow" && *pass != "quiz" && *pass != "metarefresh" {
@@ -986,6 +1021,20 @@ func cmdCheck(args []string) error {
 	}
 	if v.Note != "" {
 		fmt.Printf("note=%s\n", v.Note)
+	}
+	if len(v.Simulated) > 0 {
+		parts := make([]string, 0, len(v.Simulated))
+		for _, sm := range v.Simulated {
+			if sm.IsWeight {
+				parts = append(parts, fmt.Sprintf("%s(%+d)", sm.Rule, sm.Weight))
+			} else {
+				parts = append(parts, fmt.Sprintf("%s->%s", sm.Rule, sm.Action))
+			}
+		}
+		fmt.Printf("simulated=%s\n", strings.Join(parts, ","))
+	}
+	if v.BehaviorScore != nil {
+		fmt.Printf("behavior_score=%.2f\n", *v.BehaviorScore)
 	}
 	return nil
 }

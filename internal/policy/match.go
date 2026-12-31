@@ -2,6 +2,7 @@ package policy
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"regexp"
@@ -24,6 +25,10 @@ type Request struct {
 	CSSLoad  bool
 	Honeypot bool
 	Passed   []string
+	// Events carries explicit per-request behavior events to penalise on this
+	// decision (currently "honeypot" from a fresh trap visit). Automatic
+	// verdict events (deny/challenge/rate-limit) never need to be listed here.
+	Events []string
 }
 
 // Verdict is the result of one decision.
@@ -37,6 +42,12 @@ type Verdict struct {
 	// difficulty) for this verdict. Non-nil only when Action is challenge and
 	// the matching rule or score tier set `challenge:` / `tiers`. Read-only.
 	Challenge *ChallengeSpec
+	// Simulated lists rules whose conditions matched but that were held back
+	// by `simulation` for this client (not enforced on the verdict).
+	Simulated []SimulatedMatch
+	// BehaviorScore is the client's decayed behavior penalty score after this
+	// request (non-nil only when policy `behavior` applies to this client).
+	BehaviorScore *float64
 }
 
 func (p *Policy) Decide(r Request) Verdict {
@@ -46,26 +57,95 @@ func (p *Policy) Decide(r Request) Verdict {
 // DecideAt is Decide with an explicit clock, so replay and tests can simulate
 // `limits` deterministically.
 func (p *Policy) DecideAt(r Request, now time.Time) Verdict {
+	if p.bans != nil {
+		if mb, ok := p.bans.lookup(r.IP, now); ok {
+			note := fmt.Sprintf("manual %s ban on %s (expires %s)", mb.Action, mb.Target, mb.ExpiresAt)
+			if mb.Reason != "" {
+				note += ": " + mb.Reason
+			}
+			return Verdict{Action: mb.Action, Rule: "admin-ban", Note: note}
+		}
+	}
 	v := p.decideRules(r)
-	if p.limiter == nil {
+	if p.limiter != nil {
+		if !containsString(r.Passed, "challenge") && r.IP.IsValid() && !p.limiter.isExempt(r.Path) && !p.limiter.allow(p.limiter.keyFor(r.IP), now) {
+			if v.Action != ActionDeny {
+				v = Verdict{
+					Action:    p.limiter.action,
+					Rule:      "rate-limit",
+					Note:      fmt.Sprintf("over rate limit (%s bucket); action=%s", p.limiter.keyLabel(), p.limiter.action),
+					Score:     v.Score,
+					Scored:    v.Scored,
+					Simulated: v.Simulated,
+				}
+			}
+		}
+	}
+	if p.behavior == nil || !r.IP.IsValid() || containsString(r.Passed, "challenge") || p.behavior.isExemptPath(r.Path) {
 		return v
 	}
-	if containsString(r.Passed, "challenge") || !r.IP.IsValid() || p.limiter.isExempt(r.Path) {
-		return v
+	return p.applyBehavior(r, now, v)
+}
+
+func (p *Policy) applyBehavior(r Request, now time.Time, v Verdict) Verdict {
+	b := p.behavior
+	delta := 0.0
+	var labels []string
+	addPart := func(w int, label string) {
+		if w > 0 {
+			delta += float64(w)
+			labels = append(labels, fmt.Sprintf("%s(+%d)", label, w))
+		}
 	}
-	if p.limiter.allow(p.limiter.keyFor(r.IP), now) {
-		return v
+	seenEv := make(map[string]bool, len(r.Events))
+	for _, ev := range r.Events {
+		ev = strings.ToLower(strings.TrimSpace(ev))
+		if seenEv[ev] {
+			continue
+		}
+		seenEv[ev] = true
+		switch ev {
+		case "honeypot":
+			addPart(b.weights.honeypot, "honeypot")
+		case "challenge_fail":
+			addPart(b.weights.challengeFail, "challenge_fail")
+		}
 	}
-	if v.Action == ActionDeny {
-		return v
+	switch {
+	case v.Rule == "rate-limit":
+		addPart(b.weights.rateLimit, "rate_limit")
+	case v.Action == ActionDeny:
+		addPart(b.weights.deny, "deny")
+	case v.Action == ActionChallenge:
+		addPart(b.weights.challenge, "challenge")
 	}
-	return Verdict{
-		Action: p.limiter.action,
-		Rule:   "rate-limit",
-		Note:   fmt.Sprintf("over rate limit (%s bucket); action=%s", p.limiter.keyLabel(), p.limiter.action),
-		Score:  v.Score,
-		Scored: v.Scored,
+	key := b.keyFor(r.IP)
+	s := b.table.decayOnly(key, now, b.halfLifeSec)
+	if delta > 0 {
+		s, _ = b.table.add(key, delta, now, b.halfLifeSec, strings.Join(labels, ","), b.perShard)
 	}
+	bs := math.Round(s*100) / 100
+	v.BehaviorScore = &bs
+	why := "accumulated score"
+	if len(labels) > 0 {
+		why = strings.Join(labels, ", ")
+	}
+	if b.denyThresh > 0 && s >= float64(b.denyThresh) && v.Action != ActionDeny {
+		out := Verdict{
+			Action: ActionDeny, Rule: "behavior-deny", Challenge: nil,
+			Note:  fmt.Sprintf("behavior score %.1f >= deny threshold %d (%s)", bs, b.denyThresh, why),
+			Score: v.Score, Scored: v.Scored, Simulated: v.Simulated, BehaviorScore: &bs,
+		}
+		return out
+	}
+	if b.chalThresh > 0 && s >= float64(b.chalThresh) && v.Action == ActionAllow {
+		return Verdict{
+			Action: ActionChallenge, Rule: "behavior-challenge",
+			Note:  fmt.Sprintf("behavior score %.1f >= challenge threshold %d (%s)", bs, b.chalThresh, why),
+			Score: v.Score, Scored: v.Scored, Simulated: v.Simulated, BehaviorScore: &bs,
+		}
+	}
+	return v
 }
 
 func (rl *rateLimiter) keyLabel() string {
@@ -80,20 +160,34 @@ func (p *Policy) decideRules(r Request) Verdict {
 	if p.hasHeaderMap {
 		lowerHeaders = lowerHeaderMap(r.Headers)
 	}
+	var simulated []SimulatedMatch
+	addSim := func(sm SimulatedMatch) {
+		if len(simulated) < 8 {
+			simulated = append(simulated, sm)
+		}
+	}
 
 	if !p.scoring {
 		for _, cr := range p.Rules {
 			if act, note, ok := cr.evalRule(r, p, lowerHeaders); ok {
-				return Verdict{Action: act, Rule: cr.name, Note: note, Challenge: cr.challengeFor(act)}
+				if cr.hasSim && !p.SamplesRule(cr.name, r.IP, cr.simRatio) {
+					addSim(SimulatedMatch{Rule: cr.name, Action: act})
+					continue
+				}
+				return Verdict{Action: act, Rule: cr.name, Note: note, Challenge: cr.challengeFor(act), Simulated: simulated}
 			}
 		}
-		return Verdict{Action: p.Default, Rule: "default"}
+		return Verdict{Action: p.Default, Rule: "default", Simulated: simulated}
 	}
 
 	for _, cr := range p.Rules {
 		if !cr.isWeight {
 			if act, note, ok := cr.evalRule(r, p, lowerHeaders); ok {
-				return Verdict{Action: act, Rule: cr.name, Note: note, Challenge: cr.challengeFor(act)}
+				if cr.hasSim && !p.SamplesRule(cr.name, r.IP, cr.simRatio) {
+					addSim(SimulatedMatch{Rule: cr.name, Action: act})
+					continue
+				}
+				return Verdict{Action: act, Rule: cr.name, Note: note, Challenge: cr.challengeFor(act), Simulated: simulated}
 			}
 		}
 	}
@@ -101,6 +195,10 @@ func (p *Policy) decideRules(r Request) Verdict {
 	var hit []string
 	for _, cr := range p.Rules {
 		if cr.isWeight && cr.evalWeight(r, p, lowerHeaders) {
+			if cr.hasSim && !p.SamplesRule(cr.name, r.IP, cr.simRatio) {
+				addSim(SimulatedMatch{Rule: cr.name, Weight: cr.weight, IsWeight: true})
+				continue
+			}
 			score += cr.weight
 			if len(hit) < 5 {
 				hit = append(hit, fmt.Sprintf("%s(%+d)", cr.name, cr.weight))
@@ -109,18 +207,16 @@ func (p *Policy) decideRules(r Request) Verdict {
 	}
 	t := p.thresholds
 	if t.Deny > 0 && score >= t.Deny {
-		return Verdict{Action: ActionDeny, Rule: "score-deny", Note: scoreNote("deny", score, hit), Score: score, Scored: true}
+		return Verdict{Action: ActionDeny, Rule: "score-deny", Note: scoreNote("deny", score, hit), Score: score, Scored: true, Simulated: simulated}
 	}
-	// After the hard deny ceiling, explicit tiers refine how a score band is
-	// challenged; scores outside every tier fall back to thresholds.challenge.
 	if ct, ok := p.matchTier(score); ok {
 		note := fmt.Sprintf("score %d in tier %d %s (%s): %s", score, ct.index+1, ct.boundsLabel(), ct.action, strings.Join(hit, ", "))
-		return Verdict{Action: ct.action, Rule: "score-tier", Note: note, Score: score, Scored: true, Challenge: ct.challengeFor(ct.action)}
+		return Verdict{Action: ct.action, Rule: "score-tier", Note: note, Score: score, Scored: true, Challenge: ct.challengeFor(ct.action), Simulated: simulated}
 	}
 	if t.Challenge > 0 && score >= t.Challenge {
-		return Verdict{Action: ActionChallenge, Rule: "score-challenge", Note: scoreNote("challenge", score, hit), Score: score, Scored: true}
+		return Verdict{Action: ActionChallenge, Rule: "score-challenge", Note: scoreNote("challenge", score, hit), Score: score, Scored: true, Simulated: simulated}
 	}
-	return Verdict{Action: p.Default, Rule: "score-default", Note: scoreNote(string(p.Default), score, hit), Score: score, Scored: true}
+	return Verdict{Action: p.Default, Rule: "score-default", Note: scoreNote(string(p.Default), score, hit), Score: score, Scored: true, Simulated: simulated}
 }
 
 func (cr *compiledRule) challengeFor(act Action) *ChallengeSpec {
@@ -217,6 +313,17 @@ func lowerHeaderMap(h map[string][]string) map[string][]string {
 }
 
 func (cr *compiledRule) matchesBase(r Request, v *verify.Set, d RDNSVerifier, a ASNLookup, c CountryLookup, lowerHeaders map[string][]string) bool {
+	if !cr.matchConds.matches(r, v, d, a, c, lowerHeaders) {
+		return false
+	}
+	if cr.hasExclude && cr.exclude.matches(r, v, d, a, c, lowerHeaders) {
+		return false
+	}
+	return true
+}
+
+func (mc *matchConds) matches(r Request, v *verify.Set, d RDNSVerifier, a ASNLookup, c CountryLookup, lowerHeaders map[string][]string) bool {
+	cr := mc
 	if len(cr.ips) > 0 {
 		if !r.IP.IsValid() || !prefixMatches(cr.ips, r.IP) {
 			return false

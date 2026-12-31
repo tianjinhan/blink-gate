@@ -1,0 +1,42 @@
+version: 1
+default: allow
+mode: enforce
+
+ignore_rules:
+  - legacy-block-ignored
+
+behavior:
+  half_life: 10m
+  penalties:
+    honeypot: 15
+    deny: 0
+    challenge: 0
+    rate_limit: 0
+    challenge_fail: 0
+  thresholds:
+    challenge: 25
+
+rules:
+  - name: deny-noisy-ua
+    action: deny
+    match:
+      ua: ["NoisyBot"]
+    exclude:
+      path: ["^/public"]
+
+  - name: shadow-canary
+    action: challenge
+    simulation: true
+    match:
+      ua: ["CanaryBot"]
+
+  - name: full-rollout-canary
+    action: challenge
+    simulation: {ratio: 1}
+    match:
+      ua: ["RolloutBot"]
+
+  - name: legacy-block-ignored
+    action: deny
+    match:
+      ua: ["LegacyBot"]

@@ -71,6 +71,9 @@ func TestSchemaPropertiesMatchGoStructs(t *testing.T) {
 		{Limits{}, defs["limits"].(map[string]any)},
 		{PluginSpec{}, defs["pluginSpec"].(map[string]any)},
 		{ListSpec{}, defs["listSpec"].(map[string]any)},
+		{BehaviorSpec{}, defs["behaviorSpec"].(map[string]any)},
+		{BehaviorPenalties{}, defs["behaviorPenalties"].(map[string]any)},
+		{BehaviorThresholds{}, defs["behaviorThresholds"].(map[string]any)},
 	}
 	for _, c := range cases {
 		want := yamlTagFields(c.val)
@@ -400,6 +403,11 @@ func validateSchemaInstance(root, node map[string]any, inst any, path string) []
 			f, err := n.Float64()
 			if err != nil || math.Trunc(f) != f {
 				fail("expected integer, got %v", n)
+				return errs
+			}
+		case "boolean":
+			if _, ok := inst.(bool); !ok {
+				fail("expected boolean, got %T", inst)
 				return errs
 			}
 		case "number":

@@ -642,6 +642,43 @@ A ready-to-import Grafana dashboard (`integrations/grafana/blink-gate-overview.j
 
 Before enforcing anything, one last check that the challenge endpoint is real: a `401` that lands on a 404 is a wall with a hole in it. The reference page is there to be that endpoint, and [the section above](#a-challenge-page-that-ends-the-loop) is what it costs.
 
+### Safety tuning, single-rule canary rollout and active penalties
+
+All four fields below are optional additions to `version: 1` — policies that omit them keep the exact same compiled hash and verdicts. Full reference: [`docs/policy-schema.md`](docs/policy-schema.md#28-ignore_rules--disable-named-rules-without-editing-fragments) (§2.8, §2.9, §3) and [`examples/policy-tuning-behavior.yaml`](examples/policy-tuning-behavior.yaml).
+
+- **`exclude:` on a rule** — same fields as `match:`. A rule fires only when `match` matches **and** `exclude` does not (per-rule exception list without a separate allow rule that shadows everything else).
+- **`ignore_rules:` at top level** — drops named rules *after* `import:` expansion and `-packs-dir` merging (works on inline, imported and pack rules). Unknown names only emit a warning, never block reloads. Base policy file only.
+- **`simulation:` on a rule** — `true` (or `0`) runs the rule as **shadow**: matches are recorded in `Verdict.Simulated`, the `/check` header `X-Blink-Simulated: ruleA,ruleB`, the `simulated` array in `decisions.jsonl`, `blink admin rules` counters and `blink test` coverage, without changing the request's verdict. `simulation: 0.2` or `simulation: {ratio: 0.2}` is a **single-rule canary**: a deterministic hash of `<rule, IP>` enforces the rule for a stable 20% of client IPs while the other 80% fall through to later rules with the candidate match logged as simulated. Same IP and rule always stay in or out of the sample.
+
+```yaml
+rules:
+  - name: challenge-new-scrapers
+    action: challenge
+    simulation: 0.1              # canary: enforce for 10% of IPs, shadow-report for the rest
+    match: { ua: ["(?i)scrapy"] }
+    exclude: { verified: [googlebot, bingbot], path: ["^/public/"] }
+```
+
+**`behavior:` — active decaying penalties.** Optional per-client score that adds points for `honeypot` (default 10, counted once per fresh trap visit), `challenge_fail` (default 10, fed from the built-in challenge server with `-challenge`), `rate_limit` (default 5) and policy `deny` (default 5; `challenge` default 0). Every `half_life` (default `10m`) the score halves. Above `thresholds.challenge` non-deny verdicts escalate to `challenge` (rule `behavior-challenge`); above `thresholds.deny` they escalate to `deny` (rule `behavior-deny`). Existing `deny` verdicts are never downgraded, score gains are computed *before* escalation (no self-reinforcing feedback loop on behavior-banned clients), pass-cookie holders and `exempt_paths` are never scored, and the 32-shard table never evicts live entries to make room for random-IP floods. Penalties and scores survive `SIGHUP` reloads, and live in memory (cleared on process restart). Scores are visible in `X-Blink-Behavior-Score` and `behavior_score` in JSONL logs, and `blink check -event honeypot -event challenge_fail ...` simulates external events offline.
+
+**`blink test` additions:** `request.events: [honeypot, ...]` injects behavior events, `request.advance: 5m` advances the test clock (to test half-life decay), and `expect.simulated_rule: <name>` asserts that a rule matched in simulation — plus simulated matches count toward rule coverage. A repository suite lives in `tests/tuning-behavior.test.yaml` (`blink test tests/tuning-behavior.test.yaml`).
+
+### Local administration socket and `blink admin` (never exposed on the network)
+
+Pass `-admin-socket /run/blink/admin.sock` to `blink serve` to enable a management HTTP API bound **only to a Unix domain socket** (directory `0750`, socket mode `0660`, refuses to overwrite a non-socket file; never mounted on `-listen`). In `blink serve` logs and status it is off by default unless `-admin-socket` is set.
+
+```bash
+blink admin -socket /run/blink/admin.sock status
+blink admin -socket /run/blink/admin.sock rules      # name, action, decided, enforced, simulated, ratio
+blink admin -socket /run/blink/admin.sock ban 198.51.100.23 -ttl 30m -reason "probing .env"   # also CIDR and -action challenge
+blink admin -socket /run/blink/admin.sock bans       # manual bans + top active behavior scores
+blink admin -socket /run/blink/admin.sock unban 198.51.100.23    # or -all
+blink admin -socket /run/blink/admin.sock reset 198.51.100.23    # clear behavior score(s), or -all
+# Add -json to any command for raw JSON (script-friendly).
+```
+
+Security and semantics notes: `admin-ban` verdicts (`action: deny` or `challenge`) are evaluated before all policy rules (so a manual ban also applies to pass-cookie holders), but on-wire blocking still obeys server `mode` and `enforce_ratio` (in `shadow` mode a ban is logged, not enforced). Manual bans are temporary (default `30m`, max `720h`, at most 4,096 active entries) and both bans and behavior scores survive `SIGHUP` reloads and reset on restart. Unix socket peer permissions (`chmod` / group ownership on `/run/blink` via systemd `RuntimeDirectory` and `Group=`) are the access control — only local processes allowed to open that socket can administer the gate.
+
 ## WebAssembly plugins (Rust, C, TinyGo)
 
 When regex rules are not expressive enough, compile a plugin to `.wasm` in Rust, C or TinyGo and attach it to a rule. Plugins run in-process on an embedded wazero runtime (pure Go, no cgo — the static binary and distroless image stay self-contained).
@@ -670,6 +707,7 @@ SDKs and example plugins for C (`sdks/c`), Rust (`sdks/rust`) and TinyGo (`sdks/
 - No server-side session database. Built-in pass cookies are self-contained HMAC tokens that the gate verifies from its keyring and cookie attributes on each `/check`. Revoking an individual cookie before its expiry (2h or 24h by default) means rotating keys (which revokes all outstanding cookies) or tightening rules; there is no per-cookie revocation list to grow in memory. Because challenge endpoints are served by the same HTTP server on `/challenge`, they are also subject to nginx/proxy timeouts and the process's normal connection limits.
 - Image and asset requests are normally left out of the check on purpose: a page pulls dozens of them and each one would cost a subrequest. Protect pages, not pixels.
 - `limits` state and `css_load` cookies are per-process memory (like the rest of the gate): multiple replicas sharing a policy each keep their own bucket counters, and a client hitting two replicas gets the bucket allowance twice. `blink_css` is a coarse browser signal, not an authentication factor.
+- `behavior` scores and manual admin bans also live in bounded per-process memory (not shared between replicas, cleared on process restart, preserved across `SIGHUP` reloads). Behaviour thresholds only escalate verdicts for non-exempt clients; pass-cookie holders are exempt.
 - Most verdicts still rest on what the request claims. Two exceptions: the connecting address is checked against `-trusted-proxies`, and `verified` checks the claim against the provider's published ranges. A crawler that sends a browser User-Agent is still treated as a browser; network checks cover the nine range-table providers (including `applebot` and `duckduckbot`) plus reverse DNS for `baiduspider` and `yandexbot`.
 
 ## Roadmap

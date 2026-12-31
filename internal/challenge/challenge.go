@@ -133,6 +133,9 @@ type Config struct {
 	// OnEvent is called with (stage, method) for metrics (optional).
 	// Stages: "issued", "verified", "failed".
 	OnEvent func(stage, method string)
+	// OnIPEvent is optional and additionally receives the visitor IP (used by
+	// policy behavior `challenge_fail` penalties on failed solves).
+	OnIPEvent func(stage, method string, ip netip.Addr)
 }
 
 // Handler serves /challenge and /challenge/verify and verifies cookies.
@@ -774,6 +777,9 @@ func (h *Handler) renderPageMode(w http.ResponseWriter, r *http.Request, status 
 func (h *Handler) emit(stage, method string, r *http.Request, ip netip.Addr, path string) {
 	if h.cfg.OnEvent != nil {
 		h.cfg.OnEvent(stage, method)
+	}
+	if h.cfg.OnIPEvent != nil {
+		h.cfg.OnIPEvent(stage, method, ip)
 	}
 	if h.cfg.Log != nil {
 		e := checklog.Entry{
