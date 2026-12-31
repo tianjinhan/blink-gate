@@ -1,7 +1,8 @@
 version: 1
 default: allow
 mode: shadow              # switch to enforce after checking `blink report`
-enforce_ratio: 1.0
+# When enforcing, start with a fraction of client prefixes and raise it:
+#   enforce_ratio: 0.25   # 0.05 -> 0.25 -> 1.0 (1.0 is the omitted default)
 
 # Base policy for `-packs-dir examples/rule-packs`.
 # Rules from the base file run FIRST (so local exceptions and overrides win),

@@ -24,7 +24,7 @@ nginx / Ingress controller CIDRs (currently: {{ .Values.trustedProxies }}):
   }
 
   # Proxy /challenge directly to blink-gate with auth_request off (not shown here
-  # for brevity; see examples/k8s/README.md or docs/deployment.md).
+  # for brevity; see examples/k8s/README.md and docs/migration-to-v1.md).
 
 {{- if .Values.challenge.enabled }}
 Built-in challenge: enabled (key from Secret volume).

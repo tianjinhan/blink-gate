@@ -13,4 +13,4 @@ blink serve -challenge -challenge-brand-dir examples/brand/wink-sakura ...
 - `override.css` — colours layered over the `capybara` theme
 - `working.webp`, `done.webp`, `fail.webp` — the three states
 
-The full format is documented in [`docs/challenge-brand.md`](../../docs/challenge-brand.md).
+The full format is documented in [`docs/challenge-brand.md`](../../../docs/challenge-brand.md).

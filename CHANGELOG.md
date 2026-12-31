@@ -186,6 +186,9 @@ Notable changes to blink-gate are recorded here. Entries follow the release tags
 - `/check` and `/healthz` HTTP endpoints designed for nginx `auth_request`, returning `200`/`401`/`403` in enforce mode.
 - JSONL decision log and single static Go binary with no runtime dependencies.
 
+[0.10.0]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.10.0
+[0.9.0]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.9.0
+[0.8.0]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.8.0
 [0.7.0]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.7.0
 [0.6.0]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.6.0
 [0.5.0]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.5.0

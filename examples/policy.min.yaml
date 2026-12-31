@@ -66,7 +66,17 @@ rules:
     action: deny
     note: training crawlers
 
-  # 4. Content paths: unknown visitors prove they are human first.
+  # 4. Visitors who already solved a challenge carry a signed pass cookie.
+  #    This allow rule must sit BEFORE the challenge rule below, otherwise a
+  #    solved human is challenged again on every content path. The deny rules
+  #    above run first, so training crawlers never reach this allow.
+  - name: passed-humans
+    match:
+      verified: ["challenge"]
+    action: allow
+    note: pass-cookie holders (pow, quiz or metarefresh)
+
+  # 5. Content paths: unknown visitors prove they are human first.
   #    Note there is no rule for images or CSS here: assets are left out of the
   #    check on purpose (see the nginx example), because a page pulls dozens of
   #    them and each one would be another subrequest.
