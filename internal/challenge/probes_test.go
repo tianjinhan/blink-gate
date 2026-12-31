@@ -140,7 +140,14 @@ func TestCSSProbeCookieSeparationAndHeaders(t *testing.T) {
 		t.Fatalf("CSP style-src should allow the same-origin probe stylesheet: %s", csp)
 	}
 	cspOff := rOff.Header().Get("Content-Security-Policy")
-	if strings.Contains(strings.Split(cspOff, "script-src")[0], "'self'") {
+	styleDir := ""
+	if i := strings.Index(cspOff, "style-src "); i >= 0 {
+		styleDir = cspOff[i:]
+		if j := strings.IndexByte(styleDir, ';'); j >= 0 {
+			styleDir = styleDir[:j]
+		}
+	}
+	if styleDir == "" || strings.Contains(styleDir, "'self'") {
 		t.Fatalf("default CSP style-src should stay nonce-only: %s", cspOff)
 	}
 

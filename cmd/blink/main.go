@@ -43,7 +43,7 @@ import (
 )
 
 // version is injected at build time: -ldflags "-X main.version=v0.1.0"
-var version = "0.7.0"
+var version = "0.8.0"
 
 // defaultVerifiersMaxAge is how old a range-table snapshot may get before
 // `serve` and `verifiers` suggest running `make verifiers`.
@@ -68,6 +68,8 @@ func main() {
 		err = cmdVerifiers(os.Args[2:])
 	case "builtins":
 		err = cmdBuiltins(os.Args[2:])
+	case "brand":
+		err = cmdBrand(os.Args[2:])
 	case "replay":
 		err = cmdReplay(os.Args[2:])
 	case "version":
@@ -96,6 +98,7 @@ Subcommands:
   replay    run a candidate policy against a past decision log and diff the verdicts
   verifiers list providers usable in verified rules (range table and reverse DNS)
   builtins  list built-in rule fragments, or print one by name (blink builtins ai-training-deny)
+  brand     create or preview an appearance pack for the challenge page
   version   print the version
 
 Examples:
@@ -105,6 +108,8 @@ Examples:
   blink replay -policy candidate.yaml -log decisions.jsonl
   blink check -policy policy.yaml -validate
   blink verifiers
+  blink brand init /etc/blink/brand
+  blink brand preview ./examples/brand/wink-sakura
 `)
 }
 
@@ -142,6 +147,8 @@ func cmdServe(args []string) error {
 		chalQuizTTL       = fs.Duration("challenge-quiz-ttl", 2*time.Hour, "lifetime of a quiz pass cookie (shorter because answers can be guessed)")
 		chalTktTTL        = fs.Duration("challenge-ticket-ttl", 90*time.Second, "lifetime of a challenge ticket")
 		chalTheme         = fs.String("challenge-theme", "capybara", "built-in page theme: capybara or clean")
+		chalBrandDir      = fs.String("challenge-brand-dir", "", "directory with an appearance pack (brand.yaml, override.css, working.webp/done.webp/fail.webp); SIGHUP reloads it")
+		chalLang          = fs.String("challenge-lang", "auto", "challenge page language: auto (Accept-Language), zh-CN or en")
 		chalSite          = fs.String("challenge-site-name", "", "site name printed on the challenge page (default: the request's Host)")
 		chalDefaultMethod = fs.String("challenge-default-method", "pow", "default challenge flow on GET /challenge: pow (PoW + quiz fallback) or metarefresh (no-JS meta refresh, also reachable via ?method=metarefresh)")
 		chalMetaTTL       = fs.Duration("challenge-meta-ttl", time.Hour, "lifetime of a metarefresh pass cookie (shorter than PoW/quiz because no active puzzle is solved)")
@@ -266,6 +273,8 @@ func cmdServe(args []string) error {
 			CSSProbe:      *cssProbe,
 			CSSCookieName: *cssCookieName,
 			Theme:         *chalTheme,
+			BrandDir:      *chalBrandDir,
+			Lang:          *chalLang,
 			SiteName:      *chalSite,
 			ClientIP:      func(r *http.Request) netip.Addr { return server.ClientIP(r, trusted) },
 			IsHTTPS: func(r *http.Request) bool {
@@ -287,6 +296,11 @@ func cmdServe(args []string) error {
 			*chalBits, mobileLabel, *cookieBind, *cookieName, chalTTL.String(), *chalTheme, usesChallenge)
 		if !usesChallenge && !p.UsesCSSLoad() {
 			log.Printf("note: no rule in %s mentions verified: [challenge] or css_load; challenge cookies and CSS probe signals will only affect requests once a rule matches them", *policyPath)
+		}
+		if *chalBrandDir != "" {
+			dir, images, cssBytes := chalHandler.BrandInfo()
+			log.Printf("challenge brand pack: %s (images: %s; override.css: %d bytes); SIGHUP reloads it",
+				dir, brandImagesLabel(images), cssBytes)
 		}
 	}
 
@@ -318,7 +332,7 @@ func cmdServe(args []string) error {
 
 	// SIGHUP reloads the policy (and the range table file, if one is set); a bad
 	// file keeps the old one running.
-	go reloadOnSignal(ctx, *policyPath, *packsDir, *geoipASNPath, vrel, rdCache, store, reg)
+	go reloadOnSignal(ctx, *policyPath, *packsDir, *geoipASNPath, vrel, rdCache, store, reg, chalHandler, *chalBrandDir)
 
 	// Range table polling and staleness warnings run on their own schedule.
 	if w := refresh.StaleWarning(p.Verifiers(), *verifiersMaxAge, time.Now()); w != "" {
@@ -366,11 +380,19 @@ func logPolicy(p *policy.Policy, path string) {
 		p.Verifiers().Generated().Format("2006-01-02"))
 }
 
+// brandImagesLabel names the illustrations a pack replaces, for log lines.
+func brandImagesLabel(images []string) string {
+	if len(images) == 0 {
+		return "built-in illustrations"
+	}
+	return strings.Join(images, ", ")
+}
+
 // reloadOnSignal reloads the range table (when -verifiers is set) and the policy
 // on SIGHUP. Nothing is swapped unless the new file parses, and a policy rule
 // referencing a missing provider refuses the policy, so a typo reloads into the
 // old configuration rather than an outage.
-func reloadOnSignal(ctx context.Context, path, packsDir, geoipASNPath string, vrel *refresh.Verifiers, rdCache *rdns.Cache, store *policy.Store, reg *metrics.Registry) {
+func reloadOnSignal(ctx context.Context, path, packsDir, geoipASNPath string, vrel *refresh.Verifiers, rdCache *rdns.Cache, store *policy.Store, reg *metrics.Registry, chal *challenge.Handler, chalBrandDir string) {
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGHUP)
 	defer signal.Stop(ch)
@@ -380,6 +402,16 @@ func reloadOnSignal(ctx context.Context, path, packsDir, geoipASNPath string, vr
 		case <-ctx.Done():
 			return
 		case <-ch:
+			// Appearance first: it never affects a verdict, so a broken pack must
+			// not stand in the way of the policy reload below it.
+			if chal != nil && chalBrandDir != "" {
+				if err := chal.ReloadBrand(); err != nil {
+					log.Printf("challenge brand reload refused, the pack in force is unchanged: %v", err)
+				} else {
+					dir, images, cssBytes := chal.BrandInfo()
+					log.Printf("challenge brand reloaded from %s (images: %s; override.css: %d bytes)", dir, brandImagesLabel(images), cssBytes)
+				}
+			}
 			// Refresh the range table first so the policy compiles against the
 			// table in force. A broken range table is refused by vrel without
 			// blocking a policy edit in the same reload.

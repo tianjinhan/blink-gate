@@ -41,7 +41,10 @@ func ParseKeys(data []byte) (*Keyring, error) {
 			continue
 		}
 		id, val := "", line
-		if eq := strings.IndexByte(line, '='); eq > 0 {
+		// A bare base64 key ends with "=" or "==" padding, which is not a kid
+		// separator: only split when something follows that is more than
+		// padding. `openssl rand -base64 32` produces exactly that shape.
+		if eq := strings.IndexByte(line, '='); eq > 0 && strings.Trim(line[eq+1:], "=") != "" {
 			id, val = strings.TrimSpace(line[:eq]), strings.TrimSpace(line[eq+1:])
 		} else {
 			bare++

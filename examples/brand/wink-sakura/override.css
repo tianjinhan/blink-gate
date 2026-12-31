@@ -1,0 +1,19 @@
+/* Sakura palette over the capybara theme. Only the custom properties change;
+   the layout, spacing and type stay the theme's own. */
+:root {
+  --bg1: #fff7f9;
+  --bg2: #ffe3ec;
+  --card: #fffdfd;
+  --ink: #4a2f36;
+  --muted: #9c7080;
+  --accent: #d9749a;
+  --accent-strong: #b8517a;
+  --track: #f7dde6;
+  --border: rgba(184, 81, 122, 0.14);
+}
+body[data-phase="done"] { --accent: #6fa06a; --accent-strong: #4d7f49; }
+body[data-phase="fail"] { --accent: #c2606a; --accent-strong: #a04650; }
+.card {
+  border-radius: 26px;
+  box-shadow: 0 18px 45px rgba(184, 81, 122, 0.12);
+}

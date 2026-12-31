@@ -1,0 +1,9 @@
+# wink-sakura — an example appearance pack for the built-in challenge page.
+# It is a plain directory: copy it, edit the files, point -challenge-brand-dir
+# at the copy. Nothing in here is compiled into the binary.
+theme: capybara
+site_name: ""
+footer_text: "blink-gate · wink-sakura"
+contact_url: ""
+contact_label: ""
+hide_mascot: false

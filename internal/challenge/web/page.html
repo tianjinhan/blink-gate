@@ -8,16 +8,18 @@
 <style nonce="{{.Nonce}}">{{.CSS}}</style>
 {{if .CSSProbe}}<link rel="stylesheet" href="/challenge/css-probe.css" nonce="{{.Nonce}}">
 {{end}}</head>
-<body>
+<body data-phase="working">
 <main class="card">
-  {{if .ShowMascot}}<img class="mascot" src="{{.Mascot}}" alt="" width="84" height="84">{{end}}
+  {{if .ShowMascot}}<img class="mascot" id="mascot" src="{{.MascotWork}}" data-working="{{.MascotWork}}" data-done="{{.MascotDone}}" data-fail="{{.MascotFail}}" alt="" width="96" height="96" decoding="async">{{end}}
   <div class="eyebrow">{{.SiteName}}</div>
 
   <section id="pow-box">
     <h1>{{.S.Heading}}</h1>
     <p class="muted">{{.S.Lead}}</p>
     <progress id="bar" max="100" value="0" aria-label="{{.S.Heading}}"></progress>
+    <p class="meter" id="rate"></p>
     <p id="status" class="muted" aria-live="polite">{{.S.Starting}}</p>
+    <p class="actions" id="retry-box" hidden><button type="button" id="retry">{{.S.Retry}}</button></p>
   </section>
 
   <div class="actions">
@@ -46,32 +48,74 @@
       #quiz-box { display: block !important; }
     </style>
   </noscript>
+
+  {{if .S.ExplainBody}}<details class="explain">
+    <summary>{{.S.ExplainTitle}}</summary>
+    <p>{{.S.ExplainBody}}</p>
+  </details>{{end}}
+
+  {{if .Preview}}<div class="preview" id="preview">
+    <span class="preview-label">preview</span>
+    <button type="button" data-phase="working">Working</button>
+    <button type="button" data-phase="done">Done</button>
+    <button type="button" data-phase="fail">Fail</button>
+    <button type="button" data-phase="run">Run real check</button>
+  </div>{{end}}
+
+  {{if or .FooterText .ContactURL}}<footer class="foot">{{if .FooterText}}<span>{{.FooterText}}</span>{{end}}{{if .ContactURL}}{{if .FooterText}} · {{end}}<a href="{{.ContactURL}}">{{.ContactLabel}}</a>{{end}}</footer>{{end}}
 </main>
 
+<script type="application/json" id="blink-config" nonce="{{.Nonce}}">{{.ConfigJSON}}</script>
 <script nonce="{{.Nonce}}">
 {{.PowJS}}
 (function () {
   "use strict";
-  var config = {
-    ticket: {{.Ticket}},
-    bits: {{.Bits}},
-    next: {{.Next}},
-    verifyURL: {{.VerifyURL}},
-    refreshURL: {{.RefreshURL}},
-    s: {{.SStrings}}
+  var config = JSON.parse(document.getElementById("blink-config").textContent);
+  var s = config.s;
+
+  var el = {
+    bar: document.getElementById("bar"),
+    rate: document.getElementById("rate"),
+    status: document.getElementById("status"),
+    mascot: document.getElementById("mascot"),
+    powBox: document.getElementById("pow-box"),
+    quizBox: document.getElementById("quiz-box"),
+    toggle: document.getElementById("toggle-quiz"),
+    retry: document.getElementById("retry"),
+    retryBox: document.getElementById("retry-box"),
+    preview: document.getElementById("preview")
   };
 
-  var bar = document.getElementById("bar");
-  var status = document.getElementById("status");
-  var powBox = document.getElementById("pow-box");
-  var quizBox = document.getElementById("quiz-box");
-  var toggle = document.getElementById("toggle-quiz");
+  var art = el.mascot ? {
+    working: el.mascot.getAttribute("data-working"),
+    done: el.mascot.getAttribute("data-done"),
+    fail: el.mascot.getAttribute("data-fail")
+  } : null;
 
-  if (toggle) {
-    toggle.addEventListener("click", function () {
-      var showQuiz = quizBox.hidden;
-      quizBox.hidden = !showQuiz;
-      powBox.hidden = showQuiz;
+  var phase = "working";
+  var attempt = 0;
+
+  function setPhase(next) {
+    phase = next;
+    document.body.setAttribute("data-phase", next);
+    if (el.mascot && art && art[next]) {
+      el.mascot.setAttribute("src", art[next]);
+    }
+  }
+
+  function rateText(perSecond, bits) {
+    var speed;
+    if (perSecond >= 1e6) { speed = (perSecond / 1e6).toFixed(2) + " MH/s"; }
+    else if (perSecond >= 1e3) { speed = (perSecond / 1e3).toFixed(1) + " kH/s"; }
+    else { speed = Math.round(perSecond) + " H/s"; }
+    return bits + " bits · " + speed;
+  }
+
+  if (el.toggle) {
+    el.toggle.addEventListener("click", function () {
+      var showQuiz = el.quizBox.hidden;
+      el.quizBox.hidden = !showQuiz;
+      el.powBox.hidden = showQuiz;
       if (showQuiz) {
         document.getElementById("answer").focus();
       }
@@ -89,49 +133,123 @@
 
   function refreshTicket() {
     return fetch(config.refreshURL + "?format=json", {credentials: "same-origin", cache: "no-store"})
-      .then(function (r) { return r.json(); });
+      .then(function (r) {
+        if (!r.ok) { throw new Error("refresh " + r.status); }
+        return r.json();
+      });
   }
 
-  function run(cfg) {
+  function giveUp() {
+    setPhase("fail");
+    el.bar.value = 0;
+    el.status.textContent = s.manualHint;
+    if (el.retryBox) { el.retryBox.hidden = false; }
+    if (el.toggle) { el.toggle.hidden = false; }
+  }
+
+  function submit(ticket, nonce) {
+    el.bar.value = 100;
+    el.status.textContent = s.verifying;
+    postJSON({ticket: ticket, nonce: nonce, next: config.next})
+      .then(function (resp) {
+        if (resp.ok) { return resp.json(); }
+        throw new Error("verify " + resp.status);
+      })
+      .then(function (data) {
+        if (!data || !data.ok) { throw new Error("rejected"); }
+        setPhase("done");
+        el.status.textContent = s.passed;
+        window.setTimeout(function () {
+          window.location.replace(data.next || config.next || "/");
+        }, 700);
+      })
+      .catch(function () {
+        // One retry chain per page load: a fresh ticket from a clean state, with
+        // room between attempts so a failing gate is not hammered and the
+        // per-address verify limit is not tripped by our own page.
+        attempt += 1;
+        if (attempt > config.maxRetries) { giveUp(); return; }
+        setPhase("working");
+        el.status.textContent = s.retrying;
+        el.bar.value = 0;
+        var delay = 400 * Math.pow(2, attempt - 1) + Math.random() * 300;
+        window.setTimeout(function () {
+          refreshTicket().then(function (fresh) {
+            if (!fresh || !fresh.ticket) { giveUp(); return; }
+            config.ticket = fresh.ticket;
+            config.bits = fresh.bits || config.bits;
+            run(config.ticket, config.bits);
+          }).catch(giveUp);
+        }, delay);
+      });
+  }
+
+  function run(ticket, bits) {
     var started = Date.now();
-    window.BlinkPoW.solve({ticket: cfg.ticket, bits: cfg.bits}, {
-      onProgress: function (ratio) {
-        bar.value = Math.round(ratio * 100);
+    setPhase("working");
+    el.rate.textContent = "";
+    window.BlinkPoW.solve({ticket: ticket, bits: bits}, {
+      onProgress: function (ratio, nonce) {
+        el.bar.value = Math.round(ratio * 100);
+        var secs = (Date.now() - started) / 1000;
+        if (secs >= 0.25 && nonce > 0) {
+          el.rate.textContent = rateText(nonce / secs, bits);
+        }
       },
       onDone: function (nonce) {
-        bar.value = 100;
-        status.textContent = config.s.verifying;
-        var elapsed = Date.now() - started;
-        var wait = elapsed < 600 ? 600 - elapsed : 0;
-        window.setTimeout(function () {
-          postJSON({ticket: cfg.ticket, nonce: nonce, next: config.next}).then(function (resp) {
-            if (resp.ok) return resp.json();
-            throw new Error("verify failed (" + resp.status + ")");
-          }).then(function (data) {
-            if (data && data.ok) {
-              window.location.replace(data.next || config.next || "/");
-              return;
-            }
-            throw new Error("rejected");
-          }).catch(function () {
-            status.textContent = config.s.retrying;
-            bar.value = 0;
-            refreshTicket().then(function (fresh) {
-              if (fresh && fresh.ticket) {
-                config.ticket = fresh.ticket;
-                config.bits = fresh.bits || config.bits;
-                run(config);
-              }
-            }).catch(function () {
-              status.textContent = config.s.manualHint;
-            });
-          });
-        }, wait);
+        el.rate.textContent = bits + " bits";
+        submit(ticket, nonce);
       }
     });
   }
 
-  run(config);
+  if (el.retry) {
+    el.retry.addEventListener("click", function () {
+      attempt = 0;
+      el.retryBox.hidden = true;
+      el.status.textContent = s.starting;
+      el.bar.value = 0;
+      refreshTicket().then(function (fresh) {
+        if (!fresh || !fresh.ticket) { giveUp(); return; }
+        config.ticket = fresh.ticket;
+        config.bits = fresh.bits || config.bits;
+        run(config.ticket, config.bits);
+      }).catch(giveUp);
+    });
+  }
+
+  if (config.preview && el.preview) {
+    // Preview mode stays still until asked: the state buttons repaint the card
+    // without touching the network, and "Run real check" exercises the whole
+    // ticket → PoW → cookie path against the same handler.
+    el.preview.addEventListener("click", function (ev) {
+      var next = ev.target.getAttribute("data-phase");
+      if (!next) { return; }
+      if (next === "run") {
+        attempt = 0;
+        el.retryBox.hidden = true;
+        run(config.ticket, config.bits);
+        return;
+      }
+      el.rate.textContent = "";
+      setPhase(next);
+      if (next === "done") {
+        el.bar.value = 100;
+        el.status.textContent = s.passed;
+        el.retryBox.hidden = true;
+      } else if (next === "fail") {
+        el.bar.value = 0;
+        el.status.textContent = s.manualHint;
+        el.retryBox.hidden = false;
+      } else {
+        el.bar.value = 55;
+        el.status.textContent = s.starting;
+        el.retryBox.hidden = true;
+      }
+    });
+  } else {
+    run(config.ticket, config.bits);
+  }
 })();
 </script>
 </body>

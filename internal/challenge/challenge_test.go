@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"html"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -244,7 +243,7 @@ func TestPoWEndToEndAndCookieAttributes(t *testing.T) {
 		t.Fatal("page must be no-store")
 	}
 
-	re := regexp.MustCompile(`ticket: "([^"]+)"`)
+	re := regexp.MustCompile(`"ticket":"([^"]+)"`)
 	m := re.FindStringSubmatch(body)
 	if m == nil {
 		t.Fatal("ticket not found in page")
@@ -410,14 +409,24 @@ func TestThemesAndRateLimit(t *testing.T) {
 	capTheme := testHandler(t, nil)
 	rr2 := httptest.NewRecorder()
 	capTheme.ServeHTTP(rr2, httptest.NewRequest("GET", "/challenge", nil))
-	if !strings.Contains(rr2.Body.String(), `class="mascot"`) || !strings.Contains(rr2.Body.String(), "data:image/png;base64,") {
-		t.Fatal("capybara theme should embed the mascot")
+	body := rr2.Body.String()
+	if !strings.Contains(body, `class="mascot"`) || !strings.Contains(body, `id="mascot"`) {
+		t.Fatal("capybara theme should render the mascot element")
 	}
-	b0 := strings.Index(rr2.Body.String(), "data:image/png;base64,")
-	rest := rr2.Body.String()[b0+len("data:image/png;base64,"):]
-	b64str := rest[:strings.IndexByte(rest, '"')]
-	if _, err := base64.StdEncoding.DecodeString(html.UnescapeString(b64str)); err != nil {
-		t.Fatalf("mascot data URI must use standard base64: %v", err)
+	// Three states, each a same-origin URL carrying its content hash, so a
+	// replaced illustration is a new URL instead of a year-long stale cache.
+	for _, variant := range []string{"working", "done", "fail"} {
+		if !strings.Contains(body, `data-`+variant+`="/challenge/art/`+variant+`.webp?v=`) {
+			t.Fatalf("mascot is missing the %s state: %s", variant, body[:400])
+		}
+	}
+	art := httptest.NewRecorder()
+	capTheme.ServeHTTP(art, httptest.NewRequest("GET", "/challenge/art/done.webp", nil))
+	if art.Code != http.StatusOK || art.Header().Get("Content-Type") != "image/webp" {
+		t.Fatalf("built-in art response: %d %q", art.Code, art.Header().Get("Content-Type"))
+	}
+	if !strings.Contains(art.Header().Get("Cache-Control"), "no-cache") {
+		t.Fatalf("an art URL without its hash must revalidate, got %q", art.Header().Get("Cache-Control"))
 	}
 
 	// Tight issue limit (2/min, burst 2): third immediate request from same IP is 429.
@@ -547,4 +556,32 @@ func hexKeyBytes(t *testing.T, s string) ([]byte, error) {
 		out[i] = byte(v)
 	}
 	return out, nil
+}
+
+func TestKeyFileAcceptsPaddedBase64(t *testing.T) {
+	// `openssl rand -base64 32` writes 44 characters ending in "=", and that
+	// padding must not be read as a kid separator.
+	raw := make([]byte, 32)
+	for i := range raw {
+		raw[i] = byte(i + 1)
+	}
+	bare := base64.StdEncoding.EncodeToString(raw)
+	if !strings.HasSuffix(bare, "=") {
+		t.Fatalf("fixture should carry base64 padding: %q", bare)
+	}
+	kr, err := ParseKeys([]byte(bare + "\n"))
+	if err != nil {
+		t.Fatalf("a bare padded key should parse: %v", err)
+	}
+	if kr.SigningID() == "" {
+		t.Fatal("no signing key")
+	}
+
+	named, err := ParseKeys([]byte("main=" + bare + "\n" + "old=" + bare + "\n"))
+	if err != nil {
+		t.Fatalf("kid=value with padding should parse: %v", err)
+	}
+	if named.SigningID() != "main" {
+		t.Fatalf("signing id = %q", named.SigningID())
+	}
 }

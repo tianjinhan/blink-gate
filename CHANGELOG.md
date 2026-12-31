@@ -2,6 +2,25 @@
 
 Notable changes to blink-gate are recorded here. Entries follow the release tags on GitHub. Tag-triggered releases read their notes from `docs/releases/<tag>.md` when that file exists, and fall back to GitHub-generated notes otherwise.
 
+## [0.8.0] - 2026-12-31
+
+### Added
+- Three-state challenge page. The card now moves between `working`, `done` and `fail` in place: the capybara solving the puzzle (with a live `bits · H/s` rate meter next to the progress bar), the same character with a check mark once the visitor is through, and a resigned one when the check gives up — which also reveals a "try again" button and a plain-language "why am I seeing this?" expander, plus an optional footer line and `https:`/`mailto:` contact link. Each phase drives its own accent colour through `body[data-phase]`.
+- `-challenge-brand-dir`: appearance packs. A directory may carry `brand.yaml` (decoded with unknown keys refused: `theme`, `site_name`, `footer_text`, `contact_url`, `contact_label`, `hide_mascot`, and per-language `strings`), `override.css`, and any of `working`/`done`/`fail` as WebP or PNG. Everything is optional — a pack with only a stylesheet is valid, and an empty directory changes nothing. Limits: 512 KiB and 16–1024 px per image (dimensions read from the PNG/WebP header without decoding pixels, so a decompression bomb is refused), 64 KiB of CSS, 32 KiB of YAML; files that resolve outside the pack through `..` or a symlink are refused, and so is CSS containing `</style`, `<script` or `<!--`. `SIGHUP` swaps the whole pack atomically through one pointer store — a pack that fails validation is refused and the previous one keeps serving, with the reason logged.
+- Content-hashed challenge assets. Illustrations are served from `/challenge/art/<state>.webp?v=<sha256[:12]>` and `/challenge/brand/<file>?v=<sha256[:12]>`, so a replaced file gets a new URL and the response can be `public, max-age=31536000, immutable` without ever pinning a stale picture; a URL whose `v` does not match is served `no-cache`. Both routes answer `HEAD`, carry `ETag` and `If-None-Match` → `304`, and add `X-Content-Type-Options: nosniff` and `X-Robots-Tag: noindex`; anything but `GET`/`HEAD` is `405`.
+- `blink brand init <dir>` (writes `brand.yaml`, `override.css` and the three built-in illustrations, refusing to clobber without `-force`, checking every target before writing any) and `blink brand preview <dir>` (real handler on loopback with a throwaway key, a Working / Done / Fail switch, and a button that runs an actual proof of work).
+- `-challenge-lang auto|zh-CN|en` to force one language, and `Accept-Language` negotiation that honours q values and ordering (`en;q=0.9, zh-CN;q=0.8` is English; `zh;q=0` is a refusal) instead of a prefix test.
+- `docs/challenge-brand.md` (pack format, limits, cache semantics, reload behaviour, safety rules) and `examples/brand/wink-sakura/`, a complete pack that recolours the page and replaces all three illustrations.
+
+### Changed
+- The built-in capybara art is no longer inlined into the page as base64: it is embedded as three 256×256 WebP files and served from `/challenge/art/`, which keeps the HTML small and lets repeat visits reuse them. The page CSP stays `default-src 'none'` with `img-src 'self' data:` (it was `data:` only) so brand images are same-origin.
+- Failed checks no longer retry forever. Automatic retries stop after three attempts with exponential backoff and a manual "try again" button, instead of immediately re-requesting `/challenge/refresh` and walking into the per-IP verify rate limit (`429`).
+- `blink serve` logs the pack in force at startup (`challenge brand pack: <dir> (images: …; override.css: N bytes); SIGHUP reloads it`) and `SIGHUP` now reloads the appearance pack before the policy, so an appearance failure never blocks a policy reload.
+- Helm chart `0.4.0` (`appVersion: "v0.8.0"`).
+
+### Fixed
+- `-challenge-key-file` rejected keys produced by the documented `openssl rand -base64 32` flow: a bare 44-character base64 value ends in `=` padding, which was read as a `kid=value` separator and left an empty key (`key must be at least 32 bytes`). A separator is now only honoured when something follows the `=`.
+
 ## [0.7.0] - 2026-12-31
 
 ### Changed

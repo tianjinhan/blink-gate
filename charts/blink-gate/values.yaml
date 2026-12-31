@@ -2,7 +2,7 @@ replicaCount: 2
 
 image:
   repository: ghcr.io/tianjinhan/blink-gate
-  # Defaults to Chart appVersion ("v0.7.0"). Pin the exact tag you want
+  # Defaults to Chart appVersion ("v0.8.0"). Pin the exact tag you want
   # (and verify its cosign signature) in production.
   tag: ""
   pullPolicy: IfNotPresent

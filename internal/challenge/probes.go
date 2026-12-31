@@ -212,17 +212,19 @@ func (h *Handler) renderMetaRefresh(w http.ResponseWriter, r *http.Request, tok 
 	q := url.Values{"ticket": {tok}, "next": {next}}
 	metaURL := "/challenge/metarefresh?" + q.Encode()
 
+	bv := h.brandView()
+	lang := h.langFor(r)
 	pd := metaPageData{
-		Lang:           h.langFor(r),
+		Lang:           lang,
 		Nonce:          nonce,
 		ErrText:        errText,
 		RefreshContent: fmt.Sprintf("%d;url=%s", seconds, metaURL),
 		MetaHref:       metaURL,
-		CSS:            template.CSS(h.themeCSS),
-		Theme:          h.cfg.Theme,
-		ShowMascot:     h.cfg.Theme == "capybara",
-		Mascot:         h.mascot,
-		S:              metaStrings(h.langFor(r)),
+		CSS:            template.CSS(bv.css),
+		Theme:          bv.theme,
+		ShowMascot:     bv.showsMascot(),
+		Mascot:         bv.mascotURL(h, "working"),
+		S:              metaStrings(lang),
 	}
 	var buf bytes.Buffer
 	if err := h.metaTemplate.Execute(&buf, pd); err != nil {

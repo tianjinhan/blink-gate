@@ -33,3 +33,23 @@ input[type="text"] {
 }
 .question { font-weight: 600; margin: 12px 0 4px; }
 .alert { border: 1px solid var(--border); padding: 8px 12px; border-radius: 8px; font-size: 0.85rem; margin-bottom: 12px; }
+
+.mascot { transition: transform .18s ease; }
+body[data-phase="done"] { --accent: #2f7d43; }
+body[data-phase="fail"] { --accent: #b34232; }
+.meter:empty { display: none; }
+.meter {
+  min-height: 1.05em; margin: -4px 0 10px; font-size: 0.75rem;
+  color: var(--muted); font-variant-numeric: tabular-nums;
+}
+.explain { margin: 18px 0 0; font-size: 0.82rem; color: var(--muted); }
+.explain summary { cursor: pointer; color: var(--fg); }
+.explain p { margin: 6px 0 0; }
+.foot { margin: 16px 0 0; font-size: 0.72rem; color: var(--muted); }
+.foot a { color: var(--fg); }
+.preview {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: center;
+  margin-top: 16px; padding-top: 12px; border-top: 1px dashed var(--border); font-size: 0.75rem;
+}
+.preview-label { letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); }
+.preview button { padding: 4px 10px; font-size: 0.75rem; }

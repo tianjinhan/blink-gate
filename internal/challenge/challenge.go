@@ -12,7 +12,6 @@ package challenge
 import (
 	"bytes"
 	_ "embed"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -20,7 +19,10 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"sort"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/tianjinhan/blink-gate/internal/checklog"
@@ -41,8 +43,23 @@ var cssCapybara string
 //go:embed web/themes/clean.css
 var cssClean string
 
-//go:embed web/mascot.png
-var mascotPNG []byte
+//go:embed web/mascot_working.webp
+var mascotWorking []byte
+
+//go:embed web/mascot_done.webp
+var mascotDone []byte
+
+//go:embed web/mascot_fail.webp
+var mascotFail []byte
+
+// builtinArt is the illustration set compiled into the binary: the capybara
+// working out the puzzle, having passed, and having given up. A brand pack
+// replaces any of the three by shipping a file with the same base name.
+var builtinArt = map[string][]byte{
+	"working": mascotWorking,
+	"done":    mascotDone,
+	"fail":    mascotFail,
+}
 
 // Config configures the challenge handler.
 type Config struct {
@@ -68,6 +85,16 @@ type Config struct {
 	CookieSecure string
 	// Theme is "capybara" (default) or "clean".
 	Theme string
+	// BrandDir is a directory holding an appearance pack (brand.yaml,
+	// override.css, working.webp/done.webp/fail.webp — all optional). Empty
+	// keeps the built-in page.
+	BrandDir string
+	// Lang forces the page language: "" or "auto" (default: from
+	// Accept-Language), "zh-CN", or "en".
+	Lang string
+	// Preview keeps the page still on load and renders the state switcher that
+	// `blink brand preview` uses. For local inspection, not for serving.
+	Preview bool
 	// SiteName is shown above the card; empty uses the request's Host.
 	SiteName string
 	// IssueRatePerMin limits ticket issuance per client IP (default 30).
@@ -104,9 +131,12 @@ type Handler struct {
 	template     *template.Template
 	metaTemplate *template.Template
 	themeCSS     string
-	mascot       template.URL
 	issuer       *limiter
 	verifier     *limiter
+	// art is the built-in illustration set, fixed at construction.
+	art map[string]brandAsset
+	// brand is the appearance pack in force; swapped atomically on reload.
+	brand atomic.Pointer[brandView]
 }
 
 type stringsUI struct {
@@ -114,6 +144,7 @@ type stringsUI struct {
 	QuizHeading, QuizLead, QuizLabel, QuizSubmit           string
 	ErrWrong, ErrTooFast, ErrExpired, ErrBadToken, ErrRate string
 	verifying, retrying, manualHint                        string
+	Retry, Passed, ExplainTitle, ExplainBody, Contact      string
 }
 
 func uiStrings(lang string) stringsUI {
@@ -133,6 +164,10 @@ func uiStrings(lang string) stringsUI {
 			ErrRate:     "尝试次数有点多，请稍等一会儿再试。",
 			verifying:   "验证中……", retrying: "正在重新尝试……",
 			manualHint: "自动验证未完成，可以点击下方按钮用答题方式验证。",
+			Retry:      "再试一次", Passed: "通过，正在返回原页面……",
+			ExplainTitle: "为什么会有这个页面？",
+			ExplainBody:  "本站入口加了一道很轻的检查，用来把批量抓取和自动脚本挡在门外，正常访问通常一两秒就能通过。这个页面不读取你的账号、不加载第三方脚本、不采集设备指纹；通过之后会安静一段时间，不会再打扰你。如果一直卡在这里，可以点上面的按钮改用答题方式验证，或者联系站主。",
+			Contact:      "联系站主",
 		}
 	}
 	return stringsUI{
@@ -150,6 +185,10 @@ func uiStrings(lang string) stringsUI {
 		ErrRate:     "Too many attempts from your address. Please wait a moment and try again.",
 		verifying:   "Checking…", retrying: "Trying again…",
 		manualHint: "Automatic check did not finish. Use the button below to answer a question instead.",
+		Retry:      "Try again", Passed: "Passed — taking you back…",
+		ExplainTitle: "Why am I seeing this?",
+		ExplainBody:  "This site runs a small check at the door to keep bulk scrapers and scripted traffic out; an ordinary visit clears it in a second or two. The page reads nothing about you, loads no third-party scripts and does not fingerprint the device, and once you pass it stays quiet for a while. If it keeps spinning, use the button above to answer a question instead, or contact the site owner.",
+		Contact:      "Contact the site owner",
 	}
 }
 
@@ -259,6 +298,17 @@ func New(cfg Config) (*Handler, error) {
 		verifyRate = 60
 	}
 
+	switch strings.ToLower(strings.TrimSpace(cfg.Lang)) {
+	case "", "auto":
+		cfg.Lang = ""
+	case "zh", "zh-cn", "zh-hans":
+		cfg.Lang = "zh-CN"
+	case "en":
+		cfg.Lang = "en"
+	default:
+		return nil, fmt.Errorf("challenge: -challenge-lang must be auto, zh-CN or en, got %q", cfg.Lang)
+	}
+
 	tmpl, err := template.New("challenge").Parse(pageHTML)
 	if err != nil {
 		return nil, fmt.Errorf("challenge: parsing page template: %w", err)
@@ -268,17 +318,34 @@ func New(cfg Config) (*Handler, error) {
 		return nil, fmt.Errorf("challenge: parsing metarefresh template: %w", err)
 	}
 
-	// PNG data URIs require standard (not URL-safe) base64.
-	mascotURI := template.URL("data:image/png;base64," + base64.StdEncoding.EncodeToString(mascotPNG))
-	return &Handler{
+	art := make(map[string]brandAsset, len(builtinArt))
+	for variant, data := range builtinArt {
+		art[variant] = brandAsset{
+			File:        variant + ".webp",
+			Data:        data,
+			ContentType: "image/webp",
+			Version:     assetVersion(data),
+		}
+	}
+
+	h := &Handler{
 		cfg:          cfg,
 		template:     tmpl,
 		metaTemplate: metaTmpl,
 		themeCSS:     css,
-		mascot:       mascotURI,
+		art:          art,
 		issuer:       newLimiter(issueRate, minInt(10, issueRate)),
 		verifier:     newLimiter(verifyRate, minInt(20, verifyRate)),
-	}, nil
+	}
+	h.applyBrand(nil)
+	if strings.TrimSpace(cfg.BrandDir) != "" {
+		b, err := LoadBrand(cfg.BrandDir)
+		if err != nil {
+			return nil, err
+		}
+		h.applyBrand(b)
+	}
+	return h, nil
 }
 
 func minInt(a, b int) int {
@@ -319,24 +386,36 @@ type pageData struct {
 	CSS          template.CSS
 	Theme        string
 	ShowMascot   bool
-	Mascot       template.URL
+	MascotWork   template.URL
+	MascotDone   template.URL
+	MascotFail   template.URL
 	CSSProbe     bool
-	Ticket       string
 	PowJS        template.JS
+	ConfigJSON   template.JS
 	QuizTicket   string
 	Next         string
-	Bits         int
 	QuizQuestion string
 	Error        string
 	ForceQuiz    bool
 	VerifyPath   string
-	VerifyURL    template.JS
-	RefreshURL   template.JS
+	Preview      bool
+	FooterText   string
+	ContactURL   string
+	ContactLabel string
 	S            stringsUI
-	SStrings     template.JS
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Illustration routes are prefix matches, so they are handled before the
+	// exact-path switch below.
+	if strings.HasPrefix(r.URL.Path, "/challenge/art/") {
+		h.serveArt(w, r)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/challenge/brand/") {
+		h.serveBrandAsset(w, r)
+		return
+	}
 	switch r.URL.Path {
 	case "/challenge", "/challenge/":
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -372,7 +451,7 @@ func (h *Handler) secureHeaders(w http.ResponseWriter, nonce string) {
 		styleSrc += " 'self'"
 	}
 	w.Header().Set("Content-Security-Policy",
-		"default-src 'none'; img-src data:; style-src "+styleSrc+"; script-src 'nonce-"+nonce+"'; connect-src 'self'; form-action 'self'; base-uri 'none'")
+		"default-src 'none'; img-src 'self' data:; style-src "+styleSrc+"; script-src 'nonce-"+nonce+"'; connect-src 'self'; form-action 'self'; base-uri 'none'")
 }
 
 func newNonce() (string, error) {
@@ -401,17 +480,60 @@ func sanitizeNext(raw string) string {
 }
 
 func (h *Handler) langFor(r *http.Request) string {
-	al := strings.ToLower(r.Header.Get("Accept-Language"))
-	if strings.HasPrefix(al, "zh") {
-		return "zh-CN"
+	if h.cfg.Lang != "" {
+		return h.cfg.Lang
+	}
+	return negotiateLang(r.Header.Get("Accept-Language"))
+}
+
+// negotiateLang picks zh-CN or en out of an Accept-Language header. It honours
+// q values, so "en;q=0.9, zh-CN;q=0.8" gets English even though Chinese comes
+// first in the string, while "zh-CN, en;q=0.5" still gets Chinese.
+func negotiateLang(header string) string {
+	type pref struct {
+		tag string
+		q   float64
+	}
+	var prefs []pref
+	for _, part := range strings.Split(header, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		tag := part
+		q := 1.0
+		if semi := strings.IndexByte(part, ';'); semi >= 0 {
+			tag = strings.TrimSpace(part[:semi])
+			for _, param := range strings.Split(part[semi+1:], ";") {
+				param = strings.TrimSpace(param)
+				if !strings.HasPrefix(strings.ToLower(param), "q=") {
+					continue
+				}
+				if v, err := strconv.ParseFloat(strings.TrimSpace(param[2:]), 64); err == nil {
+					q = v
+				}
+			}
+		}
+		if q <= 0 {
+			continue // "zh;q=0" means "not Chinese, please"
+		}
+		prefs = append(prefs, pref{tag: strings.ToLower(tag), q: q})
+	}
+	// Stable sort keeps the header's own order between equal q values.
+	sort.SliceStable(prefs, func(a, b int) bool { return prefs[a].q > prefs[b].q })
+	for _, p := range prefs {
+		if p.tag == "zh" || strings.HasPrefix(p.tag, "zh-") {
+			return "zh-CN"
+		}
+		if p.tag == "en" || strings.HasPrefix(p.tag, "en-") {
+			return "en"
+		}
 	}
 	return "en"
 }
 
-func (h *Handler) siteName(r *http.Request) string {
-	if h.cfg.SiteName != "" {
-		return h.cfg.SiteName
-	}
+// hostName is the fallback eyebrow label: the Host header, port stripped.
+func (h *Handler) hostName(r *http.Request) string {
 	host := strings.TrimSpace(r.Host)
 	if host == "" {
 		return "blink-gate"
@@ -492,8 +614,9 @@ func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, status int,
 		return
 	}
 
+	bv := h.brandView()
 	lang := h.langFor(r)
-	s := uiStrings(lang)
+	s := bv.stringsFor(lang)
 	quizTokData, _ := h.parseTicket(quizTok, ip, now)
 	q := quizFor(quizTokData.seed, lang)
 	errText := ""
@@ -515,19 +638,46 @@ func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, status int,
 	}
 
 	next := sanitizeNext(r.URL.Query().Get("next"))
-	sjs := map[string]string{"verifying": s.verifying, "retrying": s.retrying, "manualHint": s.manualHint}
-	sjson, _ := json.Marshal(sjs)
+	bits := h.bitsFor(ua)
+	cfgBytes, err := json.Marshal(map[string]any{
+		"verifyURL":  "/challenge/verify",
+		"refreshURL": "/challenge",
+		"ticket":     powTok,
+		"bits":       bits,
+		"next":       next,
+		"maxRetries": 3,
+		"preview":    h.cfg.Preview,
+		"s": map[string]string{
+			"starting": s.Starting, "verifying": s.verifying, "retrying": s.retrying,
+			"manualHint": s.manualHint, "passed": s.Passed,
+		},
+	})
+	if err != nil {
+		http.Error(w, "could not prepare challenge", http.StatusInternalServerError)
+		return
+	}
+
+	siteName := bv.siteName
+	if siteName == "" {
+		siteName = h.hostName(r)
+	}
+	contactLabel := s.Contact
+	if bv.contactLabel != "" {
+		contactLabel = bv.contactLabel
+	}
 
 	pd := pageData{
-		Lang: lang, SiteName: h.siteName(r), Nonce: nonce,
-		CSS: template.CSS(h.themeCSS), Theme: h.cfg.Theme,
-		ShowMascot: h.cfg.Theme == "capybara", Mascot: h.mascot, CSSProbe: h.cfg.CSSProbe,
-		Ticket: powTok, PowJS: template.JS(powJS), QuizTicket: quizTok, Next: next,
-		Bits: h.bitsFor(ua), QuizQuestion: q.Question, Error: errText, ForceQuiz: forceQuiz,
-		VerifyPath: "/challenge/verify",
-		VerifyURL:  template.JS(`"/challenge/verify"`),
-		RefreshURL: template.JS(`"/challenge"`),
-		S:          s, SStrings: template.JS(sjson),
+		Lang: lang, SiteName: siteName, Nonce: nonce,
+		CSS: template.CSS(bv.css), Theme: bv.theme,
+		ShowMascot: bv.showsMascot(),
+		MascotWork: bv.mascotURL(h, "working"), MascotDone: bv.mascotURL(h, "done"),
+		MascotFail: bv.mascotURL(h, "fail"), CSSProbe: h.cfg.CSSProbe,
+		PowJS: template.JS(powJS), ConfigJSON: template.JS(cfgBytes),
+		QuizTicket: quizTok, Next: next,
+		QuizQuestion: q.Question, Error: errText, ForceQuiz: forceQuiz,
+		VerifyPath: "/challenge/verify", Preview: h.cfg.Preview,
+		FooterText: bv.footerText, ContactURL: bv.contactURL, ContactLabel: contactLabel,
+		S: s,
 	}
 
 	var buf bytes.Buffer
