@@ -1,0 +1,20 @@
+version: 1
+default: allow
+mode: enforce
+thresholds:
+  challenge: 25
+  deny: 90
+  tiers:
+    - { min_score: 25, max_score: 49, action: challenge, method: metarefresh }
+    - { min_score: 50, max_score: 89, action: challenge, method: pow, bits: 18 }
+rules:
+  - name: pass-first
+    match: { verified: [challenge] }
+    action: allow
+  - name: hard-challenge-hint
+    match: { ua: ["HeadlessChrome"] }
+    action: challenge
+    challenge: { method: pow, bits: 16 }
+  - name: weak-signal
+    match: { path: ["^/"] }
+    weight: 30

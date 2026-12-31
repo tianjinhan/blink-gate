@@ -1,0 +1,528 @@
+{
+  "$defs": {
+    "challengeSpec": {
+      "additionalProperties": false,
+      "description": "Per-rule challenge method and difficulty (action: challenge only).",
+      "properties": {
+        "bits": {
+          "description": "PoW leading-zero bits (4..30, or 0 for server default); only with method pow",
+          "maximum": 30,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "method": {
+          "description": "Challenge method; omit or '' for server default",
+          "enum": [
+            "",
+            "pow",
+            "quiz",
+            "metarefresh"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "importEntry": {
+      "additionalProperties": false,
+      "description": "Import entry: mixes with no other keys (name, action, weight, challenge, plugin, note and match are all forbidden).",
+      "properties": {
+        "import": {
+          "description": "Local fragment filename (relative to policy dir, inside policy root) or builtin:\u003cname\u003e",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "import"
+      ],
+      "type": "object"
+    },
+    "limits": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "description": "Action on over-limit requests (default challenge)",
+          "enum": [
+            "",
+            "challenge",
+            "deny"
+          ],
+          "type": "string"
+        },
+        "burst": {
+          "description": "Burst tokens (0 or omitted defaults to rate_per_min)",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "exempt_paths": {
+          "description": "Path regexes exempt from rate limiting",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "key": {
+          "description": "Bucket key: client IP or prefix (server default when omitted)",
+          "enum": [
+            "",
+            "ip",
+            "ip_prefix"
+          ],
+          "type": "string"
+        },
+        "max_entries": {
+          "description": "Max tracked buckets (0 or omitted defaults to 65536, minimum when positive 256)",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rate_per_min": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "ttl": {
+          "description": "Idle bucket lifetime Go duration, e.g. 5m (\u003e= 1s)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "rate_per_min"
+      ],
+      "type": "object"
+    },
+    "listSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "file": {
+          "description": "Relative CIDR file path inside the policy directory (no .. escape, \u003c= 4 MiB)",
+          "minLength": 1,
+          "type": "string"
+        },
+        "format": {
+          "description": "Only 'cidr' (default when omitted)",
+          "enum": [
+            "",
+            "cidr"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "file"
+      ],
+      "type": "object"
+    },
+    "match": {
+      "additionalProperties": false,
+      "description": "All fields in one match block are AND-ed together. Values inside a single list are OR-ed. For country codes uppercase normalisation applies at compile time.",
+      "properties": {
+        "asn": {
+          "description": "Autonomous system numbers (requires -geoip-asn)",
+          "items": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "country": {
+          "description": "2-letter ISO 3166-1 alpha-2 country codes (requires -geoip-country)",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "css_load": {
+          "description": "Whether visitor holds a verified CSS-probe cookie (requires -css-probe)",
+          "type": "boolean"
+        },
+        "headers": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "object"
+        },
+        "honeypot": {
+          "description": "Whether client IP prefix is in the honeypot TTL table (requires -honeypot; pass-cookie holders exempt)",
+          "type": "boolean"
+        },
+        "host": {
+          "description": "Requested Host header regexes",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ip": {
+          "description": "Client IP addresses or CIDRs",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ip_list": {
+          "description": "Names of top-level lists: CIDR sets; matches if IP is in any listed set",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "method": {
+          "description": "HTTP request methods (e.g. GET, POST; case-insensitive uppercase normalised)",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "path": {
+          "description": "Path regexes matched WITHOUT the query string",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "query": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "object"
+        },
+        "ua": {
+          "description": "User-Agent regexes (OR within list, AND with other fields)",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "verified": {
+          "description": "Verified crawler providers from range table, reverse-DNS providers, or 'challenge' for pass cookie",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "pluginSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "config": {
+          "description": "Opaque config string passed to the plugin",
+          "type": "string"
+        },
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "on_error": {
+          "description": "Fallback verdict on plugin error/timeout (default skip)",
+          "enum": [
+            "",
+            "skip",
+            "allow",
+            "challenge",
+            "deny"
+          ],
+          "type": "string"
+        },
+        "timeout_ms": {
+          "description": "Per-evaluation timeout in ms (default 100)",
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "wasm": {
+          "description": "Relative path to a .wasm module inside the policy directory",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "wasm"
+      ],
+      "type": "object"
+    },
+    "rule": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "import"
+            ]
+          }
+        },
+        {
+          "required": [
+            "name"
+          ]
+        },
+        {
+          "anyOf": [
+            {
+              "required": [
+                "match"
+              ]
+            },
+            {
+              "required": [
+                "plugin"
+              ]
+            }
+          ]
+        },
+        {
+          "not": {
+            "allOf": [
+              {
+                "required": [
+                  "action"
+                ]
+              },
+              {
+                "required": [
+                  "weight"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "challenge"
+            ]
+          },
+          "then": {
+            "not": {
+              "required": [
+                "weight"
+              ]
+            },
+            "properties": {
+              "action": {
+                "const": "challenge"
+              }
+            }
+          }
+        }
+      ],
+      "description": "A single policy rule: either a direct-verdict rule (action + optional challenge spec) or a score weight rule (weight + top-level thresholds). For complete cross-field compilation checks run `blink check -validate`.",
+      "properties": {
+        "action": {
+          "enum": [
+            "allow",
+            "challenge",
+            "deny"
+          ],
+          "type": "string"
+        },
+        "challenge": {
+          "$ref": "#/$defs/challengeSpec"
+        },
+        "import": {
+          "description": "Import-only entry key (not allowed together with other rule keys); normal rules use match",
+          "type": "string"
+        },
+        "match": {
+          "$ref": "#/$defs/match"
+        },
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "note": {
+          "description": "Free-text annotation carried into logs/report notes",
+          "type": "string"
+        },
+        "plugin": {
+          "description": "Declared plugins[].name; a rule may use plugin alone or together with match",
+          "type": "string"
+        },
+        "weight": {
+          "description": "Score weight when matched (requires top-level thresholds; mutually exclusive with action)",
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "thresholds": {
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "properties": {
+            "challenge": {
+              "minimum": 1
+            }
+          },
+          "required": [
+            "challenge"
+          ]
+        },
+        {
+          "properties": {
+            "deny": {
+              "minimum": 1
+            }
+          },
+          "required": [
+            "deny"
+          ]
+        }
+      ],
+      "description": "Optional score-mode configuration; enables weight rules. At least one of challenge/deny must be \u003e 0.",
+      "properties": {
+        "challenge": {
+          "description": "Score \u003e= challenge (when \u003e 0) triggers a challenge when no tier matches",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "deny": {
+          "description": "Score \u003e= deny (when \u003e 0) hard-denies (evaluated before tiers)",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tiers": {
+          "items": {
+            "$ref": "#/$defs/tier"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "tier": {
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "min_score"
+          ]
+        },
+        {
+          "required": [
+            "max_score"
+          ]
+        }
+      ],
+      "description": "Non-overlapping integer score band (at least one of min_score/max_score required). Hard thresholds.deny is always evaluated before tiers.",
+      "properties": {
+        "action": {
+          "description": "Default when omitted: challenge",
+          "enum": [
+            "",
+            "allow",
+            "challenge",
+            "deny"
+          ],
+          "type": "string"
+        },
+        "bits": {
+          "maximum": 30,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_score": {
+          "description": "Inclusive upper score bound; omit for +inf",
+          "maximum": 1000000,
+          "minimum": -1000000,
+          "type": "integer"
+        },
+        "method": {
+          "enum": [
+            "",
+            "pow",
+            "quiz",
+            "metarefresh"
+          ],
+          "type": "string"
+        },
+        "min_score": {
+          "description": "Inclusive lower score bound; omit for -inf",
+          "maximum": 1000000,
+          "minimum": -1000000,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$id": "https://raw.githubusercontent.com/tianjinhan/blink-gate/main/schema/policy-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "JSON Schema for blink-gate policy.yaml files. Strict field names mirror the Go compiler; semantic checks (file imports, CIDR lists, GeoIP DBs) belong to `blink check -validate`.",
+  "properties": {
+    "default": {
+      "description": "Action when no rule matches (default when omitted: challenge)",
+      "enum": [
+        "allow",
+        "challenge",
+        "deny"
+      ],
+      "type": "string"
+    },
+    "enforce_ratio": {
+      "description": "Share of client addresses whose verdict is enforced in enforce mode (default 1)",
+      "maximum": 1,
+      "minimum": 0,
+      "type": "number"
+    },
+    "limits": {
+      "$ref": "#/$defs/limits"
+    },
+    "lists": {
+      "additionalProperties": {
+        "$ref": "#/$defs/listSpec"
+      },
+      "propertyNames": {
+        "minLength": 1
+      },
+      "type": "object"
+    },
+    "mode": {
+      "description": "Default when omitted: shadow",
+      "enum": [
+        "shadow",
+        "enforce"
+      ],
+      "type": "string"
+    },
+    "plugins": {
+      "items": {
+        "$ref": "#/$defs/pluginSpec"
+      },
+      "type": "array"
+    },
+    "rules": {
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/importEntry"
+          },
+          {
+            "$ref": "#/$defs/rule"
+          }
+        ]
+      },
+      "type": "array"
+    },
+    "thresholds": {
+      "$ref": "#/$defs/thresholds"
+    },
+    "version": {
+      "const": 1
+    }
+  },
+  "required": [
+    "version"
+  ],
+  "title": "blink-gate policy (version 1)",
+  "type": "object"
+}

@@ -330,7 +330,7 @@ Traefik 和 Envoy 的接法不一样，抄配置之前先看清差在哪：
 - **Envoy 默认几乎不转头发。** 只有 `allowed_headers` 里列了 `User-Agent` 和 `X-Forwarded-For`，gate 才收得到；不然每条请求都是拿空 UA 和 Envoy 自己的地址在判。
 - **判定服务出错不等于判定。** Envoy 把 gate 的 5xx 当错误，落到 `status_on_error`（默认 403）；`failure_mode_allow` 默认 false。两个默认值都是对的，示例里显式写出来，是为了让它们一直是对的。
 
-除了改 nginx 配置片段，仓库里给了三套完整的部署示例（在 `examples/` 下），外加一套 Helm Chart：
+完整示例选型总览见 [`examples/README.md`](examples/README.md)（涵盖所有反代、蜜罐、规则包、品牌包与插件示例的一页对照表）。除了改 nginx 配置片段，仓库里给了多套完整的部署示例（在 `examples/` 下），外加一套 Helm Chart：
 
 - [`examples/docker/`](examples/docker/) — Docker Compose 跑 nginx + blink-gate：多阶段构建出 distroless 非 root 镜像，启动前先用 `blink check -validate` 把住策略关；签名密钥走 Docker secret 挂载，容器设了 `read_only: true`、`cap_drop: [ALL]`，内置挑战页在固定网桥上跑通。
 - [`examples/k8s/`](examples/k8s/) — Kubernetes 同 Pod sidecar 清单：blink-gate 只监听 Pod 回环 `127.0.0.1:9100`，旁边跑非 root 的 nginx-unprivileged；策略放 ConfigMap、密钥放 Secret，带只读根文件系统和健康探针。
@@ -447,6 +447,8 @@ verdict=deny rule=ai-training-crawlers mode=shadow
 加 `-host` 可以测 `match.host` 规则；加 `-pass pow|quiz|metarefresh` 可以模拟一个已经拿到验证 cookie 的访客。测新条件可以加 `-method`（默认 `GET`）、`-css-load`、可重复写的 `-header "Name: value"` 和 `-query key=value`（或者直接在 `-path "/api/x?preview=1"` 里带上 query）。打分策略命中分数计算时还会多打一行 `score=N`。
 
 上线前或放进 CI 里把关时用 `blink check -validate -policy policy.yaml`：只编译校验策略（连同 `-packs-dir`、`-verifiers` 和 `-geoip-asn` 数据库文件一起检查），打印警告和一行摘要，有错就以非零码退出。不需要传 `-ip`，不做 DNS 查询，也不碰网络。
+
+更进一步用 `blink check -doctor -policy policy.yaml`（可附加 `-proxy-upstream`、`-challenge-key-file`、`-trusted-proxies`、`-honeypot` 等服务端参数）做离线部署体检：专门抓「过完验证还一直跳验证页」的 pass cookie 死循环规则、`0.0.0.0/0` 信任代理伪造 IP、密钥文件权限过宽或写在命令行、缺 GeoIP 库或传错库、蜜罐/CSS 探针/插件 `on_error` 接线不一致等坑；加 `-doctor-json` 输出机器可读报告，有 FAIL 项退出码非零。`blink schema` 可导出策略 Draft 2020-12 JSON Schema（`schema/policy-v1.schema.json`）。v1 兼容承诺与哈希规则见 [`docs/v1-compatibility.md`](docs/v1-compatibility.md)，升级与灰度步骤见 [`docs/migration-to-v1.md`](docs/migration-to-v1.md)。
 
 ## 日志
 
@@ -596,7 +598,7 @@ rules:
 - `v0.7` — WebAssembly 插件（ABI v1，wazero）：顶层 `plugins:` 声明与规则 `plugin:` 匹配，支持按插件 `config`、`timeout_ms` 和 `on_error`，附 C / Rust / TinyGo SDK 与示例（`sdks/`、`examples/plugins/`），CI 从源码重编验证；Grafana 面板（`integrations/grafana/blink-gate-overview.json`）与 Prometheus 告警规则（`integrations/prometheus/blink-gate-alerts.yml`）
 - `v0.8` — 验证页改成三态卡片（计算中 / 通过 / 失败，配实时速率、重试按钮与有上限的退避重试）；`-challenge-brand-dir` 外部品牌包（`brand.yaml` + `override.css` + 三张插画），`SIGHUP` 原子热替换，资源 URL 带内容哈希；`blink brand init` / `blink brand preview`；`-challenge-lang` 与 `Accept-Language` q 值协商；`examples/brand/wink-sakura` 是第一套主题包
 - `v0.9` —— 分级挑战（规则级 `challenge:` 与整数 `thresholds.tiers` 分数区间，配 HMAC 签名 `X-Blink-Challenge-Hint` 防篡改降级）；一键反代模式 `-proxy-upstream`（固定上游防 SSRF、透传 Cookie 与 WebSocket、`-deny-status 200|403` 仅作用于 deny、可选 `-preserve-referrer` 保留来源归因）；跑 PoW 前的 Cookie 禁用预检；`examples/proxy/` 无 nginx 示例与双 Compose 栈真浏览器 E2E
-- `v0.10` —— 轻量蜜罐信号（挑战页 nonce CSS 隐藏诱饵链接、真实 200 页面零改动；零链接非递归静态诱饵页；`/24` 与 `/64` 前缀 TTL 有界声誉表；`match.honeypot` 与 pass cookie 双豁免；Grafana 面板与 `report`/指标）；`blink robots2policy` 精确转换 `*`/`$` 并支持 `-fragment`；`lists:` 本地 CIDR 名单 `SIGHUP` 原子热加载与 `match.ip_list`；`match.country` 配合 `-geoip-country`；Helm `0.6.0`（新增 `lists:` 与 `extraArgs`）
+- `v0.10` —— 轻量蜜罐信号（挑战页 nonce CSS 隐藏诱饵链接、真实 200 页面零改动；零链接非递归静态诱饵页；`/24` 与 `/64` 前缀 TTL 有界声誉表；`match.honeypot` 与 pass cookie 双豁免；Grafana 面板与 `report`/指标）；`blink robots2policy` 精确转换 `*`/`$` 并支持 `-fragment`；`lists:` 本地 CIDR 名单 `SIGHUP` 原子热加载与 `match.ip_list`；`match.country` 配合 `-geoip-country`；策略 v1 schema 冻结（JSON Schema、`blink schema`、golden hash 兼容矩阵与 `docs/v1-compatibility.md`）；`blink check -doctor` 离线体检；迁移指南与 `examples/README.md` 选型总览；Helm `0.6.0`（新增 `lists:` 与 `extraArgs`）
 
 ## 开发
 

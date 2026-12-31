@@ -1,0 +1,19 @@
+version: 1
+default: allow
+mode: enforce
+thresholds:
+  challenge: 30
+  deny: 80
+rules:
+  - name: challenge-pass
+    match: { verified: [challenge] }
+    action: allow
+  - name: datacenter-ua
+    match: { ua: ["curl", "python-requests"] }
+    weight: 20
+  - name: sensitive-path
+    match: { path: ["^/api/export"] }
+    weight: 40
+  - name: missing-common-header
+    match: { path: ["^/article/"] }
+    weight: 10

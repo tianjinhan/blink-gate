@@ -13,6 +13,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -33,6 +34,7 @@ import (
 	"github.com/tianjinhan/blink-gate/internal/challenge"
 	"github.com/tianjinhan/blink-gate/internal/checklog"
 	"github.com/tianjinhan/blink-gate/internal/country"
+	"github.com/tianjinhan/blink-gate/internal/doctor"
 	"github.com/tianjinhan/blink-gate/internal/honeypot"
 	"github.com/tianjinhan/blink-gate/internal/metrics"
 	"github.com/tianjinhan/blink-gate/internal/policy"
@@ -77,6 +79,8 @@ func main() {
 		err = cmdBrand(os.Args[2:])
 	case "robots2policy":
 		err = cmdRobots2Policy(os.Args[2:])
+	case "schema":
+		err = cmdSchema(os.Args[2:])
 	case "replay":
 		err = cmdReplay(os.Args[2:])
 	case "version":
@@ -107,6 +111,8 @@ Subcommands:
   builtins  list built-in rule fragments, or print one by name (blink builtins ai-training-deny)
   brand     create or preview an appearance pack for the challenge page
   robots2policy  convert a robots.txt User-agent group's Disallow/Allow rules into a policy YAML
+  schema    print the JSON Schema (Draft 2020-12) for policy.yaml (-out <file> to write atomically)
+  check -doctor  offline audit of policy + server flags (pass-cookie loop, key perms, trusted-proxies); -doctor-json
   version   print the version
 
 Examples:
@@ -119,6 +125,8 @@ Examples:
   blink brand init /etc/blink/brand
   blink brand preview ./examples/brand/wink-sakura
   blink robots2policy -input https://example.com/robots.txt -user-agent '*' -action challenge -out policy.yaml
+  blink check -doctor -policy policy.yaml -proxy-upstream http://127.0.0.1:8080
+  blink schema -out schema/policy-v1.schema.json
 `)
 }
 
@@ -737,7 +745,17 @@ func cmdCheck(args []string) error {
 		geoipASNPath     = fs.String("geoip-asn", "", "MaxMind ASN .mmdb file to evaluate match.asn rules against")
 		geoipCountryPath = fs.String("geoip-country", "", "MaxMind Country .mmdb file to evaluate match.country rules against")
 		countryCode      = fs.String("country", "", "simulate a client country ISO code (e.g. CN, US) for match.country rules; overrides -geoip-country")
-		honeypotFlag     = fs.Bool("honeypot", false, "simulate a request flagged by the honeypot reputation table for match.honeypot rules")
+		honeypotFlag     = fs.Bool("honeypot", false, "simulate a request flagged by the honeypot reputation table for match.honeypot rules (with -doctor: inspect a server deployment with -honeypot enabled)")
+		doctorMode       = fs.Bool("doctor", false, "audit policy and server deployment flags for misconfigurations offline (no DNS or upstream calls); exits non-zero on FAIL findings, never needs -ip")
+		doctorJSON       = fs.Bool("doctor-json", false, "with -doctor: emit the doctor report as machine-readable JSON")
+		dChallenge       = fs.Bool("challenge", false, "with -doctor: server runs with -challenge enabled")
+		dProxyUpstream   = fs.String("proxy-upstream", "", "with -doctor: server runs with -proxy-upstream <url>")
+		dChalKeyFile     = fs.String("challenge-key-file", "", "with -doctor: server runs with -challenge-key-file <path> (permission check)")
+		dChalKey         = fs.String("challenge-key", "", "with -doctor: server passes -challenge-key on the command line (triggers ps exposure warning; value never printed)")
+		dTrustedProxies  = fs.String("trusted-proxies", "127.0.0.0/8,::1/128", "with -doctor: server -trusted-proxies comma-separated CIDRs (warns on 0.0.0.0/0 or ::/0)")
+		dCSSProbe        = fs.Bool("css-probe", false, "with -doctor: server runs with -css-probe enabled")
+		dHoneypotRobots  = fs.Bool("honeypot-robots", false, "with -doctor: server runs with -honeypot-robots enabled")
+		dHoneypotPrefix  = fs.String("honeypot-prefix", "/trap/", "with -doctor: server -honeypot-prefix value")
 		asnNum           = fs.Int("asn", 0, "simulate a client from this ASN (1..4294967295) for match.asn rules; overrides -geoip-asn")
 		validate         = fs.Bool("validate", false, "only validate the policy (plus -packs-dir, -verifiers, -geoip-asn, -geoip-country and lists: files) and exit: no request decision and no DNS lookups")
 	)
@@ -762,6 +780,50 @@ func cmdCheck(args []string) error {
 			return err
 		}
 	}
+	if *doctorMode {
+		rep := doctor.Run(doctor.Input{
+			PolicyPath: *policyPath,
+			PacksDir:   *packsDir,
+			Verifiers:  set,
+			Flags: doctor.DeployFlags{
+				Challenge:        *dChallenge,
+				ChallengeKeySet:  *dChalKey != "",
+				ChallengeKeyFile: *dChalKeyFile,
+				EnvKeySet:        os.Getenv("BLINK_CHALLENGE_KEY") != "",
+				ProxyUpstream:    *dProxyUpstream,
+				TrustedProxies:   *dTrustedProxies,
+				CSSProbe:         *dCSSProbe,
+				Honeypot:         *honeypotFlag,
+				HoneypotRobots:   *dHoneypotRobots,
+				HoneypotPrefix:   *dHoneypotPrefix,
+				GeoIPASNPath:     *geoipASNPath,
+				GeoIPCountryPath: *geoipCountryPath,
+			},
+		})
+		if *doctorJSON {
+			b, err := json.MarshalIndent(rep, "", "  ")
+			if err != nil {
+				return err
+			}
+			fmt.Println(string(b))
+		} else {
+			for _, f := range rep.Findings {
+				fmt.Printf("[%s] %s: %s\n", f.Level, f.Code, f.Title)
+				if f.Detail != "" {
+					fmt.Printf("       %s\n", f.Detail)
+				}
+				if f.Fix != "" {
+					fmt.Printf("       fix: %s\n", f.Fix)
+				}
+			}
+			fmt.Printf("doctor: %d pass, %d warn, %d fail, %d info\n", rep.Pass, rep.Warnings, rep.Failures, rep.Infos)
+		}
+		if !rep.OK {
+			return fmt.Errorf("doctor found %d failing check(s); see findings above", rep.Failures)
+		}
+		return nil
+	}
+
 	var asnLookup policy.ASNLookup
 	if *geoipASNPath != "" {
 		db, err := asn.Open(*geoipASNPath)

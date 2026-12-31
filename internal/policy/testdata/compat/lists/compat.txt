@@ -1,0 +1,6 @@
+# compatibility fixture networks (RFC 5737 documentation ranges)
+192.0.2.0/24
+198.51.100.0/25
+198.51.100.128/25
+203.0.113.7
+2001:db8::/32

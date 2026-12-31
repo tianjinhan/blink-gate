@@ -1,0 +1,8 @@
+version: 1
+rules:
+  - name: frag-bad-bot
+    match: { ua: ["BadBot", "EvilCrawler"] }
+    action: deny
+  - name: frag-api-crawler
+    match: { path: ["^/api/scrape"] }
+    action: challenge

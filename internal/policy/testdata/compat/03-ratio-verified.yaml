@@ -1,0 +1,14 @@
+version: 1
+default: allow
+mode: enforce
+enforce_ratio: 0.15
+rules:
+  - name: pass-challenge-first
+    match: { verified: [challenge] }
+    action: allow
+  - name: official-search
+    match: { verified: [googlebot, bingbot] }
+    action: allow
+  - name: other-bot-on-host
+    match: { host: ["docs\\.example\\.com$"], ua: ["bot"] }
+    action: challenge

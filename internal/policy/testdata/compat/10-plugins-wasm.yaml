@@ -1,0 +1,17 @@
+version: 1
+default: allow
+mode: enforce
+plugins:
+  - name: guard
+    wasm: wasm/guard.wasm
+    config: '{"max":5}'
+    timeout_ms: 50
+    on_error: challenge
+rules:
+  - name: pass-first
+    match: { verified: [challenge] }
+    action: allow
+  - name: plugin-plus-ua
+    match: { path: ["^/api/"] }
+    plugin: guard
+    action: challenge

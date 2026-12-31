@@ -1,0 +1,13 @@
+version: 1
+default: allow
+mode: shadow
+rules:
+  - name: ai-training
+    match: { ua: ["GPTBot", "ClaudeBot"] }
+    action: deny
+  - name: private-net
+    match: { ip: ["192.168.0.0/16", "10.0.0.0/8"] }
+    action: allow
+  - name: admin-paths
+    match: { path: ["^/admin", "^/internal"] }
+    action: challenge

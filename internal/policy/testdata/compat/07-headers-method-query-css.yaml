@@ -1,0 +1,10 @@
+version: 1
+default: allow
+mode: enforce
+rules:
+  - name: browser-like
+    match: { method: [GET], headers: { accept-language: ["en|zh"] }, css_load: true }
+    action: allow
+  - name: api-probe
+    match: { method: [POST, PUT], query: { callback: ["^cb"] }, host: ["api\\.example\\.com"] }
+    action: challenge

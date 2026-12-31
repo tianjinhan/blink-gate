@@ -1,0 +1,11 @@
+version: 1
+default: allow
+mode: enforce
+rules:
+  - name: local-pass
+    match: { verified: [challenge] }
+    action: allow
+  - import: fragments/bot-deny.yaml
+  - name: fallback-challenge-heavy
+    match: { method: [POST], path: ["^/login"] }
+    action: challenge

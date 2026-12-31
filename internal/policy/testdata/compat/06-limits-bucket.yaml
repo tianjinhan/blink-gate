@@ -1,0 +1,15 @@
+version: 1
+default: allow
+mode: enforce
+limits:
+  rate_per_min: 60
+  burst: 10
+  key: ip_prefix
+  action: challenge
+  max_entries: 1024
+  ttl: 5m
+  exempt_paths: ["^/healthz$"]
+rules:
+  - name: pass-first
+    match: { verified: [challenge] }
+    action: allow

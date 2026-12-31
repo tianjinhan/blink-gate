@@ -123,7 +123,16 @@ blink serve -policy /etc/blink/policy.yaml -packs-dir /etc/blink/packs \
 
 # Validate the merged result without starting the server or doing DNS lookups:
 blink check -validate -policy policy.yaml -packs-dir examples/rule-packs
+
+# Offline deployment & policy audit (pass-cookie loop traps, key permissions,
+# trusted-proxies, GeoIP/CIDR/plugin wiring); add -doctor-json for CI gates:
+blink check -doctor -policy policy.yaml
+
+# Draft 2020-12 JSON Schema for editor/CI validation (or write to schema/policy-v1.schema.json):
+blink schema -out schema/policy-v1.schema.json
 ```
+
+Policy schema v1 and its golden-hash compatibility contract are documented in [`docs/v1-compatibility.md`](docs/v1-compatibility.md); see [`docs/migration-to-v1.md`](docs/migration-to-v1.md) for upgrading to v0.10.0 and preparing for v1.0.0.
 
 How `-packs-dir` merges ([`examples/rule-packs/`](examples/rule-packs/) has ready-to-use fragments and a base policy in [`examples/packs-base.yaml`](examples/packs-base.yaml)):
 
@@ -346,7 +355,7 @@ Traefik and Envoy are wired differently, and the difference is worth knowing bef
 
 [`examples/nginx-auth-request.conf`](examples/nginx-auth-request.conf) has the full version, including the three wiring traps: `try_files` runs before `auth_request`, so the check belongs in the location that finally serves the content; a fallback location must not end `try_files` with a URI, or an outage turns into a redirect; and behind a CDN, `$remote_addr` has to be turned back into the visitor with `real_ip` first, or every verdict is a verdict about Cloudflare.
 
-For a full stack rather than an nginx snippet, there are three runnable example layouts in `examples/`, plus a Helm chart in `charts/`:
+See [`examples/README.md`](examples/README.md) for the one-page example selection matrix across every proxy, honeypot, pack, brand and plugin example. For a full stack rather than an nginx snippet, there are several runnable example layouts in `examples/`, plus a Helm chart in `charts/`:
 
 - [`examples/docker/`](examples/docker/) — Docker Compose with nginx, a pre-start `blink check -validate` gate, a distroless non-root image (root `Dockerfile` for official builds, or `examples/docker/Dockerfile`), a Docker secret for the challenge signing key, `read_only: true` and `cap_drop: [ALL]`, and the built-in challenge wired on a fixed bridge subnet.
 - [`examples/k8s/`](examples/k8s/) — Kubernetes sidecar manifests: blink-gate (using the official GHCR image) listens on `127.0.0.1:9100` inside the pod next to an unprivileged nginx container, with ConfigMap policy, Secret key, read-only root filesystem and probes.
@@ -616,7 +625,7 @@ SDKs and example plugins for C (`sdks/c`), Rust (`sdks/rust`) and TinyGo (`sdks/
 - `v0.7` — WebAssembly plugins (ABI v1, wazero): `plugins:` + rule `plugin:` matching with per-plugin `config`, `timeout_ms` and `on_error`, C / Rust / TinyGo SDKs and examples (`sdks/`, `examples/plugins/`), verified in CI from source builds; Grafana dashboard (`integrations/grafana/blink-gate-overview.json`) and Prometheus alert rules (`integrations/prometheus/blink-gate-alerts.yml`)
 - `v0.8` — a three-state challenge page (working / passed / gave up, with a live hash-rate meter, a retry button and a bounded retry chain), appearance packs via `-challenge-brand-dir` with atomic `SIGHUP` reload and content-hashed asset URLs, `blink brand init` / `blink brand preview`, `-challenge-lang`, and `Accept-Language` q-value negotiation; `examples/brand/wink-sakura` is the first pack
 - `v0.9` — tiered challenge difficulty/method (rule `challenge:` and integer `thresholds.tiers` bands with HMAC-signed `X-Blink-Challenge-Hint` anti-downgrade), one-click reverse-proxy mode (`-proxy-upstream`, fixed upstream, `-deny-status 200|403` on deny only, optional `-preserve-referrer`), cookie-disabled pre-check, `examples/proxy/` no-nginx example and two-stack Playwright E2E
-- `v0.10` — lightweight honeypot signal (challenge-page-only nonce-CSS decoy link, link-free non-recursive static decoy page, TTL-bounded `/24` & `/64` reputation table, `match.honeypot`, pass-cookie exemption, Grafana/report/metrics); `blink robots2policy` with exact `*`/`$` conversion and `-fragment` output; `lists:` local CIDR lists with `SIGHUP` atomic reload (`match.ip_list`); `match.country` with `-geoip-country`; Helm `0.6.0` (`lists:`, `extraArgs`)
+- `v0.10` — lightweight honeypot signal (challenge-page-only nonce-CSS decoy link, link-free non-recursive static decoy page, TTL-bounded `/24` & `/64` reputation table, `match.honeypot`, pass-cookie exemption, Grafana/report/metrics); `blink robots2policy` with exact `*`/`$` conversion and `-fragment` output; `lists:` local CIDR lists with `SIGHUP` atomic reload (`match.ip_list`); `match.country` with `-geoip-country`; policy schema v1 freeze with `schema/policy-v1.schema.json`, `blink schema` and golden-hash compatibility tests; `blink check -doctor` offline deployment/policy audit; migration guide and `examples/README.md` matrix; Helm `0.6.0` (`lists:`, `extraArgs`)
 
 ## Development
 

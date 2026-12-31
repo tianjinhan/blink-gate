@@ -512,6 +512,8 @@ Note the absence of an `assets` rule. Images, CSS and JS are normally left out o
 - `version: 1` is the only version today. If the semantics ever change, it becomes 2 and v1 files keep loading.
 - Adding fields (say `country` or `weight`) is backward compatible and does not change the version.
 - `asn` going from "reserved" to "active" does not change the version either; existing files need no edits.
+- A machine-readable Draft 2020-12 JSON Schema is published at `schema/policy-v1.schema.json` (or via `blink schema -out schema/policy-v1.schema.json`).
+- The full compatibility contract, hash rules, defaults and golden-hash test matrix are documented in [`v1-compatibility.md`](v1-compatibility.md).
 
 ## 9. What lands in the decision log
 

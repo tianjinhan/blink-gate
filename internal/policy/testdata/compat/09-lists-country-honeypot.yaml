@@ -1,0 +1,23 @@
+version: 1
+default: allow
+mode: enforce
+thresholds:
+  challenge: 25
+  deny: 80
+lists:
+  edge-test:
+    file: lists/compat.txt
+    format: cidr
+rules:
+  - name: pass-first
+    match: { verified: [challenge] }
+    action: allow
+  - name: list-hit
+    match: { ip_list: [edge-test] }
+    action: challenge
+  - name: country-challenge
+    match: { country: [cn, US] }
+    weight: 30
+  - name: honeypot-weight
+    match: { honeypot: true }
+    weight: 25
