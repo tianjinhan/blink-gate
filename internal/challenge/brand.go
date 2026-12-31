@@ -317,7 +317,7 @@ func checkContactURL(raw string) error {
 	case "https", "mailto":
 		return nil
 	case "":
-		return fmt.Errorf("brand: brand.yaml: contact_url must start with https:// or mailto:")
+		return errors.New("brand: brand.yaml: contact_url needs an https:// or mailto: scheme")
 	default:
 		return fmt.Errorf("brand: brand.yaml: contact_url scheme %q is not allowed (use https or mailto)", u.Scheme)
 	}

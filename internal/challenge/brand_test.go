@@ -103,7 +103,7 @@ func TestBrandRejectsBadPacks(t *testing.T) {
 		{"bad language", "brand.yaml", []byte("strings:\n  fr:\n    heading: Bonjour\n"), "not a language"},
 		{"unknown string key", "brand.yaml", []byte("strings:\n  en:\n    headnig: typo\n"), "unknown key"},
 		{"script contact url", "brand.yaml", []byte("contact_url: \"javascript:alert(1)\"\n"), "not allowed"},
-		{"relative contact url", "brand.yaml", []byte("contact_url: \"//evil.example/x\"\n"), "must start with"},
+		{"relative contact url", "brand.yaml", []byte("contact_url: \"//evil.example/x\"\n"), "needs an https:// or mailto: scheme"},
 		{"control char in copy", "brand.yaml", []byte("site_name: \"a\\u0001b\"\n"), "control character"},
 		{"style breakout", "override.css", []byte("body{}</style><script>alert(1)</script>"), "cannot be inlined"},
 		{"not a png", "working.png", []byte("this is not a png at all"), "not a PNG"},
