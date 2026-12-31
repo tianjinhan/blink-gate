@@ -29,9 +29,10 @@ func TestEncodeInputEscapesAndOrdersFields(t *testing.T) {
 		},
 	}
 	got := string(EncodeInput(req, "k=1&v=2"))
-	again := string(EncodeInput(req, "k=1&v=2"))
-	if got != again {
-		t.Fatal("EncodeInput is not deterministic")
+	for i := 0; i < 100; i++ {
+		if again := string(EncodeInput(req, "k=1&v=2")); got != again {
+			t.Fatalf("EncodeInput is not deterministic on iteration %d", i)
+		}
 	}
 	if strings.Contains(got, "\nline2") {
 		t.Fatalf("newline in path was not escaped:\n%s", got)

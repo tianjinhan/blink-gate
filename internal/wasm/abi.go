@@ -78,9 +78,15 @@ func EncodeInput(req policy.Request, config string) []byte {
 	)
 
 	// Merge header values across differently-cased keys under a lowercase name.
+	// Iterate original keys in sorted order so merged value order is deterministic.
+	origKeys := make([]string, 0, len(req.Headers))
+	for k := range req.Headers {
+		origKeys = append(origKeys, k)
+	}
+	sort.Strings(origKeys)
 	headerKeys := make(map[string][]string, len(req.Headers))
 	var lowerNames []string
-	for k, vals := range req.Headers {
+	for _, k := range origKeys {
 		lk := strings.ToLower(strings.TrimSpace(k))
 		if lk == "" {
 			continue
@@ -88,7 +94,7 @@ func EncodeInput(req policy.Request, config string) []byte {
 		if _, seen := headerKeys[lk]; !seen {
 			lowerNames = append(lowerNames, lk)
 		}
-		headerKeys[lk] = append(headerKeys[lk], vals...)
+		headerKeys[lk] = append(headerKeys[lk], req.Headers[k]...)
 	}
 	sort.Strings(lowerNames)
 	for _, lk := range lowerNames {
