@@ -13,7 +13,7 @@
   {{if .ShowMascot}}<img class="mascot" id="mascot" src="{{.MascotWork}}" data-working="{{.MascotWork}}" data-done="{{.MascotDone}}" data-fail="{{.MascotFail}}" alt="" width="168" height="168" decoding="async">{{end}}
   <div class="eyebrow">{{.SiteName}}</div>
 
-  <section id="pow-box">
+  <section id="pow-box"{{if .ForceQuiz}} hidden{{end}}>
     <h1>{{.S.Heading}}</h1>
     <p class="muted">{{.S.Lead}}</p>
     <progress id="bar" max="100" value="0" aria-label="{{.S.Heading}}"></progress>
@@ -34,6 +34,7 @@
     <form method="post" action="{{.VerifyPath}}" id="quiz-form">
       <input type="hidden" name="ticket" value="{{.QuizTicket}}">
       <input type="hidden" name="next" value="{{.Next}}">
+      <input type="hidden" name="hint" value="{{.Hint}}">
       <div class="question">{{.QuizQuestion}}</div>
       <label for="answer" class="muted">{{.S.QuizLabel}}</label>
       <input type="text" id="answer" name="answer" inputmode="numeric" pattern="[0-9]*" autocomplete="off" required autofocus>
@@ -97,6 +98,8 @@
 
   var phase = "working";
   var attempt = 0;
+  var powStarted = false;
+  var cookieBlockedMode = false;
 
   function setPhase(next) {
     phase = next;
@@ -116,13 +119,45 @@
 
   if (el.toggle) {
     el.toggle.addEventListener("click", function () {
+      if (cookieBlockedMode) { return; }
       var showQuiz = el.quizBox.hidden;
       el.quizBox.hidden = !showQuiz;
       el.powBox.hidden = showQuiz;
       if (showQuiz) {
         document.getElementById("answer").focus();
+      } else if (!powStarted) {
+        startFlow();
       }
     });
+  }
+
+  function cookiesWork() {
+    try {
+      var n = config.cookieTestName || "blink_pass_test";
+      var secure = window.location.protocol === "https:" ? "; Secure" : "";
+      document.cookie = n + "=1; Path=/; SameSite=Lax" + secure;
+      var ok = document.cookie.indexOf(n + "=1") !== -1;
+      if (ok) { document.cookie = n + "=; Path=/; Max-Age=0" + secure; }
+      return ok;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function cookieFail() {
+    cookieBlockedMode = true;
+    setPhase("fail");
+    el.powBox.hidden = false;
+    el.bar.value = 0;
+    el.status.textContent = s.cookieBlocked;
+    if (el.retryBox) { el.retryBox.hidden = false; }
+    if (el.toggle) { el.toggle.hidden = true; }
+    if (el.quizBox) { el.quizBox.hidden = true; }
+  }
+
+  function startFlow() {
+    if (!cookiesWork()) { cookieFail(); return; }
+    run(config.ticket, config.bits);
   }
 
   function postJSON(payload) {
@@ -135,7 +170,9 @@
   }
 
   function refreshTicket() {
-    return fetch(config.refreshURL + "?format=json", {credentials: "same-origin", cache: "no-store"})
+    var u = config.refreshURL + "?format=json";
+    if (config.hint) { u += "&hint=" + encodeURIComponent(config.hint); }
+    return fetch(u, {credentials: "same-origin", cache: "no-store"})
       .then(function (r) {
         if (!r.ok) { throw new Error("refresh " + r.status); }
         return r.json();
@@ -192,6 +229,7 @@
   }
 
   function run(ticket, bits) {
+    powStarted = true;
     var started = Date.now();
     setPhase("working");
     el.rate.textContent = "";
@@ -212,6 +250,7 @@
 
   if (el.retry) {
     el.retry.addEventListener("click", function () {
+      if (cookieBlockedMode) { window.location.reload(); return; }
       attempt = 0;
       el.retryBox.hidden = true;
       el.status.textContent = s.starting;
@@ -235,7 +274,7 @@
       if (next === "run") {
         attempt = 0;
         el.retryBox.hidden = true;
-        run(config.ticket, config.bits);
+        startFlow();
         return;
       }
       el.rate.textContent = "";
@@ -255,8 +294,8 @@
         el.retryBox.hidden = true;
       }
     });
-  } else {
-    run(config.ticket, config.bits);
+  } else if (!config.quizOnly) {
+    startFlow();
   }
 })();
 </script>

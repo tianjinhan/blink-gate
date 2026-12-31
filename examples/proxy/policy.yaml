@@ -1,0 +1,55 @@
+version: 1
+default: allow
+mode: enforce
+
+# Per-rule `challenge:` sets the exact puzzle for matching traffic; optional
+# `thresholds.tiers` grades score-based challenges into integer score bands.
+thresholds:
+  challenge: 15
+  deny: 80
+  tiers:
+    # light suspicion -> easy puzzle, faster than global 19 bits
+    - {min_score: 15, max_score: 39, action: challenge, method: pow, bits: 12}
+    # medium suspicion -> arithmetic quiz, no JS puzzle
+    - {min_score: 40, max_score: 79, action: challenge, method: quiz}
+    # >= 80 is always denied by thresholds.deny before tiers run
+
+rules:
+  - name: infrastructure
+    match:
+      path: ["^/robots\\.txt$", "^/.well-known/"]
+    action: allow
+
+  - name: ai-training-bots
+    match:
+      ua: ["GPTBot", "ClaudeBot", "CCBot", "Bytespider"]
+    action: deny
+
+  # Pass cookie check must come BEFORE challenge rules so passing once clears
+  # the visitor for all non-denied paths.
+  - name: challenge-pass
+    match:
+      verified: ["challenge"]
+    action: allow
+
+  - name: hard-pow-crawlers
+    match:
+      ua: ["^curl-hard", "PowHardBot"]
+    action: challenge
+    challenge: {method: pow, bits: 12}
+
+  - name: quiz-crawlers
+    match:
+      ua: ["^curl-quiz", "QuizBot"]
+    action: challenge
+    challenge: {method: quiz}
+
+  # Score-based examples (used by tiers above when score lands in a band).
+  - name: weight-scrapy
+    match:
+      ua: ["Scrapy"]
+    weight: 20
+  - name: weight-bulk-crawler
+    match:
+      ua: ["BulkCrawler"]
+    weight: 45

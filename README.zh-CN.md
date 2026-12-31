@@ -326,6 +326,7 @@ Traefik 和 Envoy 的接法不一样，抄配置之前先看清差在哪：
 - [`examples/docker/`](examples/docker/) — Docker Compose 跑 nginx + blink-gate：多阶段构建出 distroless 非 root 镜像，启动前先用 `blink check -validate` 把住策略关；签名密钥走 Docker secret 挂载，容器设了 `read_only: true`、`cap_drop: [ALL]`，内置挑战页在固定网桥上跑通。
 - [`examples/k8s/`](examples/k8s/) — Kubernetes 同 Pod sidecar 清单：blink-gate 只监听 Pod 回环 `127.0.0.1:9100`，旁边跑非 root 的 nginx-unprivileged；策略放 ConfigMap、密钥放 Secret，带只读根文件系统和健康探针。
 - [`examples/haproxy/`](examples/haproxy/) — HAProxy Lua 子请求：直接用 HAProxy 自带的 `core.httpclient()`（不需要 luarocks 装第三方库），把 `403` 拒掉、`401` 跳到 `/challenge`，挑战页本身反代给 blink，同时写明超时时的 fail-open / fail-closed 切换位置。
+- [`examples/proxy/`](examples/proxy/) —— **不需要 nginx** 的一键反代模式（`-proxy-upstream`）：直接拉官方 GHCR 镜像在 `18080` 端口起一套完整栈（另附无 Docker 的 `run-local.sh`），演示按规则设置 `challenge:` 难度/方式和 `thresholds.tiers` 分数区间。
 - [`integrations/openresty/blink_gate.lua`](integrations/openresty/blink_gate.lua) 与 [`examples/openresty/`](examples/openresty/) — OpenResty（ngx_lua）连接器：用 `ngx.location.capture` 请求内部 `/check` location（不依赖任何外部 Lua 库）。相比 `auth_request` 固定发 GET 子请求，它直接传真实的 `X-Original-Method` 和带 query 的 `X-Original-URI`，所以 `match.method` 和 `match.query` 开箱即用；支持 `on_error: "pass"|"deny"` 故障策略、`challenge_url` 和 `skip_uri_patterns`。
 - [`charts/blink-gate/`](charts/blink-gate/) — Helm Chart：把 blink-gate 作为独立 Deployment + ClusterIP Service 部署，供集群内外的 nginx 或 Ingress 通过 `auth_request` 调用。默认 shadow 策略，支持 `packs` 片段、`existingSecret` 或直接给挑战密钥（绝不会在每次 upgrade 时随机换密钥）、ConfigMap 范围表配合 `-verifiers-poll` 热刷新、非 root 只读安全上下文以及可选 `NetworkPolicy`。在 GitHub Actions 手动触发 `Charts` workflow 并勾上 `publish=true` 时，会以 OCI 格式发布到 `oci://ghcr.io/tianjinhan/charts/blink-gate`（安装方式见 [Chart README](charts/blink-gate/README.md)）。CI 里跑 `helm lint`、Go 渲染断言和 `kubeconform -strict` 资源校验。
 
@@ -398,6 +399,8 @@ rules:
 - **密钥必须配，换钥匙也不把在线读者踢下线。** 只要加了 `-challenge`，就必须通过 `-challenge-key-file`、`-challenge-key` 或环境变量 `BLINK_CHALLENGE_KEY` 提供至少 32 字节的密钥，缺了直接拒绝启动，绝不退回内置共享 token。密钥文件一行一把（裸值或 `kid=value`，支持 base64 或 hex，`#` 开头是注释）。**第一把**负责签新票，**文件里所有钥匙**都用来验旧票。轮换时把新钥匙加到第一行，重启 `blink` 服务（钥匙只在进程启动时读；`SIGHUP` 重读 `policy.yaml`、`-packs-dir` 片段、`-verifiers` 范围表、`-geoip-asn` 数据库和验证页品牌包），等超过一个 cookie 生命周期后再删掉旧行，访客全程无感。多用户机器上优先用 `-challenge-key-file`，避免密钥出现在 `ps` 命令行里。
 - **一张卡片三种状态。** 插画、强调色和状态文案跟着进度走：先是全身水豚认真算题（旁边一行实时速率 `19 bits · 412 kH/s`），通过后换成同角色的开心版加一颗对勾，失败时是有点无奈的那张——同时出现「再试一次」按钮，自动重试改成三次上限加指数退避，不再无限重刷撞自己的验证限流。插画改由 `/challenge/art/<状态>.webp?v=<内容哈希>` 提供，不再塞进 HTML，页面更小、回访不用重下。`-challenge-theme capybara`（默认暖奶油色）或 `-challenge-theme clean`（不出插画、跟随系统深浅色）。
 - **品牌包（`-challenge-brand-dir`）。** 指向一个目录，里面放 `brand.yaml`（主题、站名、页脚、`https:`/`mailto:` 联系链接、分语言文案）、`override.css`（叠在主题后面）以及 `working.webp` / `done.webp` / `fail.webp` 里的任意几张（也收 PNG）。`lang:` 把整页语言固定在包里，`footer_text` + `footer_by` + `footer_by_url` 组成页脚两行（署名默认纯文字，给了 https 链接才可点），全部都可选，全部都校验：magic bytes、单边 16–1024 像素、单图 512 KiB、解析后跑出目录的符号链接拒收、CSS 里出现 `</style>` 拒收。`SIGHUP` 整包原子替换，新包不合格就保留旧包继续服务。`blink brand init <目录>` 直接生成一个能用的包，`blink brand preview <目录>` 在本机回环上把三种状态和一次真实计算摆出来给你点。完整说明见 [`docs/challenge-brand.md`](docs/challenge-brand.md)，现成示例见 [`examples/brand/wink-sakura/`](examples/brand/wink-sakura/)。
+- **按规则/按分数段分配难度（`challenge:` 与 `thresholds.tiers`）。** `action: challenge` 规则可以写 `challenge: {method: pow|quiz|metarefresh, bits: 4..30}`，`thresholds.tiers` 可以把不同整数分数区间映射到不同验证方式或难度。`/check` 用 HMAC 签名、绑定访客 IP 网段的 `X-Blink-Challenge-Hint`（60 秒有效）把这个规格交给 `/challenge`——在 nginx `location /` 里加 `auth_request_set $blink_hint $upstream_http_x_blink_challenge_hint;` 并把 401 改为 `error_page 401 = /challenge?next=$uri&hint=$blink_hint;`（仓库内置挑战示例已带好）。票据与刷新票据都按 hint 的 bits 签名，伪造 hint 只会回落到全局默认难度并忽略 `?method=`，`thresholds.deny` 永远优先于 `tiers`。详见 [`docs/tiered-challenge-and-proxy.md`](docs/tiered-challenge-and-proxy.md) 与 [`docs/policy-schema.md`](docs/policy-schema.md)。
+- **浏览器禁用了 Cookie？直接明确提示，绝不空转。** 跑 PoW 前页面会先写入再删掉一个测试 Cookie。发现 Cookie 存不下来时，卡片直接切到 `fail`，给出专门的说明文案（品牌包里可用 `cookie_blocked` 键自定义）和刷新按钮，**不算题也不请求 `/challenge/verify`**，不会把访客困在无限重复验证里。
 - **语言。** 浏览器要中文就给中文，否则英文，并且按 `Accept-Language` 的 q 值排序（`en;q=0.9, zh-CN;q=0.8` 拿到英文，`zh;q=0` 表示明确不要中文）。`-challenge-lang zh-CN|en|auto` 可以整站强制一种语言，品牌包还能逐条改写两种语言里的任意一句话。`-challenge-site-name` 自定义页面顶部站名。
 - **页面安全和跳转安全。** 每次响应带独立 nonce 的严格 CSP（`default-src 'none'`，`script-src` / `style-src` 只放行当次 nonce，没有 `unsafe-inline`，外加 `connect-src 'self'`、`form-action 'self'`、`img-src 'self' data:`），以及 `Cache-Control: no-store`、`X-Robots-Tag: noindex, nofollow`。跳回的 `next` 只接受 `/` 开头且不以 `//`、`/\` 开头的相对路径（`/challenge` 自身和站外链接一律改写为 `/`），不会被人拿去做开放重定向钓鱼。发票和验票接口各自有按 IP 的令牌桶限速，触发后返回 `429` 并带 `Retry-After`。
 - **已经过了验证的人不再重复算题。** 带着有效 `blink_pass` 再访问 `/challenge`，会直接 302 回 `next`（想手动重测可以带 `?force=1`）。
@@ -405,6 +408,25 @@ rules:
 - **meta refresh 自动跳转验证（不用 JS、也不用算题）。** 加 `-challenge-default-method metarefresh` 让 `/challenge` 默认 302 到这个页面，或者让访客自己访问 `/challenge?method=metarefresh&next=/...`。页面没有任何脚本：浏览器按 `<meta http-equiv="refresh">` 在 `-challenge-meta-min-dwell` 秒（默认 `4` 秒）后跳回 `/challenge/metarefresh?ticket=...`，由服务端核对票据签发时间满间隔后才发 pass cookie（有效期 `-challenge-meta-ttl`，默认 `1h`）。脚本瞬间抓页面再立刻请求跳转链接拿不到 cookie，只会拿到重新倒计时的新页面。它适合低成本挡掉不带浏览器的脚本，但不等同于 PoW 工作量证明，建议配合 `limits` 并把硬 `deny` 放在 `challenge-pass` 上面。
 - **可选 CSS 探针（`-css-probe`）。** 开启后验证页会引用 `/challenge/css-probe.css`（此时 CSP 的 `style-src` 在 nonce 之外额外放行 `'self'`；关闭时 `style-src` 仍严格只用 nonce，CSS 接口返回 404）。该接口以 `Cache-Control: no-store` 返回一小段 CSS 并种下独立的 HttpOnly cookie `blink_css`（`-css-cookie-name` 可改名），每次取 CSS 都会刷新有效期。`match.css_load` 读取这个信号；`blink_css` 不能当 pass cookie 用，真 pass cookie 也不能冒充 `blink_css`。它只是弱信号（脚本也能顺手拉 CSS），建议和别的条件一起用，别单独当唯一防线。
 - **观测和排障。** `blink report` 末尾多出一张 `challenge` 表（按 `pow` / `quiz` / `metarefresh` 分列的签发票数、通过数、失败数和通过率，以及 `/check` 里有效 cookie 放行次数），这些阶段事件不会混进上面按规则和 UA 统计的总数里。某个用户反馈「一直让我验证」时，跑一句 `blink report -explain 203.0.113.5 /var/log/blink/decisions.jsonl`，就能看到这一个 IP 按时间排列的每次判定和验证事件（签票、失败原因、拿到 `pow` 还是 `quiz` 的 cookie、之后访问是否放行），末尾汇总它通过了几次、失败几次；`-explain-limit` 控制最多打印多少行（默认 300，保留最新的）。Prometheus `/metrics` 同步提供 `blink_challenge_events_total{stage="issued|verified|failed"}` 和 `blink_challenge_cookie_passes_total{method="pow|quiz|metarefresh"}`。
+
+## 一键反代模式（不用 nginx，`-proxy-upstream`）
+
+如果你的应用前面还没有 nginx——或者只想一条命令把 blink-gate 架在本地服务前面试试——blink-gate 自己就能当反代：
+
+```bash
+# 每个请求都过 policy.yaml：401 在原网址直接渲染挑战卡片，放行的请求
+# （连 Cookie、上游 Set-Cookie 和 WebSocket）原样转发到 http://127.0.0.1:8080：
+blink serve -proxy-upstream http://127.0.0.1:8080 -listen 0.0.0.0:9100 \
+  -policy policy.yaml -challenge-key-file /etc/blink/challenge.key
+
+# 不传密钥时，反代模式会临时生成一个随机内存密钥并在日志里提示（重启后旧 Cookie 失效）。
+```
+
+- **`-proxy-upstream`** 只接受指向纯 `host[:port]` 的 `http://` 或 `https://`（禁止 URL 带账号密码、路径前缀或 query），且启动后固定，访客伪造 `Host` 头不能把它变成开放代理或 SSRF 工具。入站的 `X-Original-*` / `X-Forwarded-Uri` 会先剥掉；`X-Real-IP`、`X-Forwarded-Proto` 由 blink-gate 按连接与 `-trusted-proxies` 重新设置。监听端口上的 `/challenge`、`/healthz`、`/metrics` 与 `/check` 归 blink-gate 自己使用。
+- **`-deny-status`（`200` 或 `403`，默认 `403`）：** 给 `deny` 判定返回一小段纯文本（绝不返回上游内容）。有些爱重试的爬虫对 `200` 比 `403` 更快死心。**`/check` 在任何情况下都仍然只返回 `200`/`401`/`403`**——`-deny-status` 绝不会改变 nginx `auth_request` 拿到的状态码（`auth_request` 看到 200 会当成放行！）。
+- **`-preserve-referrer`：** 挑战页默认带 `Referrer-Policy: no-referrer`，通关跳回正文后分析后台就收不到访客原本是从哪个搜索引擎或社区点进来的了。开启后，外部来源的域名与路径（剥掉 query 和 fragment，只存 10 分钟）会先放在签名 HttpOnly Cookie 里，在通关后第一次正文文档跳转时回放给上游并清除；同时到达的 `/favicon.ico` 请求不会抢走它。默认关闭。
+
+完全不需要 nginx 配置的一键 Compose 示例见 [`examples/proxy/`](examples/proxy/)（`docker compose up -d` 后打开 `http://localhost:18080`）。完整文档：[`docs/tiered-challenge-and-proxy.md`](docs/tiered-challenge-and-proxy.md)。
 
 ## 不起服务也能判一次
 
@@ -563,7 +585,8 @@ rules:
 - `v0.5` — 可叠加规则片段（`-packs-dir`）、拿历史日志预演策略的 `blink replay`、`blink check -validate` 纯校验模式、Docker Compose / K8s sidecar / HAProxy Lua 三套部署示例与 `examples/rule-packs/` 片段、延迟指标改为固定桶直方图
 - `v0.6` — 官方多架构 GHCR 镜像（cosign 签名 + SBOM）与 Helm Chart（`oci://ghcr.io/tianjinhan/charts/blink-gate`）；`match.asn` 配合 `-geoip-asn`；`blink verifiers -update` 原子刷新范围表；`match.method` / `headers` / `query` / `css_load`；`import:` 内置规则包（`blink builtins`）与本地安全引用；`thresholds`/`weight` 打分与有界 `limits` 漏桶限流；免 JS 自动跳转的 `metarefresh` 挑战与可选 `-css-probe`；OpenResty Lua 连接器（`integrations/openresty/blink_gate.lua`）；Playwright 真浏览器 E2E（含禁 JS 跳转与方法条件用例）
 - `v0.7` — WebAssembly 插件（ABI v1，wazero）：顶层 `plugins:` 声明与规则 `plugin:` 匹配，支持按插件 `config`、`timeout_ms` 和 `on_error`，附 C / Rust / TinyGo SDK 与示例（`sdks/`、`examples/plugins/`），CI 从源码重编验证；Grafana 面板（`integrations/grafana/blink-gate-overview.json`）与 Prometheus 告警规则（`integrations/prometheus/blink-gate-alerts.yml`）
-- `v0.8` — 验证页改成三态卡片（计算中 / 通过 / 失败，配实时速率、重试按钮与有上限的退避重试）；`-challenge-brand-dir` 外部品牌包（`brand.yaml` + `override.css` + 三张插画），`SIGHUP` 原子热替换，资源 URL 带内容哈希；`blink brand init` / `blink brand preview`；`-challenge-lang` 与 `Accept-Language` q 值协商；`examples/brand/wink-sakura` 是第一套主题包（当前最新 tag）
+- `v0.8` — 验证页改成三态卡片（计算中 / 通过 / 失败，配实时速率、重试按钮与有上限的退避重试）；`-challenge-brand-dir` 外部品牌包（`brand.yaml` + `override.css` + 三张插画），`SIGHUP` 原子热替换，资源 URL 带内容哈希；`blink brand init` / `blink brand preview`；`-challenge-lang` 与 `Accept-Language` q 值协商；`examples/brand/wink-sakura` 是第一套主题包
+- `v0.9` —— 分级挑战（规则级 `challenge:` 与整数 `thresholds.tiers` 分数区间，配 HMAC 签名 `X-Blink-Challenge-Hint` 防篡改降级）；一键反代模式 `-proxy-upstream`（固定上游防 SSRF、透传 Cookie 与 WebSocket、`-deny-status 200|403` 仅作用于 deny、可选 `-preserve-referrer` 保留来源归因）；跑 PoW 前的 Cookie 禁用预检；`examples/proxy/` 无 nginx 示例与双 Compose 栈真浏览器 E2E
 
 ## 开发
 

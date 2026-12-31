@@ -12,6 +12,7 @@ enforce_ratio: 1            # share of addresses the verdict is applied to
 rules:
   - name: <unique rule name, required>
     action: allow | challenge | deny  # OR use weight: <int> with top-level thresholds (§2.4)
+    challenge: {method: pow, bits: 22}  # optional, only with action: challenge (§3)
     note: <optional, copied into the log>
     match:
       ua:       [<regex>, ...]
@@ -33,6 +34,14 @@ plugins:                     # optional WebAssembly plugins (§2.6)
 
   # Instead of an inline rule, pull in a built-in or local fragment (§2.3):
   - import: builtin:keep-internet-working
+
+# Optional score bands on top of thresholds (§2.4):
+# thresholds:
+#   challenge: 20
+#   deny: 80
+#   tiers:
+#     - {min_score: 20, max_score: 49, action: challenge, method: pow, bits: 14}
+#     - {min_score: 50, action: challenge, method: quiz}
 ```
 
 ## 2. Top-level fields
@@ -86,7 +95,7 @@ rules:
   - import: packs/local-training-deny.yaml   # relative to the base policy file
 ```
 
-An entry with `import:` must set **nothing else** (`name`, `action`, `weight`, `note` and `match` must all be omitted). Fragments on disk may contain only `version` (optional, must be `1` if present) and `rules:` — a fragment that tries to set `default`, `mode`, `enforce_ratio`, `thresholds` or `limits` is rejected, so an imported file can never flip your site out of `shadow` mode.
+An entry with `import:` must set **nothing else** (`name`, `action`, `weight`, `challenge`, `plugin`, `note` and `match` must all be omitted). Fragments on disk may contain only `version` (optional, must be `1` if present) and `rules:` — a fragment that tries to set `default`, `mode`, `enforce_ratio`, `thresholds` or `limits` is rejected, so an imported file can never flip your site out of `shadow` mode.
 
 Two kinds of import source exist:
 
@@ -114,8 +123,9 @@ Without `thresholds`, blink-gate uses pure **first-match** evaluation. When top-
 
 1. **Hard `action` rules run first**, in list order. The first matching rule with an explicit `action:` wins immediately — its verdict is final and unweighted.
 2. If no `action` rule matched, blink-gate sums the `weight:` of **every** matching `weight` rule (weights are integers, positive or negative), then compares the total:
-   - `thresholds.deny > 0` and `score >= deny` → `deny` with rule name `score-deny`
-   - otherwise `thresholds.challenge > 0` and `score >= challenge` → `challenge` with rule name `score-challenge`
+   - `thresholds.deny > 0` and `score >= deny` → `deny` with rule name `score-deny` (the hard deny ceiling always wins — a tier can never downgrade it into a solvable challenge);
+   - otherwise, if the score falls inside a `tiers` interval → that tier's verdict with rule name `score-tier` (and tier `method`/`bits` on challenges);
+   - otherwise `thresholds.challenge > 0` and `score >= challenge` → `challenge` with rule name `score-challenge` (using server default method/bits);
    - otherwise the policy's `default` action with rule name `score-default`
 
 ```yaml
@@ -141,6 +151,28 @@ rules:
 ```
 
 Thresholds must be non-negative integers with at least one `> 0`; when both are `> 0`, `deny` must be greater than `challenge`. A rule must set either `action` **or** `weight`, never both; `weight` without `thresholds` is a validation error, and when `thresholds` is set every non-import rule must carry one of the two. Scored responses include the `X-Blink-Score` header on `/check` and a `score` field in the decision log (and the score breakdown in `note`).
+
+#### `tiers` — integer score bands inside `thresholds`
+
+`thresholds.tiers` is an optional list of intervals `{min_score, max_score, action, method, bits}` — plain integers, never CEL or expressions:
+
+- `min_score` and `max_score` are **inclusive** bounds (`min_score <= score <= max_score`); either side may be omitted to leave that end open (`min_score: 50` with no `max_score` means `score >= 50`). Each tier must set at least one bound. Bounds must be within `-1000000..1000000`, and `min_score <= max_score`.
+- Intervals must **not overlap**. Scores outside every tier fall through to the ordinary `thresholds.challenge` / `thresholds.deny` checks above, so `tiers` refines selected score bands rather than requiring you to cover the whole integer line.
+- `action` defaults to `challenge` and may be `allow`, `challenge` or `deny`. `method` (`pow`, `quiz` or `metarefresh`, default `pow` for challenges with no default override) and `bits` (`4..30` for `pow`, or omitted to use server default / mobile bits) follow the same rules as rule-level `challenge:` below and are only allowed when the tier's action is `challenge`.
+
+Example: scores `10..24` get a light 14-bit puzzle, `25..39` get an arithmetic quiz, `40..59` get a 22-bit puzzle, and `score >= 60` is still denied hard by `thresholds.deny`.
+
+```yaml
+thresholds:
+  challenge: 20
+  deny: 60
+  tiers:
+    - {min_score: 10, max_score: 24, action: challenge, method: pow, bits: 14}
+    - {min_score: 25, max_score: 39, action: challenge, method: quiz}
+    - {min_score: 40, max_score: 59, action: challenge, method: pow, bits: 22}
+```
+
+Full flow and proxy/nginx behaviour: [`docs/tiered-challenge-and-proxy.md`](tiered-challenge-and-proxy.md).
 
 ### 2.5 `limits` — bounded per-client leaky bucket
 
@@ -192,10 +224,28 @@ Full ABI specification, input encoding, SDKs and examples: [wasm-plugins.md](was
 | `note` | no | One line, copied into the log |
 | `match` | yes unless `plugin` is set | At least one condition when `plugin` is not set; an empty rule with no plugin is rejected, since it would swallow all traffic |
 | `weight` | no | Integer score delta (positive or negative); requires top-level `thresholds` (§2.4) |
+| `challenge` | no | Mapping `{method: pow\|quiz\|metarefresh, bits: 4..30}` customising how this challenge is run; only valid with `action: challenge` |
 | `import` | no | `builtin:<name>` or a relative fragment path; must be the only key on the entry (§2.3) |
 | `plugin` | no | Name of a plugin declared under top-level `plugins:`. Runs after non-plugin `match` conditions pass; without `match:` it runs on every request reaching the rule |
 
 ### Matching semantics
+
+### `challenge:` on a rule — per-rule method and difficulty
+
+Only allowed when `action: challenge` (rejected on `allow`, `deny` and `weight` rules — use `tiers` for weights):
+
+```yaml
+- name: aggressive-scrapers
+  match: { ua: ["python-requests", "Scrapy"] }
+  action: challenge
+  challenge:
+    method: pow       # pow (default) | quiz | metarefresh
+    bits: 22          # optional 4..30 leading-zero bits for pow; omit for server/mobile default
+```
+
+- `method` defaults to the server default method when omitted (in hints, an empty method resolves to `-challenge-default-method`). `quiz` renders the arithmetic/word quiz form straight away with the PoW card hidden; `metarefresh` sends the visitor to the no-JS meta-refresh flow.
+- `bits` is only valid with `method: pow`; omit it for quiz/metarefresh. Unknown keys inside `challenge:` are refused (`KnownFields`).
+- The difficulty hint travels from `/check` to `/challenge` in an **HMAC-signed, IP-prefix-bound `X-Blink-Challenge-Hint` token** (60s TTL), not as plain URL numbers. In nginx `auth_request` setups forward it with `auth_request_set $blink_hint $upstream_http_x_blink_challenge_hint;` and `error_page 401 = /challenge?next=$uri&hint=$blink_hint;` (already wired in the built-in challenge nginx examples). Editing `bits` in the URL invalidates the signature, and `/challenge` then serves the **global default difficulty** (and ignores `?method=`) instead of your custom setting. With `-proxy-upstream` blink-gate does this hand-off internally. See [`docs/tiered-challenge-and-proxy.md`](tiered-challenge-and-proxy.md).
 
 - **Between rules:** by default top-down, **first match wins**. Order is priority; an `allow` above a `deny` wins. With `thresholds:` configured, explicit `action` rules still win first-match in pass 1, and `weight` rules accumulate in pass 2 (§2.4).
 - **Within a rule:** different fields are **AND**.
@@ -360,6 +410,7 @@ X-Blink-Rule:    name of the rule that matched, or "default"
 X-Blink-Mode:    shadow | enforce
 X-Blink-Policy:  first 12 hex characters of the policy file's SHA-256
 X-Blink-Score:   numeric score — present only when thresholds scoring produced the verdict
+X-Blink-Challenge-Hint: signed difficulty/method hint — present only on enforced 401 responses from rules or tiers with a `challenge:` spec
 ```
 
 ## 6. Validation
@@ -371,7 +422,7 @@ These stop the service at startup:
 3. a rule has no `name`, or two rules share one;
 4. a rule has no `match` condition;
 5. a regex or an address does not parse, an `asn` number is outside `1..4294967295`, `method` is not a valid HTTP token, or a header/query key or list is invalid;
-   - also rejected: `action` together with `weight`, `weight` without `thresholds`, invalid `thresholds` (`deny <= challenge` when both > 0, negative values, or both zero), a rule without `action` when `thresholds` is set, an entry with `import` that has other keys or a non-existent/conflicting import, `limits` with `rate_per_min < 1`, `burst < 1`, an unknown `key`/`action`, `max_entries < 256` or `ttl < 1s`;
+   - also rejected: `action` together with `weight`, `weight` without `thresholds`, invalid `thresholds` (`deny <= challenge` when both > 0, negative values, or both zero), a rule without `action` when `thresholds` is set, a `challenge` block on a non-`challenge` rule or with invalid `method`/`bits`, overlapping or invalid `thresholds.tiers` intervals, an entry with `import` that has other keys or a non-existent/conflicting import, `limits` with `rate_per_min < 1`, `burst < 1`, an unknown `key`/`action`, `max_entries < 256` or `ttl < 1s`;
 6. **an unknown field appears** (for example `defualt` instead of `default`).
 
 Item 6 is on purpose: a failed start is better than a typo that quietly disables a rule.

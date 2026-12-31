@@ -68,18 +68,20 @@ type File struct {
 }
 
 type Thresholds struct {
-	Challenge int `yaml:"challenge"`
-	Deny      int `yaml:"deny"`
+	Challenge int    `yaml:"challenge"`
+	Deny      int    `yaml:"deny"`
+	Tiers     []Tier `yaml:"tiers,omitempty"`
 }
 
 type Rule struct {
-	Name   string `yaml:"name"`
-	Action Action `yaml:"action"`
-	Weight *int   `yaml:"weight,omitempty"`
-	Import string `yaml:"import,omitempty"`
-	Plugin string `yaml:"plugin,omitempty"`
-	Note   string `yaml:"note,omitempty"`
-	Match  Match  `yaml:"match,omitempty"`
+	Name      string         `yaml:"name"`
+	Action    Action         `yaml:"action"`
+	Weight    *int           `yaml:"weight,omitempty"`
+	Challenge *ChallengeSpec `yaml:"challenge,omitempty"`
+	Import    string         `yaml:"import,omitempty"`
+	Plugin    string         `yaml:"plugin,omitempty"`
+	Note      string         `yaml:"note,omitempty"`
+	Match     Match          `yaml:"match,omitempty"`
 }
 
 type Match struct {
@@ -113,22 +115,23 @@ type queryCond struct {
 }
 
 type compiledRule struct {
-	name     string
-	action   Action
-	weight   int
-	isWeight bool
-	note     string
-	uas      []*regexp.Regexp
-	paths    []*regexp.Regexp
-	hosts    []*regexp.Regexp
-	methods  []string
-	headers  []headerCond
-	queries  []queryCond
-	cssLoad  *bool
-	ips      []netip.Prefix
-	asns     []int
-	verified []string
-	plugin   string
+	name      string
+	action    Action
+	weight    int
+	isWeight  bool
+	note      string
+	uas       []*regexp.Regexp
+	paths     []*regexp.Regexp
+	hosts     []*regexp.Regexp
+	methods   []string
+	headers   []headerCond
+	queries   []queryCond
+	cssLoad   *bool
+	ips       []netip.Prefix
+	asns      []int
+	verified  []string
+	plugin    string
+	challenge *ChallengeSpec
 }
 
 type ASNLookup interface {
@@ -141,6 +144,7 @@ type Policy struct {
 	asn          ASNLookup
 	limiter      *rateLimiter
 	thresholds   *Thresholds
+	tiers        []compiledTier
 	scoring      bool
 	hasHeaderMap bool
 	hasLimits    bool
@@ -476,6 +480,11 @@ func compileFile(f File, hashBytes []byte, verifiers *verify.Set, rootDir string
 		}
 		p.thresholds = &t
 		p.scoring = true
+		tiers, err := compileTiers(f.Thresholds.Tiers)
+		if err != nil {
+			return nil, err
+		}
+		p.tiers = tiers
 	}
 
 	if f.Limits != nil {
@@ -516,6 +525,20 @@ func compileFile(f File, hashBytes []byte, verifiers *verify.Set, rootDir string
 			return nil, fmt.Errorf("rule %q has an invalid action: %q (want allow/challenge/deny)", r.Name, r.Action)
 		default:
 			cr.action = r.Action
+		}
+
+		if r.Challenge != nil {
+			if r.Weight != nil {
+				return nil, fmt.Errorf("rule %q sets challenge: on a weight rule; configure method/bits on thresholds.tiers instead", r.Name)
+			}
+			if r.Action != ActionChallenge {
+				return nil, fmt.Errorf("rule %q sets challenge: but its action is %q (challenge options only apply to action: challenge)", r.Name, r.Action)
+			}
+			if err := validateChallengeSpec(fmt.Sprintf("rule %q", r.Name), r.Challenge); err != nil {
+				return nil, err
+			}
+			spec := *r.Challenge
+			cr.challenge = &spec
 		}
 
 		rp := strings.TrimSpace(r.Plugin)

@@ -34,6 +34,10 @@ func randomBytes(n int) ([]byte, error) {
 }
 
 func (h *Handler) issueTicket(mode string, ip netip.Addr, ua string, now time.Time) (string, error) {
+	return h.issueTicketWithBits(mode, ip, ua, 0, now)
+}
+
+func (h *Handler) issueTicketWithBits(mode string, ip netip.Addr, ua string, bitsOverride int, now time.Time) (string, error) {
 	kid := h.cfg.Keys.SigningID()
 	iat := now.Unix()
 	exp := now.Add(h.cfg.TicketTTL).Unix()
@@ -42,6 +46,9 @@ func (h *Handler) issueTicket(mode string, ip netip.Addr, ua string, now time.Ti
 		bitsN = h.cfg.Bits
 		if h.cfg.MobileBits > 0 && isMobileUA(ua) {
 			bitsN = h.cfg.MobileBits
+		}
+		if bitsOverride > 0 {
+			bitsN = bitsOverride
 		}
 	}
 	seed, err := randomBytes(16)

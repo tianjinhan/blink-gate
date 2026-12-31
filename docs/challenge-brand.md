@@ -74,7 +74,12 @@ Copy keys available under `strings.<lang>`:
 `title`, `heading`, `lead`, `starting`, `verifying`, `retrying`, `manual_hint`,
 `retry`, `passed`, `quiz_toggle`, `quiz_heading`, `quiz_lead`, `quiz_label`,
 `quiz_submit`, `err_wrong`, `err_too_fast`, `err_expired`, `err_bad_token`,
-`err_rate`, `explain_title`, `explain_body`, `contact`.
+`err_rate`, `explain_title`, `explain_body`, `contact`, `cookie_blocked`.
+
+`cookie_blocked` is the message shown by the cookie pre-check when a browser has
+cookies turned off (or drops the test cookie): the page stops in `fail` without
+running proof of work or calling `/challenge/verify`, and its retry button
+reloads the page once cookies are enabled.
 
 `footer_text` is one line, `footer_by` is the smaller line under it: a credit
 that stays plain text unless `footer_by_url` (https only) is set, in which case

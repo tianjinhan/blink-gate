@@ -34,6 +34,14 @@ rules:
       verified: ["challenge"]
     action: allow
 
+  # Rule-level challenge options (v0.9.0): /check signs this into
+  # X-Blink-Challenge-Hint and nginx passes it to /challenge via auth_request_set.
+  - name: tiered-hard-pow
+    match:
+      ua: ["TieredBot"]
+    action: challenge
+    challenge: {method: pow, bits: 12}
+
   - name: scripted-clients
     match:
       ua: ["^curl/", "^python-requests/", "HeadlessChrome", "^wget/"]

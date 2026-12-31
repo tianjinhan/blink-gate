@@ -1,0 +1,59 @@
+# One-command reverse-proxy mode: NO nginx container and NO nginx.conf needed.
+# blink-gate listens on port 18080, challenges suspicious visitors on its own
+# port and forwards allowed requests (plus their cookies) to the `app` service.
+#
+# Pull the published image (default):
+#   docker compose up -d
+# Or test a locally built image:
+#   BLINK_IMAGE=blink-gate:local docker compose up -d --build
+name: blink-gate-proxy-demo
+
+services:
+  app:
+    image: nginx:1.27-alpine
+    volumes:
+      - ../docker/html:/usr/share/nginx/html:ro
+    expose:
+      - "80"
+    restart: unless-stopped
+
+  policy-check:
+    image: ${BLINK_IMAGE:-ghcr.io/tianjinhan/blink-gate:v0.9.0}
+    command: ["check", "-validate", "-policy", "/etc/blink/policy.yaml"]
+    volumes:
+      - ./policy.yaml:/etc/blink/policy.yaml:ro
+    restart: "no"
+
+  blink:
+    image: ${BLINK_IMAGE:-ghcr.io/tianjinhan/blink-gate:v0.9.0}
+    depends_on:
+      app:
+        condition: service_started
+      policy-check:
+        condition: service_completed_successfully
+    command:
+      - serve
+      - -listen=0.0.0.0:9100
+      - -proxy-upstream=http://app:80
+      - -policy=/etc/blink/policy.yaml
+      - -deny-status=403          # try 200 if aggressive scrapers hammer 403s
+      - -preserve-referrer
+      - -challenge-key-file=/run/secrets/challenge-key
+      - -log=-
+    ports:
+      - "18080:9100"
+    secrets:
+      - challenge-key
+    volumes:
+      - ./policy.yaml:/etc/blink/policy.yaml:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+secrets:
+  challenge-key:
+    file: ./secrets/challenge-key

@@ -65,6 +65,12 @@ var builtinArt = map[string][]byte{
 type Config struct {
 	// Keys signs tickets and cookies; required.
 	Keys *Keyring
+	// HintTTL bounds how long a signed X-Blink-Challenge-Hint token from
+	// /check is accepted on /challenge (default 60s).
+	HintTTL time.Duration
+	// PreserveReferrer stores an external http(s) Referer in a short-lived
+	// signed cookie so it can be replayed once onto the upstream request.
+	PreserveReferrer bool
 	// Bits is the PoW difficulty for desktop clients (default 19).
 	Bits int
 	// MobileBits overrides Bits for phone user-agents when > 0 (default 16).
@@ -145,6 +151,7 @@ type stringsUI struct {
 	ErrWrong, ErrTooFast, ErrExpired, ErrBadToken, ErrRate string
 	verifying, retrying, manualHint                        string
 	Retry, Passed, ExplainTitle, ExplainBody, Contact      string
+	CookieBlocked                                          string
 }
 
 func uiStrings(lang string) stringsUI {
@@ -165,9 +172,10 @@ func uiStrings(lang string) stringsUI {
 			verifying:   "验证中……", retrying: "正在重新尝试……",
 			manualHint: "自动验证未完成，可以点击下方按钮用答题方式验证。",
 			Retry:      "再试一次", Passed: "通过，正在返回原页面……",
-			ExplainTitle: "为什么会有这个页面？",
-			ExplainBody:  "本站入口加了一道很轻的检查，用来把批量抓取和自动脚本挡在门外，正常访问通常一两秒就能通过。这个页面不读取你的账号、不加载第三方脚本、不采集设备指纹；通过之后会安静一段时间，不会再打扰你。如果一直卡在这里，可以点上面的按钮改用答题方式验证，或者联系站主。",
-			Contact:      "联系站主",
+			ExplainTitle:  "为什么会有这个页面？",
+			ExplainBody:   "本站入口加了一道很轻的检查，用来把批量抓取和自动脚本挡在门外，正常访问通常一两秒就能通过。这个页面不读取你的账号、不加载第三方脚本、不采集设备指纹；通过之后会安静一段时间，不会再打扰你。如果一直卡在这里，可以点上面的按钮改用答题方式验证，或者联系站主。",
+			Contact:       "联系站主",
+			CookieBlocked: "你的浏览器禁用了 Cookie。开启 Cookie 后点击「再试一次」，才能记住这次验证。",
 		}
 	}
 	return stringsUI{
@@ -186,9 +194,10 @@ func uiStrings(lang string) stringsUI {
 		verifying:   "Checking…", retrying: "Trying again…",
 		manualHint: "Automatic check did not finish. Use the button below to answer a question instead.",
 		Retry:      "Try again", Passed: "Passed — taking you back…",
-		ExplainTitle: "Why am I seeing this?",
-		ExplainBody:  "This site runs a small check at the door to keep bulk scrapers and scripted traffic out; an ordinary visit clears it in a second or two. The page reads nothing about you, loads no third-party scripts and does not fingerprint the device, and once you pass it stays quiet for a while. If it keeps spinning, use the button above to answer a question instead, or contact the site owner.",
-		Contact:      "Contact the site owner",
+		ExplainTitle:  "Why am I seeing this?",
+		ExplainBody:   "This site runs a small check at the door to keep bulk scrapers and scripted traffic out; an ordinary visit clears it in a second or two. The page reads nothing about you, loads no third-party scripts and does not fingerprint the device, and once you pass it stays quiet for a while. If it keeps spinning, use the button above to answer a question instead, or contact the site owner.",
+		Contact:       "Contact the site owner",
+		CookieBlocked: "Cookies are turned off in your browser. Turn them on and choose \"Try again\" so we can remember this check.",
 	}
 }
 
@@ -398,6 +407,7 @@ type pageData struct {
 	Error        string
 	ForceQuiz    bool
 	VerifyPath   string
+	Hint         string
 	Preview      bool
 	FooterText   string
 	ContactURL   string
@@ -562,11 +572,8 @@ func (h *Handler) servePage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	methodParam := r.URL.Query().Get("method")
-	if methodParam == "" {
-		methodParam = h.cfg.DefaultMethod
-	}
-	if methodParam == "metarefresh" {
+	mode := h.resolvePageMode(r, ip)
+	if mode.method == "metarefresh" {
 		w.Header().Set("Cache-Control", "no-store")
 		http.Redirect(w, r, "/challenge/metarefresh?"+url.Values{"next": {sanitizeNext(r.URL.Query().Get("next"))}}.Encode(), http.StatusFound)
 		return
@@ -581,7 +588,7 @@ func (h *Handler) servePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Query().Get("format") == "json" {
-		tok, err := h.issueTicket("pow", ip, r.UserAgent(), time.Now())
+		tok, err := h.issueTicketWithBits("pow", ip, r.UserAgent(), mode.bits, time.Now())
 		if err != nil {
 			http.Error(w, "could not issue ticket", http.StatusInternalServerError)
 			return
@@ -591,11 +598,49 @@ func (h *Handler) servePage(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Robots-Tag", "noindex")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ticket": tok, "bits": h.bitsFor(r.UserAgent()), "ticket_ttl": int(h.cfg.TicketTTL.Seconds()),
+			"ticket": tok, "bits": mode.bits, "ticket_ttl": int(h.cfg.TicketTTL.Seconds()),
 		})
 		return
 	}
-	h.renderPage(w, r, http.StatusOK, nil)
+	h.maybeStoreReferrer(w, r, time.Now())
+	h.renderPageMode(w, r, http.StatusOK, nil, mode)
+}
+
+type pageMode struct {
+	method    string
+	bits      int
+	hintRaw   string
+	validHint bool
+}
+
+// resolvePageMode decides the effective method and PoW difficulty for a
+// challenge page or ticket refresh. A non-empty `hint` is authoritative ONLY
+// when its HMAC signature, expiry and IP-prefix binding check out. When a
+// non-empty hint fails verification we deliberately fall back to global
+// defaults and ignore `?method=` too, so tampering with a harder challenge can
+// never steer the visitor onto an easier metarefresh path. An empty `hint=`
+// (what nginx emits when /check set no hint) counts as "no hint".
+func (h *Handler) resolvePageMode(r *http.Request, ip netip.Addr) pageMode {
+	m := pageMode{method: h.cfg.DefaultMethod, bits: h.bitsFor(r.UserAgent())}
+	m.hintRaw = r.URL.Query().Get("hint")
+	if m.hintRaw == "" && r.Method == http.MethodPost {
+		m.hintRaw = r.FormValue("hint")
+	}
+	if m.hintRaw != "" {
+		if hm, hb, ok := h.ParseHint(m.hintRaw, ip, time.Now()); ok {
+			m.validHint = true
+			m.method = hm
+			if hm == "pow" {
+				m.bits = hb
+			}
+		}
+		return m
+	}
+	switch qm := r.URL.Query().Get("method"); qm {
+	case "pow", "quiz", "metarefresh":
+		m.method = qm
+	}
+	return m
 }
 
 type pageError struct {
@@ -611,10 +656,16 @@ func (h *Handler) bitsFor(ua string) int {
 }
 
 func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, status int, perr *pageError) {
+	ip := h.cfg.ClientIP(r)
+	h.renderPageMode(w, r, status, perr, h.resolvePageMode(r, ip))
+}
+
+func (h *Handler) renderPageMode(w http.ResponseWriter, r *http.Request, status int, perr *pageError, mode pageMode) {
 	now := time.Now()
 	ip := h.cfg.ClientIP(r)
 	ua := r.UserAgent()
-	powTok, err1 := h.issueTicket("pow", ip, ua, now)
+	powBits := mode.bits
+	powTok, err1 := h.issueTicketWithBits("pow", ip, ua, powBits, now)
 	quizTok, err2 := h.issueTicket("quiz", ip, ua, now)
 	nonce, err3 := newNonce()
 	if err1 != nil || err2 != nil || err3 != nil {
@@ -628,7 +679,7 @@ func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, status int,
 	quizTokData, _ := h.parseTicket(quizTok, ip, now)
 	q := quizFor(quizTokData.seed, lang)
 	errText := ""
-	forceQuiz := false
+	forceQuiz := mode.method == "quiz"
 	if perr != nil {
 		switch perr.errKey {
 		case "wrong":
@@ -642,22 +693,32 @@ func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, status int,
 		default:
 			errText = s.ErrBadToken
 		}
-		forceQuiz = perr.forceQuiz
+		forceQuiz = forceQuiz || perr.forceQuiz
 	}
 
-	next := sanitizeNext(r.URL.Query().Get("next"))
-	bits := h.bitsFor(ua)
+	nextRaw := r.URL.Query().Get("next")
+	if nextRaw == "" && r.Method == http.MethodPost {
+		nextRaw = r.FormValue("next")
+	}
+	next := sanitizeNext(nextRaw)
+	hintRaw := mode.hintRaw
+	if len(hintRaw) > 512 {
+		hintRaw = ""
+	}
 	cfgBytes, err := json.Marshal(map[string]any{
-		"verifyURL":  "/challenge/verify",
-		"refreshURL": "/challenge",
-		"ticket":     powTok,
-		"bits":       bits,
-		"next":       next,
-		"maxRetries": 3,
-		"preview":    h.cfg.Preview,
+		"verifyURL":      "/challenge/verify",
+		"refreshURL":     "/challenge",
+		"ticket":         powTok,
+		"bits":           powBits,
+		"next":           next,
+		"hint":           hintRaw,
+		"quizOnly":       forceQuiz,
+		"cookieTestName": h.cfg.CookieName + "_test",
+		"maxRetries":     3,
+		"preview":        h.cfg.Preview,
 		"s": map[string]string{
 			"starting": s.Starting, "verifying": s.verifying, "retrying": s.retrying,
-			"manualHint": s.manualHint, "passed": s.Passed,
+			"manualHint": s.manualHint, "passed": s.Passed, "cookieBlocked": s.CookieBlocked,
 		},
 	})
 	if err != nil {
@@ -683,7 +744,7 @@ func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, status int,
 		PowJS: template.JS(powJS), ConfigJSON: template.JS(cfgBytes),
 		QuizTicket: quizTok, Next: next,
 		QuizQuestion: q.Question, Error: errText, ForceQuiz: forceQuiz,
-		VerifyPath: "/challenge/verify", Preview: h.cfg.Preview,
+		VerifyPath: "/challenge/verify", Hint: hintRaw, Preview: h.cfg.Preview,
 		FooterText: bv.footerText, ContactURL: bv.contactURL, ContactLabel: contactLabel,
 		FooterBy: bv.footerBy, FooterByURL: bv.footerByURL,
 		S: s,

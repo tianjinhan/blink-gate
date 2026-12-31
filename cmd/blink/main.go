@@ -11,6 +11,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -32,6 +34,7 @@ import (
 	"github.com/tianjinhan/blink-gate/internal/checklog"
 	"github.com/tianjinhan/blink-gate/internal/metrics"
 	"github.com/tianjinhan/blink-gate/internal/policy"
+	"github.com/tianjinhan/blink-gate/internal/proxy"
 	"github.com/tianjinhan/blink-gate/internal/rdns"
 	"github.com/tianjinhan/blink-gate/internal/refresh"
 	"github.com/tianjinhan/blink-gate/internal/replay"
@@ -43,7 +46,7 @@ import (
 )
 
 // version is injected at build time: -ldflags "-X main.version=v0.1.0"
-var version = "0.8.0"
+var version = "0.9.0"
 
 // defaultVerifiersMaxAge is how old a range-table snapshot may get before
 // `serve` and `verifiers` suggest running `make verifiers`.
@@ -155,9 +158,22 @@ func cmdServe(args []string) error {
 		chalMetaDwell     = fs.Duration("challenge-meta-min-dwell", 4*time.Second, "minimum wall-clock seconds a metarefresh ticket must exist before it is exchanged for a cookie")
 		cssProbe          = fs.Bool("css-probe", false, "embed a stylesheet probe link on the challenge page and set a signal cookie (default name blink_css) for match.css_load; never counts as passing a challenge")
 		cssCookieName     = fs.String("css-cookie-name", "blink_css", "name of the CSS-probe signal cookie (only used with -css-probe)")
+		proxyUpstream     = fs.String("proxy-upstream", "", "built-in reverse-proxy mode: forward allowed requests to this fixed http(s) upstream and serve challenges on 401 directly (no nginx auth_request needed; implies -challenge)")
+		denyStatus        = fs.Int("deny-status", 403, "status for policy deny verdicts in -proxy-upstream mode: 403 or 200 (some scrapers retry 4xx less after 200). Never changes /check's 200/401/403 codes")
+		preserveReferrer  = fs.Bool("preserve-referrer", false, "in -proxy-upstream mode, keep an external http(s) Referer across the challenge via a signed 10-minute cookie (origin+path, query stripped)")
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	if *proxyUpstream != "" {
+		if _, err := proxy.ParseUpstream(*proxyUpstream); err != nil {
+			return err
+		}
+		*chalEnabled = true
+	}
+	if *denyStatus != http.StatusOK && *denyStatus != http.StatusForbidden {
+		return fmt.Errorf("-deny-status must be 200 or 403, got %d", *denyStatus)
 	}
 
 	trusted, err := parseTrusted(*trustedProxies)
@@ -204,7 +220,9 @@ func cmdServe(args []string) error {
 		log.Printf("trusted proxies: %s; forwarded headers from anyone else are ignored", describePrefixes(trusted))
 	}
 
-	if *anyPath {
+	if *proxyUpstream != "" {
+		log.Printf("path mode: reverse-proxy mode checks every non-challenge path directly on -listen")
+	} else if *anyPath {
 		log.Printf("any-path mode: every path except /healthz and /metrics is checked; a leading /check is stripped before path rules see it")
 	} else {
 		log.Printf("path mode: only /check is answered; point the proxy at /check, or use -any-path when it appends the original path")
@@ -254,29 +272,43 @@ func cmdServe(args []string) error {
 	var chalHandler *challenge.Handler
 	if *chalEnabled {
 		kr, err := loadChallengeKeys(*chalKey, *chalKeyFile)
+		if err != nil && *proxyUpstream != "" {
+			// Proxy mode promises a one-flag experience. Generate an ephemeral
+			// signing key in memory when none was supplied; restarts then simply
+			// ask visitors to solve the tiny puzzle once more.
+			rawKey := make([]byte, 32)
+			if _, rerr := rand.Read(rawKey); rerr != nil {
+				return fmt.Errorf("generating ephemeral challenge key: %w", rerr)
+			}
+			kr, err = challenge.ParseKeys([]byte(hex.EncodeToString(rawKey)))
+			if err == nil {
+				log.Printf("challenge signing key: generated a random in-memory key (pass cookies reset on restart; set -challenge-key-file or BLINK_CHALLENGE_KEY to keep them)")
+			}
+		}
 		if err != nil {
 			return err
 		}
 		chalHandler, err = challenge.New(challenge.Config{
-			Keys:          kr,
-			Bits:          *chalBits,
-			MobileBits:    *chalMobileB,
-			TicketTTL:     *chalTktTTL,
-			CookieTTL:     *chalTTL,
-			QuizCookieTTL: *chalQuizTTL,
-			CookieBind:    *cookieBind,
-			CookieName:    *cookieName,
-			CookieSecure:  *cookieSecure,
-			DefaultMethod: *chalDefaultMethod,
-			MetaCookieTTL: *chalMetaTTL,
-			MetaMinDwell:  *chalMetaDwell,
-			CSSProbe:      *cssProbe,
-			CSSCookieName: *cssCookieName,
-			Theme:         *chalTheme,
-			BrandDir:      *chalBrandDir,
-			Lang:          *chalLang,
-			SiteName:      *chalSite,
-			ClientIP:      func(r *http.Request) netip.Addr { return server.ClientIP(r, trusted) },
+			Keys:             kr,
+			Bits:             *chalBits,
+			MobileBits:       *chalMobileB,
+			TicketTTL:        *chalTktTTL,
+			CookieTTL:        *chalTTL,
+			QuizCookieTTL:    *chalQuizTTL,
+			CookieBind:       *cookieBind,
+			CookieName:       *cookieName,
+			CookieSecure:     *cookieSecure,
+			DefaultMethod:    *chalDefaultMethod,
+			MetaCookieTTL:    *chalMetaTTL,
+			MetaMinDwell:     *chalMetaDwell,
+			CSSProbe:         *cssProbe,
+			CSSCookieName:    *cssCookieName,
+			PreserveReferrer: *preserveReferrer,
+			Theme:            *chalTheme,
+			BrandDir:         *chalBrandDir,
+			Lang:             *chalLang,
+			SiteName:         *chalSite,
+			ClientIP:         func(r *http.Request) netip.Addr { return server.ClientIP(r, trusted) },
 			IsHTTPS: func(r *http.Request) bool {
 				proto := r.Header.Get("X-Forwarded-Proto")
 				return isTrustedAddr(r, trusted) && proto == "https"
@@ -304,17 +336,37 @@ func cmdServe(args []string) error {
 		}
 	}
 
+	srvCfg := server.Config{
+		Policy:         store,
+		Log:            lg,
+		TrustedProxies: trusted,
+		Metrics:        reg,
+		Verbose:        *verbose,
+		AnyPath:        *anyPath,
+		Challenge:      chalHandler,
+	}
+	var rootHandler http.Handler = server.Handler(srvCfg)
+	if *proxyUpstream != "" {
+		pcfg := srvCfg
+		pcfg.AnyPath = false // proxy mode matches real request paths directly
+		ph, perr := proxy.New(proxy.Config{
+			Gate:             pcfg,
+			Upstream:         *proxyUpstream,
+			DenyStatus:       *denyStatus,
+			PreserveReferrer: *preserveReferrer,
+		})
+		if perr != nil {
+			return perr
+		}
+		defer ph.CloseIdleConnections()
+		rootHandler = ph
+		log.Printf("reverse-proxy mode: forwarding allowed traffic to %s (deny_status=%d, preserve_referrer=%t); no nginx auth_request needed",
+			ph.UpstreamAddr(), ph.DenyStatus(), *preserveReferrer)
+	}
+
 	srv := &http.Server{
-		Addr: *listen,
-		Handler: server.Handler(server.Config{
-			Policy:         store,
-			Log:            lg,
-			TrustedProxies: trusted,
-			Metrics:        reg,
-			Verbose:        *verbose,
-			AnyPath:        *anyPath,
-			Challenge:      chalHandler,
-		}),
+		Addr:              *listen,
+		Handler:           rootHandler,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       30 * time.Second,
 		// nginx forwards the visitor's UA and URI as headers, so the limit has

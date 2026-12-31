@@ -2,6 +2,21 @@
 
 Notable changes to blink-gate are recorded here. Entries follow the release tags on GitHub. Tag-triggered releases read their notes from `docs/releases/<tag>.md` when that file exists, and fall back to GitHub-generated notes otherwise.
 
+## [0.9.0] - 2026-12-31
+
+### Added
+- Per-rule and per-score-band challenge specs. A rule with `action: challenge` may set `challenge: {method: pow|quiz|metarefresh, bits: 4..30}` and `thresholds` gains `tiers: [{min_score, max_score, action, method, bits}]` — plain non-overlapping integer intervals (open-ended bounds allowed) that map score bands to different difficulty or a quiz/metarefresh challenge. Hard `thresholds.deny` is evaluated **before** `tiers`, so a high score cannot be downgraded from `deny` into a solvable puzzle; scores outside every tier fall through to the existing `thresholds.challenge` check, and verdicts carry rule name `score-tier`. Omitting both fields leaves canonical policy YAML and the policy hash unchanged.
+- Signed `X-Blink-Challenge-Hint` on `/check` (and `hint` on `/challenge`). Enforced `401` verdicts from a `challenge` spec carry a 60-second HMAC token bound to the visitor's IP prefix and signed by the challenge keyring. Tickets and `?format=json` refreshes are signed with the hint's bit count, so the page and retries run that exact difficulty. Forged or expired hints fall back to global default difficulty **and ignore `?method=`** on that request; an empty `hint=` (nginx's expansion when no hint was set) is treated as no hint. Form retries preserve `hint` and `next`.
+- One-click reverse-proxy mode: `blink serve -proxy-upstream http://127.0.0.1:8080 ...` puts blink-gate directly in front of an app without nginx. It implies `-challenge`, renders the challenge page inline at the original URL on `401`, forwards allowed requests (original `Host`, query, cookies, upstream `Set-Cookie` and WebSocket upgrades) to a fixed validated `http`/`https` upstream (no userinfo, path or query — cannot be used as an open proxy), strips spoofed `X-Original-*` / `X-Forwarded-Uri` headers before evaluation, and honours `-trusted-proxies` for client IPs. Without a supplied challenge key it generates a random in-memory key and logs a notice.
+- `-deny-status` (`200` or `403`, default `403`) for reverse-proxy mode: answers policy `deny` verdicts with `200` and a tiny plain-text body instead of any upstream content. `/check` under nginx `auth_request` always keeps returning `200`/`401`/`403` — `-deny-status` never touches `/check`, because `auth_request` treats `200` as pass. Anything other than `200`/`403` is refused at startup.
+- `-preserve-referrer` (optional, proxy mode, off by default): stores an external visitor's origin and path (no query or fragment, max 256 bytes, 10-minute TTL) in a signed HttpOnly `<cookie>_ref` cookie when rendering the challenge page, then replays it as `Referer` to the upstream on the first top-level document navigation with no `Referer` and clears it — ignoring racing `/favicon.ico` and subresource requests (`Sec-Fetch-Dest` aware).
+- Cookie-disabled pre-check on the challenge page: before running PoW, a tiny `<cookie-name>_test` cookie is written and removed. When a browser blocks cookies, the card switches straight to `fail` with a dedicated `cookie_blocked` message (brand-pack string key supported in every language), offers a page-reload retry once cookies are enabled, and **never runs the solver or calls `/challenge/verify`** (covered by Playwright specs with cookies blocked in Chromium; additionally verified locally against a real Chrome profile with cookies disabled in preferences).
+- Runnable no-nginx deployment example `examples/proxy/` (GHCR image Compose stack on `:18080` plus a Docker-free `run-local.sh`), reference doc `docs/tiered-challenge-and-proxy.md`, and Playwright real-browser specs for both nginx `auth_request` hint forwarding and reverse-proxy tiering (`e2e/tiered-nginx.spec.js`, `e2e/proxy-tier.spec.js`) run in CI against both Compose stacks.
+
+### Changed
+- `method: quiz` challenges render the quiz card immediately with the PoW card hidden and do not start background PoW until the visitor explicitly switches tabs; wrong-answer re-renders keep the active `hint` and `next`.
+- Helm chart `0.5.0` (`appVersion: "v0.9.0"`).
+
 ## [0.8.0] - 2026-12-31
 
 ### Added

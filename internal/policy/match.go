@@ -32,6 +32,10 @@ type Verdict struct {
 	Note   string
 	Score  int
 	Scored bool
+	// Challenge optionally customises the challenge page (method and PoW
+	// difficulty) for this verdict. Non-nil only when Action is challenge and
+	// the matching rule or score tier set `challenge:` / `tiers`. Read-only.
+	Challenge *ChallengeSpec
 }
 
 func (p *Policy) Decide(r Request) Verdict {
@@ -79,7 +83,7 @@ func (p *Policy) decideRules(r Request) Verdict {
 	if !p.scoring {
 		for _, cr := range p.Rules {
 			if act, note, ok := cr.evalRule(r, p, lowerHeaders); ok {
-				return Verdict{Action: act, Rule: cr.name, Note: note}
+				return Verdict{Action: act, Rule: cr.name, Note: note, Challenge: cr.challengeFor(act)}
 			}
 		}
 		return Verdict{Action: p.Default, Rule: "default"}
@@ -88,7 +92,7 @@ func (p *Policy) decideRules(r Request) Verdict {
 	for _, cr := range p.Rules {
 		if !cr.isWeight {
 			if act, note, ok := cr.evalRule(r, p, lowerHeaders); ok {
-				return Verdict{Action: act, Rule: cr.name, Note: note}
+				return Verdict{Action: act, Rule: cr.name, Note: note, Challenge: cr.challengeFor(act)}
 			}
 		}
 	}
@@ -106,10 +110,30 @@ func (p *Policy) decideRules(r Request) Verdict {
 	if t.Deny > 0 && score >= t.Deny {
 		return Verdict{Action: ActionDeny, Rule: "score-deny", Note: scoreNote("deny", score, hit), Score: score, Scored: true}
 	}
+	// After the hard deny ceiling, explicit tiers refine how a score band is
+	// challenged; scores outside every tier fall back to thresholds.challenge.
+	if ct, ok := p.matchTier(score); ok {
+		note := fmt.Sprintf("score %d in tier %d %s (%s): %s", score, ct.index+1, ct.boundsLabel(), ct.action, strings.Join(hit, ", "))
+		return Verdict{Action: ct.action, Rule: "score-tier", Note: note, Score: score, Scored: true, Challenge: ct.challengeFor(ct.action)}
+	}
 	if t.Challenge > 0 && score >= t.Challenge {
 		return Verdict{Action: ActionChallenge, Rule: "score-challenge", Note: scoreNote("challenge", score, hit), Score: score, Scored: true}
 	}
 	return Verdict{Action: p.Default, Rule: "score-default", Note: scoreNote(string(p.Default), score, hit), Score: score, Scored: true}
+}
+
+func (cr *compiledRule) challengeFor(act Action) *ChallengeSpec {
+	if act != ActionChallenge {
+		return nil
+	}
+	return cr.challenge
+}
+
+func (ct compiledTier) challengeFor(act Action) *ChallengeSpec {
+	if act != ActionChallenge {
+		return nil
+	}
+	return ct.spec
 }
 
 // evalRule evaluates a non-weight rule. For plugin rules the plugin's return

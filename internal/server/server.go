@@ -79,13 +79,32 @@ func Handler(c Config) http.Handler {
 	return mux
 }
 
-func handleCheck(c Config, w http.ResponseWriter, r *http.Request) {
+// CheckResult is the shared outcome of policy evaluation used by both the
+// nginx auth_request endpoint (/check) and the built-in reverse proxy mode.
+type CheckResult struct {
+	NoPolicy   bool
+	Policy     *policy.Policy
+	Verdict    policy.Verdict
+	Status     int
+	Enforced   bool
+	PassMethod string
+	Client     netip.Addr
+	Peer       netip.Addr
+	UA         string
+	Path       string
+	Host       string
+	Method     string
+}
+
+// Evaluate runs the policy against r and records the usual metrics and
+// decision-log entry, without writing an HTTP response. Callers decide how a
+// status (200 / 401 / 403, or proxy deny_status) is rendered on the wire.
+func Evaluate(c Config, r *http.Request) CheckResult {
 	start := time.Now()
 
 	p := c.Policy.Get()
 	if p == nil {
-		http.Error(w, "no policy loaded", http.StatusInternalServerError)
-		return
+		return CheckResult{NoPolicy: true, Status: http.StatusInternalServerError}
 	}
 
 	client, peer := clientIP(r, c.TrustedProxies)
@@ -122,20 +141,11 @@ func handleCheck(c Config, w http.ResponseWriter, r *http.Request) {
 		status = statusOf(v.Action)
 	}
 
-	w.Header().Set("X-Blink-Mode", string(p.Mode))
-	w.Header().Set("X-Blink-Verdict", string(v.Action))
-	w.Header().Set("X-Blink-Enforced", boolString(enforced))
-	w.Header().Set("X-Blink-Rule", v.Rule)
-	if v.Scored {
-		w.Header().Set("X-Blink-Score", strconv.Itoa(v.Score))
+	res := CheckResult{
+		Policy: p, Verdict: v, Status: status, Enforced: enforced,
+		PassMethod: passMethod, Client: client, Peer: peer,
+		UA: req.UA, Path: req.Path, Host: req.Host, Method: req.Method,
 	}
-	if passMethod != "" {
-		w.Header().Set("X-Blink-Pass", passMethod)
-	}
-	if h := p.ShortHash(); h != "" {
-		w.Header().Set("X-Blink-Policy", h)
-	}
-	w.WriteHeader(status)
 
 	if c.Metrics != nil {
 		c.Metrics.Observe(string(v.Action), v.Rule, enforced, time.Since(start))
@@ -147,7 +157,7 @@ func handleCheck(c Config, w http.ResponseWriter, r *http.Request) {
 	if c.Log != nil {
 		entry := checklog.Entry{
 			Mode:      string(p.Mode),
-			Host:      hostOf(r, forwarded),
+			Host:      req.Host,
 			IP:        client.String(),
 			Peer:      peer.String(),
 			UA:        req.UA,
@@ -181,6 +191,51 @@ func handleCheck(c Config, w http.ResponseWriter, r *http.Request) {
 		log.Printf("%s %-9s enforced=%-5t mode=%s rule=%s peer=%s ua=%q path=%q",
 			client, v.Action, enforced, p.Mode, v.Rule, peer, cut(req.UA, 60), req.Path)
 	}
+	return res
+}
+
+func handleCheck(c Config, w http.ResponseWriter, r *http.Request) {
+	res := Evaluate(c, r)
+	if res.NoPolicy {
+		http.Error(w, "no policy loaded", http.StatusInternalServerError)
+		return
+	}
+	p, v, passMethod := res.Policy, res.Verdict, res.PassMethod
+
+	w.Header().Set("X-Blink-Mode", string(p.Mode))
+	w.Header().Set("X-Blink-Verdict", string(v.Action))
+	w.Header().Set("X-Blink-Enforced", boolString(res.Enforced))
+	w.Header().Set("X-Blink-Rule", v.Rule)
+	if v.Scored {
+		w.Header().Set("X-Blink-Score", strconv.Itoa(v.Score))
+	}
+	if passMethod != "" {
+		w.Header().Set("X-Blink-Pass", passMethod)
+	}
+	if h := p.ShortHash(); h != "" {
+		w.Header().Set("X-Blink-Policy", h)
+	}
+	// Hand the challenge difficulty hint to nginx via auth_request_set. Only
+	// emitted on an enforced 401 challenge so /check status semantics and
+	// non-challenged requests are unchanged.
+	if hint := ChallengeHintFor(c, res); hint != "" {
+		w.Header().Set("X-Blink-Challenge-Hint", hint)
+	}
+	w.WriteHeader(res.Status)
+}
+
+// ChallengeHintFor returns the signed X-Blink-Challenge-Hint token for an
+// enforced 401 challenge verdict that carries a `challenge:` spec, or "".
+func ChallengeHintFor(c Config, res CheckResult) string {
+	v := res.Verdict
+	if res.Status != http.StatusUnauthorized || v.Action != policy.ActionChallenge || v.Challenge == nil || c.Challenge == nil {
+		return ""
+	}
+	hint, err := c.Challenge.SignHint(res.Client, res.UA, v.Challenge.Method, v.Challenge.Bits)
+	if err != nil {
+		return ""
+	}
+	return hint
 }
 
 func boolString(v bool) string {
