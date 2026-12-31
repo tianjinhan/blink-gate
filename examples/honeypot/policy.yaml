@@ -1,0 +1,51 @@
+version: 1
+default: allow
+mode: enforce
+
+thresholds:
+  challenge: 25
+  deny: 80
+
+# Local CIDR lists live in ./lists/ next to this policy file.
+# These examples use RFC 5737 documentation ranges (192.0.2.0/24, 198.51.100.0/24,
+# 203.0.113.0/24), which never belong to real visitors — replace with your own feed.
+lists:
+  tor-sample:
+    file: lists/example-cidrs.txt
+    format: cidr
+
+rules:
+  - name: infrastructure
+    match:
+      path: ["^/robots\\.txt$", "^/.well-known/"]
+    action: allow
+
+  - name: ai-training-bots
+    match:
+      ua: ["GPTBot", "ClaudeBot", "CCBot"]
+    action: deny
+
+  # Pass-cookie holders always bypass score penalties, and match.honeypot itself
+  # also refuses to flag anyone carrying a valid blink challenge pass.
+  - name: challenge-pass
+    match:
+      verified: ["challenge"]
+    action: allow
+
+  # Sample CIDR list demo: deny requests originating in the listed networks.
+  - name: sample-cidr-list
+    match:
+      ip_list: [tor-sample]
+    action: challenge
+
+  # Honeypot reputation adds +25 weight (TTL-controlled, prefix-scoped).
+  # Visiting a trap URL never bans forever: after the TTL expires the weight is gone.
+  - name: honeypot-reputation
+    match:
+      honeypot: true
+    weight: 25
+
+  # Optional country example (uncomment and pass -geoip-country GeoLite2-Country.mmdb):
+  # - name: country-challenge
+  #   match: {country: [KP]}
+  #   action: challenge

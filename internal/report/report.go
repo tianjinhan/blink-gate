@@ -68,6 +68,9 @@ type summary struct {
 	chVerified  map[string]int
 	chFailed    map[string]int
 	passCookies map[string]int
+	hpFlagged   int
+	hpIPs       map[string]int
+	hpPaths     map[string]int
 }
 
 func newSummary() *summary {
@@ -81,6 +84,8 @@ func newSummary() *summary {
 		chVerified:      map[string]int{},
 		chFailed:        map[string]int{},
 		passCookies:     map[string]int{},
+		hpIPs:           map[string]int{},
+		hpPaths:         map[string]int{},
 	}
 }
 
@@ -167,6 +172,11 @@ func (s *summary) add(e checklog.Entry) {
 	}
 	if e.Method != "" {
 		s.passCookies[e.Method]++
+	}
+	if e.Honeypot {
+		s.hpFlagged++
+		s.hpIPs[e.IP]++
+		s.hpPaths[e.Path]++
 	}
 	s.total++
 	switch e.Mode {
@@ -287,6 +297,10 @@ func render(w io.Writer, name string, s *summary, opt Options) {
 	if s.chEvents > 0 || len(s.passCookies) > 0 {
 		fmt.Fprintln(w)
 		writeChallenge(w, s)
+	}
+	if s.hpFlagged > 0 {
+		fmt.Fprintln(w)
+		writeHoneypot(w, s, opt)
 	}
 
 	checks := s.checks()
@@ -572,4 +586,10 @@ func renderExplain(w io.Writer, name, ip string, rows []checklog.Entry, omitted 
 	if len(rows) == 0 {
 		fmt.Fprintln(w, "no log records for this address")
 	}
+}
+
+func writeHoneypot(w io.Writer, s *summary, opt Options) {
+	fmt.Fprintln(w, "honeypot")
+	fmt.Fprintf(w, "  flagged requests (no pass cookie)\t%d\n  distinct addresses\t%d\n", s.hpFlagged, len(s.hpIPs))
+	writeRanking(w, s.hpPaths, s.hpFlagged, opt.Top, func(k string) string { return "  path " + k })
 }

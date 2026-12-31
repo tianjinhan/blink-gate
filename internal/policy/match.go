@@ -14,15 +14,16 @@ import (
 // Request is the minimum a decision needs. Leave fields at their zero value if
 // they are unknown; an unknown condition never matches a rule that restricts it.
 type Request struct {
-	IP      netip.Addr
-	UA      string
-	Path    string
-	Host    string
-	Method  string
-	Headers map[string][]string
-	Query   map[string][]string
-	CSSLoad bool
-	Passed  []string
+	IP       netip.Addr
+	UA       string
+	Path     string
+	Host     string
+	Method   string
+	Headers  map[string][]string
+	Query    map[string][]string
+	CSSLoad  bool
+	Honeypot bool
+	Passed   []string
 }
 
 // Verdict is the result of one decision.
@@ -140,7 +141,7 @@ func (ct compiledTier) challengeFor(act Action) *ChallengeSpec {
 // string can either match via the rule's action ("match") or supply its own
 // allow/challenge/deny verdict.
 func (cr *compiledRule) evalRule(r Request, p *Policy, lowerHeaders map[string][]string) (Action, string, bool) {
-	if !cr.matchesBase(r, p.Verifiers(), p.rdns, p.asn, lowerHeaders) {
+	if !cr.matchesBase(r, p.Verifiers(), p.rdns, p.asn, p.country, lowerHeaders) {
 		return "", "", false
 	}
 	if cr.plugin == "" {
@@ -169,7 +170,7 @@ func (cr *compiledRule) evalRule(r Request, p *Policy, lowerHeaders map[string][
 }
 
 func (cr *compiledRule) evalWeight(r Request, p *Policy, lowerHeaders map[string][]string) bool {
-	if !cr.matchesBase(r, p.Verifiers(), p.rdns, p.asn, lowerHeaders) {
+	if !cr.matchesBase(r, p.Verifiers(), p.rdns, p.asn, p.country, lowerHeaders) {
 		return false
 	}
 	if cr.plugin == "" {
@@ -215,9 +216,48 @@ func lowerHeaderMap(h map[string][]string) map[string][]string {
 	return out
 }
 
-func (cr *compiledRule) matchesBase(r Request, v *verify.Set, d RDNSVerifier, a ASNLookup, lowerHeaders map[string][]string) bool {
+func (cr *compiledRule) matchesBase(r Request, v *verify.Set, d RDNSVerifier, a ASNLookup, c CountryLookup, lowerHeaders map[string][]string) bool {
 	if len(cr.ips) > 0 {
 		if !r.IP.IsValid() || !prefixMatches(cr.ips, r.IP) {
+			return false
+		}
+	}
+	if len(cr.ipSets) > 0 {
+		if !r.IP.IsValid() {
+			return false
+		}
+		inList := false
+		for _, set := range cr.ipSets {
+			if set.Contains(r.IP) {
+				inList = true
+				break
+			}
+		}
+		if !inList {
+			return false
+		}
+	}
+	if len(cr.countries) > 0 {
+		if c == nil {
+			return false
+		}
+		got := strings.ToUpper(c.Country(r.IP))
+		found := false
+		for _, want := range cr.countries {
+			if got == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	if cr.honeypot != nil {
+		// Visitors who have already passed a blink challenge carry a valid pass
+		// cookie: never penalise them on shared egress IPs for a honeypot hit.
+		got := r.Honeypot && !containsString(r.Passed, "challenge")
+		if *cr.honeypot != got {
 			return false
 		}
 	}

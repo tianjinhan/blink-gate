@@ -90,7 +90,7 @@ func Summarize(r io.Reader, opt Options, p *policy.Policy) (*Summary, error) {
 		}
 		req := policy.Request{
 			IP: ip, UA: e.UA, Path: e.Path, Host: e.Host,
-			Method: e.HTTPMethod, CSSLoad: e.CSSLoad,
+			Method: e.HTTPMethod, CSSLoad: e.CSSLoad, Honeypot: e.Honeypot,
 		}
 		if e.HTTPMethod == "" {
 			s.MissingHTTPMethod++

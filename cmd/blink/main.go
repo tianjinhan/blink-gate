@@ -32,6 +32,8 @@ import (
 	"github.com/tianjinhan/blink-gate/internal/asn"
 	"github.com/tianjinhan/blink-gate/internal/challenge"
 	"github.com/tianjinhan/blink-gate/internal/checklog"
+	"github.com/tianjinhan/blink-gate/internal/country"
+	"github.com/tianjinhan/blink-gate/internal/honeypot"
 	"github.com/tianjinhan/blink-gate/internal/metrics"
 	"github.com/tianjinhan/blink-gate/internal/policy"
 	"github.com/tianjinhan/blink-gate/internal/proxy"
@@ -46,7 +48,7 @@ import (
 )
 
 // version is injected at build time: -ldflags "-X main.version=v0.1.0"
-var version = "0.9.0"
+var version = "0.10.0"
 
 // defaultVerifiersMaxAge is how old a range-table snapshot may get before
 // `serve` and `verifiers` suggest running `make verifiers`.
@@ -73,6 +75,8 @@ func main() {
 		err = cmdBuiltins(os.Args[2:])
 	case "brand":
 		err = cmdBrand(os.Args[2:])
+	case "robots2policy":
+		err = cmdRobots2Policy(os.Args[2:])
 	case "replay":
 		err = cmdReplay(os.Args[2:])
 	case "version":
@@ -102,6 +106,7 @@ Subcommands:
   verifiers list providers usable in verified rules (range table and reverse DNS)
   builtins  list built-in rule fragments, or print one by name (blink builtins ai-training-deny)
   brand     create or preview an appearance pack for the challenge page
+  robots2policy  convert a robots.txt User-agent group's Disallow/Allow rules into a policy YAML
   version   print the version
 
 Examples:
@@ -113,6 +118,7 @@ Examples:
   blink verifiers
   blink brand init /etc/blink/brand
   blink brand preview ./examples/brand/wink-sakura
+  blink robots2policy -input https://example.com/robots.txt -user-agent '*' -action challenge -out policy.yaml
 `)
 }
 
@@ -132,11 +138,17 @@ func cmdServe(args []string) error {
 			"warn when the range table snapshot is older than this (0 disables the staleness warning)")
 		packsDir = fs.String("packs-dir", "",
 			"directory of YAML rule packs appended after -policy rules in sorted file-name order (identical duplicate rules deduped, conflicting names refused); SIGHUP reloads both")
-		geoipASNPath = fs.String("geoip-asn", "", "MaxMind ASN .mmdb file for match.asn rules (read into memory; SIGHUP reloads it too)")
-		rdnsTTL      = fs.Duration("rdns-ttl", 12*time.Hour, "how long a confirmed reverse-DNS check is cached")
-		rdnsNegTTL   = fs.Duration("rdns-negative-ttl", time.Hour, "how long a non-matching reverse-DNS answer is cached")
-		verbose      = fs.Bool("verbose", false, "echo each decision to stderr")
-		anyPath      = fs.Bool("any-path", false,
+		geoipASNPath     = fs.String("geoip-asn", "", "MaxMind ASN .mmdb file for match.asn rules (read into memory; SIGHUP reloads it too)")
+		geoipCountryPath = fs.String("geoip-country", "", "MaxMind Country .mmdb file for match.country rules (GeoLite2-Country; read into memory, SIGHUP reloads it)")
+		hpEnabled        = fs.Bool("honeypot", false, "enable the honeypot trap: record visits to -honeypot-prefix from clients without a pass cookie into a bounded TTL reputation table and expose match.honeypot")
+		hpPrefix         = fs.String("honeypot-prefix", "/trap/", "URL path prefix of the honeypot trap (normalised to end in /)")
+		hpTTL            = fs.Duration("honeypot-ttl", 30*time.Minute, "how long a trap visit flags the client's prefix (IPv4 /24, IPv6 /64) for match.honeypot (>= 10s)")
+		hpMaxEntries     = fs.Int("honeypot-max-entries", 65536, "maximum flagged IP prefixes held in memory (sharded; full shards never evict live entries, >= 256)")
+		hpRobots         = fs.Bool("honeypot-robots", false, "serve a minimal built-in /robots.txt with Disallow for -honeypot-prefix (default off so an existing upstream robots.txt is never silently replaced)")
+		rdnsTTL          = fs.Duration("rdns-ttl", 12*time.Hour, "how long a confirmed reverse-DNS check is cached")
+		rdnsNegTTL       = fs.Duration("rdns-negative-ttl", time.Hour, "how long a non-matching reverse-DNS answer is cached")
+		verbose          = fs.Bool("verbose", false, "echo each decision to stderr")
+		anyPath          = fs.Bool("any-path", false,
 			"treat every path except /healthz and /metrics as a check, for proxies that append the original path (Traefik, Envoy)")
 		chalEnabled       = fs.Bool("challenge", false, "serve the built-in challenge page on /challenge and accept its pass cookies")
 		chalKey           = fs.String("challenge-key", "", "HMAC signing key (32+ bytes, base64 or hex); prefer -challenge-key-file or BLINK_CHALLENGE_KEY so it stays out of process listings")
@@ -207,6 +219,16 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	var countryLookup policy.CountryLookup
+	if *geoipCountryPath != "" {
+		cdb, err := country.Open(*geoipCountryPath)
+		if err != nil {
+			return err
+		}
+		countryLookup = cdb
+		p.UseCountry(countryLookup)
+		log.Printf("country database: %s (loaded into memory, reloaded on SIGHUP)", *geoipCountryPath)
+	}
 	defer p.ClosePlugins(context.Background())
 	if *packsDir != "" {
 		log.Printf("policy packs: merging rule files from %s after the rules in %s (SIGHUP reloads both)", *packsDir, *policyPath)
@@ -238,6 +260,25 @@ func cmdServe(args []string) error {
 	}
 	defer lg.Close()
 
+	var hpTracker *honeypot.Tracker
+	hpTrapPath := ""
+	if *hpEnabled {
+		ht, herr := honeypot.New(honeypot.Config{
+			Prefix: *hpPrefix, TTL: *hpTTL, MaxEntries: *hpMaxEntries, Robots: *hpRobots,
+		})
+		if herr != nil {
+			return herr
+		}
+		hpTracker = ht
+		hpTrapPath = ht.Prefix()
+		log.Printf("honeypot enabled: trap prefix %s, TTL %s, max %d prefixes (IPv4 /24, IPv6 /64)", ht.Prefix(), *hpTTL, *hpMaxEntries)
+		if !*hpRobots {
+			log.Printf("honeypot note: upstream /robots.txt is left untouched — add 'Disallow: %s' to your site's robots.txt or pass -honeypot-robots to serve a minimal robots.txt from blink-gate", ht.Prefix())
+		}
+		if !*chalEnabled && *proxyUpstream == "" {
+			log.Printf("honeypot note: -challenge is off, so no decoy link is rendered on challenge pages (trap URLs still serve decoy pages and record hits)")
+		}
+	}
 	store := policy.NewStore(p)
 	reg := metrics.New()
 	reg.SetPolicy(len(p.Rules), string(p.Mode))
@@ -304,6 +345,7 @@ func cmdServe(args []string) error {
 			CSSProbe:         *cssProbe,
 			CSSCookieName:    *cssCookieName,
 			PreserveReferrer: *preserveReferrer,
+			HoneypotPath:     hpTrapPath,
 			Theme:            *chalTheme,
 			BrandDir:         *chalBrandDir,
 			Lang:             *chalLang,
@@ -344,6 +386,7 @@ func cmdServe(args []string) error {
 		Verbose:        *verbose,
 		AnyPath:        *anyPath,
 		Challenge:      chalHandler,
+		Honeypot:       hpTracker,
 	}
 	var rootHandler http.Handler = server.Handler(srvCfg)
 	if *proxyUpstream != "" {
@@ -384,7 +427,7 @@ func cmdServe(args []string) error {
 
 	// SIGHUP reloads the policy (and the range table file, if one is set); a bad
 	// file keeps the old one running.
-	go reloadOnSignal(ctx, *policyPath, *packsDir, *geoipASNPath, vrel, rdCache, store, reg, chalHandler, *chalBrandDir)
+	go reloadOnSignal(ctx, *policyPath, *packsDir, *geoipASNPath, *geoipCountryPath, vrel, rdCache, store, reg, chalHandler, *chalBrandDir)
 
 	// Range table polling and staleness warnings run on their own schedule.
 	if w := refresh.StaleWarning(p.Verifiers(), *verifiersMaxAge, time.Now()); w != "" {
@@ -415,6 +458,9 @@ func logPolicy(p *policy.Policy, path string) {
 	if p.UsesASN() && p.ASN() == nil {
 		log.Printf("policy warning: policy uses match.asn but no -geoip-asn database is loaded; rules with asn conditions will not match")
 	}
+	if p.UsesCountry() && p.Country() == nil {
+		log.Printf("policy warning: policy uses match.country but no -geoip-country database is loaded; rules with country conditions will not match")
+	}
 	if p.UsesPlugins() {
 		parts := make([]string, 0, len(p.PluginSpecs()))
 		for _, ps := range p.PluginSpecs() {
@@ -444,7 +490,7 @@ func brandImagesLabel(images []string) string {
 // on SIGHUP. Nothing is swapped unless the new file parses, and a policy rule
 // referencing a missing provider refuses the policy, so a typo reloads into the
 // old configuration rather than an outage.
-func reloadOnSignal(ctx context.Context, path, packsDir, geoipASNPath string, vrel *refresh.Verifiers, rdCache *rdns.Cache, store *policy.Store, reg *metrics.Registry, chal *challenge.Handler, chalBrandDir string) {
+func reloadOnSignal(ctx context.Context, path, packsDir, geoipASNPath, geoipCountryPath string, vrel *refresh.Verifiers, rdCache *rdns.Cache, store *policy.Store, reg *metrics.Registry, chal *challenge.Handler, chalBrandDir string) {
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGHUP)
 	defer signal.Stop(ch)
@@ -464,43 +510,65 @@ func reloadOnSignal(ctx context.Context, path, packsDir, geoipASNPath string, vr
 					log.Printf("challenge brand reloaded from %s (images: %s; override.css: %d bytes)", dir, brandImagesLabel(images), cssBytes)
 				}
 			}
-			// Refresh the range table first so the policy compiles against the
-			// table in force. A broken range table is refused by vrel without
-			// blocking a policy edit in the same reload.
-			if vrel != nil {
-				vrel.Reload(true)
-			}
-			cur := verify.Default()
-			if inForce := store.Get(); inForce != nil && inForce.Verifiers() != nil {
-				cur = inForce.Verifiers()
-			}
-			var nextASN policy.ASNLookup
-			if geoipASNPath != "" {
-				db, err := asn.Open(geoipASNPath)
-				if err != nil {
-					reg.ReloadFailed()
-					log.Printf("reload refused, the policy in force is unchanged: ASN database: %v", err)
-					continue
-				}
-				nextASN = db
-			}
-			next, err := loadPolicy(path, packsDir, cur, rdCache, nextASN)
-			if err != nil {
-				reg.ReloadFailed()
-				log.Printf("reload refused, the policy in force is unchanged: %v", err)
-				continue
-			}
-			prev := store.Get()
-			store.Set(next)
-			if prev != nil {
-				time.AfterFunc(30*time.Second, func() { _ = prev.ClosePlugins(context.Background()) })
-			}
-			reg.ReloadOK()
-			reg.SetPolicy(len(next.Rules), string(next.Mode))
-			logPolicy(next, path)
-			log.Printf("reloaded")
+			reloadOnce(path, packsDir, geoipASNPath, geoipCountryPath, vrel, rdCache, store, reg)
 		}
 	}
+}
+
+// reloadOnce performs one atomic policy + database reload (invoked on SIGHUP and
+// in tests). CIDR lists (`lists:`), imported fragments, rule packs, plugin specs
+// and the MaxMind ASN/country databases are all re-read. Any failure refuses the
+// entire new policy and keeps the previous policy and databases in force.
+func reloadOnce(path, packsDir, geoipASNPath, geoipCountryPath string, vrel *refresh.Verifiers, rdCache *rdns.Cache, store *policy.Store, reg *metrics.Registry) bool {
+	// Refresh the range table first so the policy compiles against the table in
+	// force. A broken range table is refused by vrel without blocking a policy
+	// edit in the same reload.
+	if vrel != nil {
+		vrel.Reload(true)
+	}
+	cur := verify.Default()
+	if inForce := store.Get(); inForce != nil && inForce.Verifiers() != nil {
+		cur = inForce.Verifiers()
+	}
+	var nextASN policy.ASNLookup
+	if geoipASNPath != "" {
+		db, err := asn.Open(geoipASNPath)
+		if err != nil {
+			reg.ReloadFailed()
+			log.Printf("reload refused, the policy in force is unchanged: ASN database: %v", err)
+			return false
+		}
+		nextASN = db
+	}
+	var nextCountry policy.CountryLookup
+	if geoipCountryPath != "" {
+		cdb, err := country.Open(geoipCountryPath)
+		if err != nil {
+			reg.ReloadFailed()
+			log.Printf("reload refused, the policy in force is unchanged: country database: %v", err)
+			return false
+		}
+		nextCountry = cdb
+	}
+	next, err := loadPolicy(path, packsDir, cur, rdCache, nextASN)
+	if err != nil {
+		reg.ReloadFailed()
+		log.Printf("reload refused, the policy in force is unchanged: %v", err)
+		return false
+	}
+	if nextCountry != nil {
+		next.UseCountry(nextCountry)
+	}
+	prev := store.Get()
+	store.Set(next)
+	if prev != nil {
+		time.AfterFunc(30*time.Second, func() { _ = prev.ClosePlugins(context.Background()) })
+	}
+	reg.ReloadOK()
+	reg.SetPolicy(len(next.Rules), string(next.Mode))
+	logPolicy(next, path)
+	log.Printf("reloaded")
+	return true
 }
 
 // runVerifiersMaintenance polls the -verifiers file (when polling is enabled)
@@ -656,19 +724,22 @@ func exposed(listen string) bool {
 func cmdCheck(args []string) error {
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	var (
-		policyPath    = fs.String("policy", "policy.yaml", "path to the policy file")
-		ipStr         = fs.String("ip", "", "client address")
-		ua            = fs.String("ua", "", "User-Agent")
-		method        = fs.String("method", "GET", "HTTP method for match.method rules (GET, POST, ...)")
-		cssLoad       = fs.Bool("css-load", false, "simulate a valid CSS-probe cookie (css_load: true) for match.css_load rules")
-		path          = fs.String("path", "/", "request path (without query string; or include ?query)")
-		host          = fs.String("host", "", "Host header the visitor asked for (for match.host rules)")
-		pass          = fs.String("pass", "", "simulate a valid challenge cookie earned by this method: pow, quiz or metarefresh (for verified: [challenge] rules)")
-		verifiersPath = fs.String("verifiers", "", "range table JSON file to check against instead of the compiled-in snapshot")
-		packsDir      = fs.String("packs-dir", "", "directory of YAML rule packs to merge with -policy")
-		geoipASNPath  = fs.String("geoip-asn", "", "MaxMind ASN .mmdb file to evaluate match.asn rules against")
-		asnNum        = fs.Int("asn", 0, "simulate a client from this ASN (1..4294967295) for match.asn rules; overrides -geoip-asn")
-		validate      = fs.Bool("validate", false, "only validate the policy (plus -packs-dir, -verifiers and -geoip-asn) and exit: no request decision and no DNS lookups")
+		policyPath       = fs.String("policy", "policy.yaml", "path to the policy file")
+		ipStr            = fs.String("ip", "", "client address")
+		ua               = fs.String("ua", "", "User-Agent")
+		method           = fs.String("method", "GET", "HTTP method for match.method rules (GET, POST, ...)")
+		cssLoad          = fs.Bool("css-load", false, "simulate a valid CSS-probe cookie (css_load: true) for match.css_load rules")
+		path             = fs.String("path", "/", "request path (without query string; or include ?query)")
+		host             = fs.String("host", "", "Host header the visitor asked for (for match.host rules)")
+		pass             = fs.String("pass", "", "simulate a valid challenge cookie earned by this method: pow, quiz or metarefresh (for verified: [challenge] rules)")
+		verifiersPath    = fs.String("verifiers", "", "range table JSON file to check against instead of the compiled-in snapshot")
+		packsDir         = fs.String("packs-dir", "", "directory of YAML rule packs to merge with -policy")
+		geoipASNPath     = fs.String("geoip-asn", "", "MaxMind ASN .mmdb file to evaluate match.asn rules against")
+		geoipCountryPath = fs.String("geoip-country", "", "MaxMind Country .mmdb file to evaluate match.country rules against")
+		countryCode      = fs.String("country", "", "simulate a client country ISO code (e.g. CN, US) for match.country rules; overrides -geoip-country")
+		honeypotFlag     = fs.Bool("honeypot", false, "simulate a request flagged by the honeypot reputation table for match.honeypot rules")
+		asnNum           = fs.Int("asn", 0, "simulate a client from this ASN (1..4294967295) for match.asn rules; overrides -geoip-asn")
+		validate         = fs.Bool("validate", false, "only validate the policy (plus -packs-dir, -verifiers, -geoip-asn, -geoip-country and lists: files) and exit: no request decision and no DNS lookups")
 	)
 	var headerFlags, queryFlags stringListFlag
 	fs.Var(&headerFlags, "header", "header value to simulate for match.headers, repeatable: -header \"X-Client: mobile\"")
@@ -716,6 +787,27 @@ func cmdCheck(args []string) error {
 	if p.UsesASN() && p.ASN() == nil {
 		fmt.Fprintln(os.Stderr, "warning: policy uses match.asn but no -geoip-asn or -asn was given; rules with asn conditions will not match")
 	}
+	var countryLookup policy.CountryLookup
+	if *geoipCountryPath != "" {
+		cdb, err := country.Open(*geoipCountryPath)
+		if err != nil {
+			return err
+		}
+		countryLookup = cdb
+	}
+	if *countryCode != "" {
+		cs := strings.ToUpper(strings.TrimSpace(*countryCode))
+		if len(cs) != 2 || cs[0] < 'A' || cs[0] > 'Z' || cs[1] < 'A' || cs[1] > 'Z' {
+			return fmt.Errorf("-country must be a 2-letter ISO code like CN or US, got %q", *countryCode)
+		}
+		countryLookup = country.Static(cs)
+	}
+	if countryLookup != nil {
+		p.UseCountry(countryLookup)
+	}
+	if p.UsesCountry() && p.Country() == nil {
+		fmt.Fprintln(os.Stderr, "warning: policy uses match.country but no -geoip-country or -country was given; rules with country conditions will not match")
+	}
 	if *validate {
 		fmt.Printf("policy OK: %d rules, default=%s, mode=%s, sha256=%s\n", len(p.Rules), p.Default, p.Mode, p.ShortHash())
 		return nil
@@ -750,7 +842,7 @@ func cmdCheck(args []string) error {
 	}
 	req := policy.Request{
 		UA: *ua, Path: ckPath, Host: *host, Method: strings.ToUpper(strings.TrimSpace(*method)),
-		Headers: ckHeaders, Query: ckQuery, CSSLoad: *cssLoad,
+		Headers: ckHeaders, Query: ckQuery, CSSLoad: *cssLoad, Honeypot: *honeypotFlag,
 	}
 	if *pass != "" {
 		if *pass != "pow" && *pass != "quiz" && *pass != "metarefresh" {
@@ -815,6 +907,7 @@ func cmdReplay(args []string) error {
 	packsDir := fs.String("packs-dir", "", "directory of YAML rule packs for the candidate policy")
 	verifiersPath := fs.String("verifiers", "", "range table JSON file for the candidate policy; empty uses the compiled-in snapshot")
 	geoipASNPath := fs.String("geoip-asn", "", "MaxMind ASN .mmdb file for evaluating match.asn rules")
+	geoipCountryPath := fs.String("geoip-country", "", "MaxMind Country .mmdb file for evaluating match.country rules")
 	logPath := fs.String("log", "decisions.jsonl", "decision log to replay; - reads stdin")
 	top := fs.Int("top", 10, "rows kept in the changed-transitions table")
 	if err := fs.Parse(args); err != nil {
@@ -845,11 +938,21 @@ func cmdReplay(args []string) error {
 		return err
 	}
 	defer p.ClosePlugins(context.Background())
+	if *geoipCountryPath != "" {
+		cdb, err := country.Open(*geoipCountryPath)
+		if err != nil {
+			return err
+		}
+		p.UseCountry(cdb)
+	}
 	for _, w := range p.Warnings() {
 		fmt.Fprintf(os.Stderr, "policy warning: %s\n", w)
 	}
 	if p.UsesASN() && p.ASN() == nil {
 		fmt.Fprintln(os.Stderr, "warning: policy uses match.asn but no -geoip-asn was given; rules with asn conditions will not match")
+	}
+	if p.UsesCountry() && p.Country() == nil {
+		fmt.Fprintln(os.Stderr, "warning: policy uses match.country but no -geoip-country was given; rules with country conditions will not match")
 	}
 	return replay.Run(os.Stdout, *logPath, replay.Options{Top: *top}, p)
 }

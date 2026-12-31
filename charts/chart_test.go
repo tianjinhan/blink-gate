@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/tianjinhan/blink-gate/internal/policy"
@@ -274,4 +275,39 @@ func TestChartRefusals(t *testing.T) {
 	renderExpectError(t, map[string]any{"challenge": map[string]any{"enabled": true}})
 	renderExpectError(t, map[string]any{"packs": map[string]any{"sub/dir.yaml": "rules: []"}})
 	renderExpectError(t, map[string]any{"packs": map[string]any{"notes.txt": "hi"}})
+}
+
+func TestListsAndExtraArgs(t *testing.T) {
+	docs := render(t, map[string]any{
+		"extraArgs": []string{"-honeypot", "-honeypot-prefix=/trap/"},
+		"lists": map[string]string{
+			"tor.txt": "198.51.100.0/24\n",
+		},
+	})
+	var foundCM, foundDep bool
+	for _, d := range docs {
+		switch d["kind"] {
+		case "ConfigMap":
+			data, _ := d["data"].(map[string]any)
+			if s, _ := data["tor.txt"].(string); strings.Contains(s, "198.51.100.0/24") {
+				foundCM = true
+			}
+		case "Deployment":
+			spec := d["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+			containers := spec["containers"].([]any)
+			c0 := containers[0].(map[string]any)
+			argsRaw, _ := yaml.Marshal(c0["args"])
+			argsStr := string(argsRaw)
+			if !strings.Contains(argsStr, "-honeypot") || !strings.Contains(argsStr, "-honeypot-prefix=/trap/") {
+				t.Fatalf("extraArgs missing from deployment args: %s", argsStr)
+			}
+			foundDep = true
+		}
+	}
+	if !foundCM || !foundDep {
+		t.Fatalf("expected lists ConfigMap and Deployment with extraArgs (cm=%v dep=%v)", foundCM, foundDep)
+	}
+
+	renderExpectError(t, map[string]any{"lists": map[string]string{"bad/name.txt": "10.0.0.0/8\n"}})
+	renderExpectError(t, map[string]any{"lists": map[string]string{".hidden": "10.0.0.0/8\n"}})
 }

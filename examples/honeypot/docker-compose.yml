@@ -1,0 +1,51 @@
+# Honeypot + local CIDR lists demo on port 18081 (separate from the 18080 proxy demo
+# so running it never disturbs existing E2E tests or your proxy demo).
+name: blink-gate-honeypot-demo
+
+services:
+  app:
+    image: nginx:1.27-alpine
+    volumes:
+      - ../docker/html:/usr/share/nginx/html:ro
+    expose:
+      - "80"
+    restart: unless-stopped
+
+  policy-check:
+    image: ${BLINK_IMAGE:-ghcr.io/tianjinhan/blink-gate:v0.10.0}
+    command: ["check", "-validate", "-policy", "/etc/blink/policy.yaml"]
+    volumes:
+      - ./policy.yaml:/etc/blink/policy.yaml:ro
+      - ./lists:/etc/blink/lists:ro
+    restart: "no"
+
+  blink:
+    image: ${BLINK_IMAGE:-ghcr.io/tianjinhan/blink-gate:v0.10.0}
+    depends_on:
+      app:
+        condition: service_started
+      policy-check:
+        condition: service_completed_successfully
+    command:
+      - serve
+      - -listen=0.0.0.0:9100
+      - -proxy-upstream=http://app:80
+      - -policy=/etc/blink/policy.yaml
+      - -deny-status=403
+      - -honeypot
+      - -honeypot-prefix=/trap/
+      - -honeypot-ttl=30m
+      - -honeypot-robots
+      - -log=-
+    ports:
+      - "18081:9100"
+    volumes:
+      - ./policy.yaml:/etc/blink/policy.yaml:ro
+      - ./lists:/etc/blink/lists:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped

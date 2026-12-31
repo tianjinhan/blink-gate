@@ -80,6 +80,9 @@ type Entry struct {
 	Method string `json:"method,omitempty"`
 	// HTTPMethod is the visitor's HTTP method (GET, POST, ...), when known.
 	HTTPMethod string `json:"http_method,omitempty"`
+	// Honeypot is true when this request was flagged by the honeypot reputation
+	// table (trap-path visit or flagged prefix within TTL, without a pass cookie).
+	Honeypot bool `json:"honeypot,omitempty"`
 	// CSSLoad is true when the request carried a valid CSS-probe cookie.
 	CSSLoad bool `json:"css_load,omitempty"`
 	// Score is the weight sum when the policy uses `thresholds` scoring.

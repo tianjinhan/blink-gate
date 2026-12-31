@@ -12,6 +12,14 @@
 {{- else -}}
 {{- printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
+{{- range $name, $_ := .Values.lists -}}
+{{- if contains "/" $name -}}
+{{- fail (printf "lists key %q must be a file name without slashes" $name) -}}
+{{- end -}}
+{{- if hasPrefix "." $name -}}
+{{- fail (printf "lists key %q must not start with a dot" $name) -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 
@@ -37,6 +45,14 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- else -}}
 {{- default "default" .Values.serviceAccount.name -}}
 {{- end -}}
+{{- range $name, $_ := .Values.lists -}}
+{{- if contains "/" $name -}}
+{{- fail (printf "lists key %q must be a file name without slashes" $name) -}}
+{{- end -}}
+{{- if hasPrefix "." $name -}}
+{{- fail (printf "lists key %q must not start with a dot" $name) -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "blink-gate.policyConfigMap" -}}
@@ -53,6 +69,14 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- if not (or (hasSuffix ".yaml" $name) (hasSuffix ".yml" $name)) -}}
 {{- fail (printf "packs key %q must end in .yaml or .yml" $name) -}}
+{{- end -}}
+{{- end -}}
+{{- range $name, $_ := .Values.lists -}}
+{{- if contains "/" $name -}}
+{{- fail (printf "lists key %q must be a file name without slashes" $name) -}}
+{{- end -}}
+{{- if hasPrefix "." $name -}}
+{{- fail (printf "lists key %q must not start with a dot" $name) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

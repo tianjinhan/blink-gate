@@ -68,6 +68,7 @@
     {{if .FooterBy}}<div class="foot-line foot-by">{{if .FooterByURL}}<a href="{{.FooterByURL}}" rel="noopener noreferrer">{{.FooterBy}}</a>{{else}}{{.FooterBy}}{{end}}</div>{{end}}
   </footer>{{end}}
 </main>
+{{if .HoneypotURL}}<div class="blink-hp" aria-hidden="true"><a href="{{.HoneypotURL}}" rel="nofollow noreferrer" tabindex="-1">Site archive</a></div>{{end}}
 
 <script type="application/json" id="blink-config" nonce="{{.Nonce}}">{{.ConfigJSON}}</script>
 <script nonce="{{.Nonce}}">

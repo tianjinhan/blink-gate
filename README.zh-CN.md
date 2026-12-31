@@ -213,6 +213,15 @@ blink check -policy policy.yaml -asn 16509 -ip 203.0.113.1
 
 `asn` 条件**绝不会悄悄失效或被忽略**。没挂数据库、客户端 IP 未知、或者库里查不到这个 IP（查询结果为 `0`）时，带 `asn` 条件的规则一律不匹配，请求继续往后匹配或直接走 `default`——新上线规则请配 `default: allow` 或 `challenge` 先观察，别拿不完整的库直接盲目 `deny`。ASN 合法范围是 `1..4294967295`，写 `0` 或超出范围会在策略校验时直接报错。`serve` 会把 `.mmdb` 整个读进内存（不用 mmap，磁盘换文件不会让在途请求崩溃），`SIGHUP` 时随策略一起原子重读；重读时如果 `.mmdb` 文件损坏或读不到，整次重载被拒绝，旧策略和旧库继续工作。完整规则与离线回放口径见 [`docs/policy-schema.md`](docs/policy-schema.md)。
 
+#### 国家匹配、本地 CIDR 名单与蜜罐（v0.10.0）
+
+- **国家匹配：** 传 `-geoip-country /path/GeoLite2-Country.mmdb` 后，规则可用 `match: { country: [CN, US] }` 匹配 `country.iso_code`；没挂库或库里查不到该 IP 一律不匹配。`blink check -country CN` 不用数据库文件就能模拟国家。
+- **本地 CIDR 名单：** 顶层 `lists:` 声明相对策略目录的名单文件（≤ 4 MiB，符号链接逃逸与 `..` 路径越界一律拒收），规则用 `match: { ip_list: [名字] }` 二分查找匹配。`SIGHUP` 原子热加载：名单文件写坏时整次重载拒绝执行，旧策略和旧名单继续生效。
+- **可选开启的蜜罐：** `-honeypot` 只在 blink 自己的挑战页上放一条 CSS 离屏隐藏的诱饵链接（上游真实 200 页面绝不动一字节），`/trap/...` 直接返回约 195 字节、零链接零脚本的固定静态诱饵页，绝不回源。踩中者按 IPv4 `/24`、IPv6 `/64` 前缀在内存有界表内记 `-honeypot-ttl`（默认 30 分钟）的声誉，再用 `match.honeypot` 喂给 `thresholds` 权重或规则。已持有 pass cookie 的访客永远豁免，也不做递归链接/文案农场。
+- **`blink robots2policy`：** 把 `robots.txt` 里指定 User-agent 组的规则转成策略（`-out`）或给 `import:` 引用的 `-fragment`，`*` 与 `$` 精确转义转换，Allow 排在 Disallow 前面。
+
+完整 flags、安全边界和示例见 [`docs/honeypot-and-lists.md`](docs/honeypot-and-lists.md) 与 [`examples/honeypot/`](examples/honeypot/)。现在 `SIGHUP` 还会一并热重载 `-geoip-country` 数据库和所有 CIDR `lists:` 文件。
+
 #### 范围表热刷新
 
 用 `-verifiers` 指向一份 JSON 范围表，就可以不依赖内置快照、按自己的节奏（cron、配置管理或 init 容器）更新文件，而 `blink` 不用重启就能让策略里的 `verified` 规则用上新表。
@@ -396,7 +405,7 @@ rules:
 - **PoW 难度默认 19 bit，移动端自动降到 16 bit。** 19 bit 平均算约 52 万次 SHA-256，笔记本上不到半秒（我们的 JS 求解器在 Node 里实测约 0.2 秒），手机上要一两秒，所以手机默认走 `-challenge-bits-mobile` 16 bit（设成 `0` 表示手机也用 `-challenge-bits` 的难度，不加覆盖）。票据里签了它签发时的难度位数，客户端自己改低没用。
 - **没开 JavaScript 的访客真的能通过，而不是收到一句「请开启 JS」。** 页面里同时内嵌了一个服务端出题、表单提交的问答卡：纯加减法、单词字母计数之类的小题，答案由票据里的随机种子确定性地算出来，服务端不用记状态。浏览器禁了 JS 时 `<noscript>` 会自动收起 PoW 卡片、只显示问答表单；JS 开着但脚本没跑完（或者访客不想等）也可以点页面上那颗「没有开启 JavaScript？点这里答题验证」按钮切过去。问答必须提交前至少停留 2 秒、按 IP 限流，通过后发的 cookie 有效期更短（默认 2 小时，`-challenge-quiz-ttl` 可调，PoW 默认 24 小时）——因为整数答案比算力哈希更容易被穷举。
 - **cookie 绑定默认用 `ip`（按网段前缀容忍漂移）。** IPv4 绑 `/24`、IPv6 绑 `/48`：移动网络或者运营商 CGNAT 把地址末几位换掉时，读者不会被踢回验证页。想更严可以用 `-cookie-bind ip+ua`（连 User-Agent 一起绑），想放开跨网段就 `-cookie-bind none`。所有验证页的取 IP 逻辑和 `/check` 共用一套 `-trusted-proxies` 规则，不信陌生 peer 发来的 `X-Real-IP`。
-- **密钥必须配，换钥匙也不把在线读者踢下线。** 只要加了 `-challenge`，就必须通过 `-challenge-key-file`、`-challenge-key` 或环境变量 `BLINK_CHALLENGE_KEY` 提供至少 32 字节的密钥，缺了直接拒绝启动，绝不退回内置共享 token。密钥文件一行一把（裸值或 `kid=value`，支持 base64 或 hex，`#` 开头是注释）。**第一把**负责签新票，**文件里所有钥匙**都用来验旧票。轮换时把新钥匙加到第一行，重启 `blink` 服务（钥匙只在进程启动时读；`SIGHUP` 重读 `policy.yaml`、`-packs-dir` 片段、`-verifiers` 范围表、`-geoip-asn` 数据库和验证页品牌包），等超过一个 cookie 生命周期后再删掉旧行，访客全程无感。多用户机器上优先用 `-challenge-key-file`，避免密钥出现在 `ps` 命令行里。
+- **密钥必须配，换钥匙也不把在线读者踢下线。** 只要加了 `-challenge`，就必须通过 `-challenge-key-file`、`-challenge-key` 或环境变量 `BLINK_CHALLENGE_KEY` 提供至少 32 字节的密钥，缺了直接拒绝启动，绝不退回内置共享 token。密钥文件一行一把（裸值或 `kid=value`，支持 base64 或 hex，`#` 开头是注释）。**第一把**负责签新票，**文件里所有钥匙**都用来验旧票。轮换时把新钥匙加到第一行，重启 `blink` 服务（钥匙只在进程启动时读；`SIGHUP` 重读 `policy.yaml`、`-packs-dir` 片段、`-verifiers` 范围表、`-geoip-asn` 与 `-geoip-country` 数据库、本地 CIDR `lists:` 名单文件和验证页品牌包），等超过一个 cookie 生命周期后再删掉旧行，访客全程无感。多用户机器上优先用 `-challenge-key-file`，避免密钥出现在 `ps` 命令行里。
 - **一张卡片三种状态。** 插画、强调色和状态文案跟着进度走：先是全身水豚认真算题（旁边一行实时速率 `19 bits · 412 kH/s`），通过后换成同角色的开心版加一颗对勾，失败时是有点无奈的那张——同时出现「再试一次」按钮，自动重试改成三次上限加指数退避，不再无限重刷撞自己的验证限流。插画改由 `/challenge/art/<状态>.webp?v=<内容哈希>` 提供，不再塞进 HTML，页面更小、回访不用重下。`-challenge-theme capybara`（默认暖奶油色）或 `-challenge-theme clean`（不出插画、跟随系统深浅色）。
 - **品牌包（`-challenge-brand-dir`）。** 指向一个目录，里面放 `brand.yaml`（主题、站名、页脚、`https:`/`mailto:` 联系链接、分语言文案）、`override.css`（叠在主题后面）以及 `working.webp` / `done.webp` / `fail.webp` 里的任意几张（也收 PNG）。`lang:` 把整页语言固定在包里，`footer_text` + `footer_by` + `footer_by_url` 组成页脚两行（署名默认纯文字，给了 https 链接才可点），全部都可选，全部都校验：magic bytes、单边 16–1024 像素、单图 512 KiB、解析后跑出目录的符号链接拒收、CSS 里出现 `</style>` 拒收。`SIGHUP` 整包原子替换，新包不合格就保留旧包继续服务。`blink brand init <目录>` 直接生成一个能用的包，`blink brand preview <目录>` 在本机回环上把三种状态和一次真实计算摆出来给你点。完整说明见 [`docs/challenge-brand.md`](docs/challenge-brand.md)，现成示例见 [`examples/brand/wink-sakura/`](examples/brand/wink-sakura/)。
 - **按规则/按分数段分配难度（`challenge:` 与 `thresholds.tiers`）。** `action: challenge` 规则可以写 `challenge: {method: pow|quiz|metarefresh, bits: 4..30}`，`thresholds.tiers` 可以把不同整数分数区间映射到不同验证方式或难度。`/check` 用 HMAC 签名、绑定访客 IP 网段的 `X-Blink-Challenge-Hint`（60 秒有效）把这个规格交给 `/challenge`——在 nginx `location /` 里加 `auth_request_set $blink_hint $upstream_http_x_blink_challenge_hint;` 并把 401 改为 `error_page 401 = /challenge?next=$uri&hint=$blink_hint;`（仓库内置挑战示例已带好）。票据与刷新票据都按 hint 的 bits 签名，伪造 hint 只会回落到全局默认难度并忽略 `?method=`，`thresholds.deny` 永远优先于 `tiers`。详见 [`docs/tiered-challenge-and-proxy.md`](docs/tiered-challenge-and-proxy.md) 与 [`docs/policy-schema.md`](docs/policy-schema.md)。
@@ -569,7 +578,7 @@ rules:
 ## 限制
 
 - 内置验证页默认不开。不加 `-challenge` 时，401 仍然交给你原本在跑的验证入口（`examples/forward-auth/` 那份静态示例页照常可用）；加了 `-challenge`，gate 在同一个端口上顺便服务 `/challenge`，nginx 侧把 `error_page 401` 指过去就行。
-- ASN 匹配（`match.asn`）需要你自备 MaxMind 的 ASN `.mmdb` 文件并用 `-geoip-asn` 传入，仓库不打包也不自动下载。没挂数据库或库里查不到该 IP 时 `asn` 条件不匹配；GeoIP 国家/城市级匹配目前未内置。
+- ASN 匹配（`match.asn`）需要你自备 MaxMind 的 ASN `.mmdb` 文件并用 `-geoip-asn` 传入，仓库不打包也不自动下载。没挂数据库或库里查不到该 IP 时 `asn` 条件不匹配；国家级匹配（`match.country`）现已支持，用单独的 Country 数据库加 `-geoip-country` 传入（见下文）；城市级匹配未内置。
 - 服务端不建会话表、不存状态。内置 pass cookie 是自带 HMAC 签名的票据，gate 每次收到 `/check` 用密钥环现场验签名、有效期和绑定前缀。想让某张票提前失效，做不到精确到单张拉黑（没有服务端黑名单要维护），只能收紧规则或轮换密钥（轮换第一把钥匙不会让老访客失效，删掉旧钥匙会让持旧钥匙签发 cookie 的所有人一起失效——这是用「一键全员下线」换来的无状态）。
 - 图片和静态资源默认不经过判定：一个页面几十个资源，逐个判都要多一次子请求。护页面，不护像素。
 - `limits` 桶和 CSS 探针状态都在单个进程内存里：多副本部署时每个副本各自计数，不共享桶余量。`blink_css` 是粗粒度的浏览器行为信号，不是身份凭证。
@@ -587,6 +596,7 @@ rules:
 - `v0.7` — WebAssembly 插件（ABI v1，wazero）：顶层 `plugins:` 声明与规则 `plugin:` 匹配，支持按插件 `config`、`timeout_ms` 和 `on_error`，附 C / Rust / TinyGo SDK 与示例（`sdks/`、`examples/plugins/`），CI 从源码重编验证；Grafana 面板（`integrations/grafana/blink-gate-overview.json`）与 Prometheus 告警规则（`integrations/prometheus/blink-gate-alerts.yml`）
 - `v0.8` — 验证页改成三态卡片（计算中 / 通过 / 失败，配实时速率、重试按钮与有上限的退避重试）；`-challenge-brand-dir` 外部品牌包（`brand.yaml` + `override.css` + 三张插画），`SIGHUP` 原子热替换，资源 URL 带内容哈希；`blink brand init` / `blink brand preview`；`-challenge-lang` 与 `Accept-Language` q 值协商；`examples/brand/wink-sakura` 是第一套主题包
 - `v0.9` —— 分级挑战（规则级 `challenge:` 与整数 `thresholds.tiers` 分数区间，配 HMAC 签名 `X-Blink-Challenge-Hint` 防篡改降级）；一键反代模式 `-proxy-upstream`（固定上游防 SSRF、透传 Cookie 与 WebSocket、`-deny-status 200|403` 仅作用于 deny、可选 `-preserve-referrer` 保留来源归因）；跑 PoW 前的 Cookie 禁用预检；`examples/proxy/` 无 nginx 示例与双 Compose 栈真浏览器 E2E
+- `v0.10` —— 轻量蜜罐信号（挑战页 nonce CSS 隐藏诱饵链接、真实 200 页面零改动；零链接非递归静态诱饵页；`/24` 与 `/64` 前缀 TTL 有界声誉表；`match.honeypot` 与 pass cookie 双豁免；Grafana 面板与 `report`/指标）；`blink robots2policy` 精确转换 `*`/`$` 并支持 `-fragment`；`lists:` 本地 CIDR 名单 `SIGHUP` 原子热加载与 `match.ip_list`；`match.country` 配合 `-geoip-country`；Helm `0.6.0`（新增 `lists:` 与 `extraArgs`）
 
 ## 开发
 

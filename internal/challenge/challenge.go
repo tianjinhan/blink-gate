@@ -71,6 +71,10 @@ type Config struct {
 	// PreserveReferrer stores an external http(s) Referer in a short-lived
 	// signed cookie so it can be replayed once onto the upstream request.
 	PreserveReferrer bool
+	// HoneypotPath, when non-empty, renders a visually hidden, CSS-offscreen
+	// decoy link pointing at the trap prefix on challenge pages ONLY. Never
+	// enabled by default and never injected into upstream pages.
+	HoneypotPath string
 	// Bits is the PoW difficulty for desktop clients (default 19).
 	Bits int
 	// MobileBits overrides Bits for phone user-agents when > 0 (default 16).
@@ -412,6 +416,7 @@ type pageData struct {
 	FooterText   string
 	ContactURL   string
 	ContactLabel string
+	HoneypotURL  string
 	FooterBy     string
 	FooterByURL  string
 	S            stringsUI
@@ -735,9 +740,14 @@ func (h *Handler) renderPageMode(w http.ResponseWriter, r *http.Request, status 
 		contactLabel = bv.contactLabel
 	}
 
+	cssWithHoneypot := bv.css
+	if h.cfg.HoneypotPath != "" {
+		cssWithHoneypot += "\n.blink-hp{position:absolute;left:-10000px;top:-10000px;width:1px;height:1px;overflow:hidden}\n"
+	}
 	pd := pageData{
 		Lang: lang, SiteName: siteName, Nonce: nonce,
-		CSS: template.CSS(bv.css), Theme: bv.theme,
+		HoneypotURL: h.cfg.HoneypotPath,
+		CSS:         template.CSS(cssWithHoneypot), Theme: bv.theme,
 		ShowMascot: bv.showsMascot(),
 		MascotWork: bv.mascotURL(h, "working"), MascotDone: bv.mascotURL(h, "done"),
 		MascotFail: bv.mascotURL(h, "fail"), CSSProbe: h.cfg.CSSProbe,

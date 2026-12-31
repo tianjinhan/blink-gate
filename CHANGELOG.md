@@ -2,6 +2,25 @@
 
 Notable changes to blink-gate are recorded here. Entries follow the release tags on GitHub. Tag-triggered releases read their notes from `docs/releases/<tag>.md` when that file exists, and fall back to GitHub-generated notes otherwise.
 
+
+## [0.10.0] - 2026-12-31
+
+### Added
+- Lightweight honeypot signal (`-honeypot`, opt-in): hidden, CSS-offscreen decoy link (nonce-stylesheet `.blink-hp`, never inline `style`, `rel="nofollow noreferrer"`, `tabindex="-1"`, `aria-hidden="true"`) rendered **only on the built-in challenge page**, never injected into upstream `200` pages. Trap paths (`-honeypot-prefix`, default `/trap/`) serve a fixed ~195-byte link-free, script-free static decoy page (`Cache-Control: no-store`, `X-Robots-Tag: noindex, nofollow`, `Content-Security-Policy: default-src 'none'`) without calling the upstream — no recursive content/link forests.
+- Bounded, sharded honeypot reputation table (`internal/honeypot`, 32 striped shards, default max 65,536 prefixes, TTL default `30m` / min `10s`): IPv4 `/24` and IPv6 `/64` keys, never evicts unexpired live entries when a shard fills (random-IP floods cannot flush real trap hits or cause unbounded memory growth). Visitors presenting a valid challenge pass cookie are neither recorded nor penalised (`match.honeypot` also explicitly exempts `Passed` containing `challenge`).
+- `match.honeypot: true|false`, `"honeypot": true` field in JSONL decision logs (round-tripped by `blink replay`), `blink_honeypot_hits_total` Prometheus counter with a panel on the Grafana overview dashboard, and a `honeypot` section in `blink report` (shown when honeypot-flagged requests exist). `-honeypot-robots` optionally serves a minimal `robots.txt` with `Disallow` for the trap prefix; by default upstream `/robots.txt` is left untouched.
+- Local CIDR lists: top-level `lists:` map (`{file, format: cidr}`) + `match.ip_list: [name]`. Files must live inside the policy directory (lexical and `EvalSymlinks` containment checked, no absolute paths/`~`/`..` escapes, regular files ≤ 4 MiB, `#` comments and bare IPs accepted). Invalid lines fail compilation with file + line number; canonical merged, non-overlapping prefix slices are binary-searched in `O(log N)` and folded into the policy hash. `SIGHUP` atomically re-reads lists; bad list files or path escapes refuse the whole reload and keep the old policy and old lists in force (`reloadOnce` unit-tested). Helm Chart `lists:` values mount under `/etc/blink/lists/` and roll the Deployment via checksum.
+- `match.country: [CN, US]` with `-geoip-country <file.mmdb>` (MaxMind Country databases such as GeoLite2-Country, reading `country.iso_code`): 2-letter validation, uppercase normalisation, unknown/missing DB never matches and logs a warning, in-memory bytes loading, `SIGHUP` reload keeping old DB on bad files, `blink check -country <code>` simulation (works without `-ip`), `-geoip-country` on `check` and `replay`, and `country` database reload support in `reloadOnce`. Bundled official MaxMind `GeoLite2-Country-Test.mmdb` fixture under `internal/country/testdata` with its licence.
+- `blink robots2policy`: converts a chosen `-user-agent` group's `Disallow`/`Allow` lines from a file, `http(s)://` URL (15s timeout, 200 check, 16 MiB cap) or `-` stdin into a full policy YAML or `-fragment` (`version` + `rules` for `import:`), writing to `-out` (`-o`) atomically or stdout. Exact `*` → `.*` and trailing-only `$` anchor conversion via `regexp.QuoteMeta` (literal `$` mid-pattern escaped, `**` collapsed, `.`/`+` escaped); empty `Disallow:` skipped, non-`/` patterns skipped with warning, `?` query-string caveat warnings; `Allow` rules sorted ahead of `Disallow` and both sorted most-specific first; verified by `policy.Parse` before writing. Progress/warnings on stderr.
+- Example stack `examples/honeypot/` (dedicated Compose stack on `:18081` with local CIDR list and honeypot flags), `examples/honeypot_test.go`, and Playwright real-browser spec `e2e/honeypot.spec.js` wired into the `E2E (Playwright)` workflow.
+
+### Changed
+- Helm chart `0.6.0` (`appVersion: "v0.10.0"`): adds top-level `lists:` (CIDR files mounted at `/etc/blink/lists/` via items, covered by checksum rollout) and top-level `extraArgs` appended to `blink serve`.
+- Grafana overview dashboard adds the `blink_honeypot_hits_total` timeseries panel (id 30) so all exported metric families are visualised.
+
+### Intentionally deferred
+- Lightweight client-side automation probes (e.g. `navigator.webdriver` beacon): the original plan made this conditional on data from the first honeypot/scoring deployments. Deferred to the v1.0.0 review to avoid unmeasured false positives on privacy-hardened browsers. Even when revisited, such signals would only add score weight, never hard-deny.
+
 ## [0.9.0] - 2026-12-31
 
 ### Added

@@ -56,6 +56,7 @@ plugins:                     # optional WebAssembly plugins (§2.6)
 | `thresholds` | no | mapping `{challenge: <int>, deny: <int>}` | unset | Enables score mode with `weight` rules (§2.4) |
 | `limits` | no | mapping | unset | Bounded per-client request rate limit (§2.5) |
 | `plugins` | no | list | `[]` | Declares WebAssembly plugin modules referenced by rule `plugin` (§2.6) |
+| `lists` | no | mapping `{name: {file: <rel path>, format: cidr}}` | `{}` | Local CIDR list files for `match.ip_list` (§2.7). Only allowed when loading a policy from a file on disk |
 
 The defaults are deliberately cautious: leaving `mode` out gives you `shadow` (nothing is blocked), leaving `default` out gives you `challenge` (unknown requests are not let through). A half-written file under-blocks rather than over-blocks.
 
@@ -215,6 +216,14 @@ Plugin verdict tokens: `match` uses the rule's `action` (or `weight` in score mo
 
 Full ABI specification, input encoding, SDKs and examples: [wasm-plugins.md](wasm-plugins.md).
 
+### 2.7 `lists:` — local CIDR list files
+
+`lists:` declares named CIDR files (relative paths inside the policy file's directory, no `..` escape, symlinks must stay inside the real policy directory, regular files ≤ 4 MiB, format `cidr` or omitted). Each file holds one CIDR or bare IP per line with optional `#` comments. Nested prefixes are merged and stored in a sorted, non-overlapping array queried by binary search.
+
+- Referenced in rules via `match: { ip_list: [name1, name2] }` (OR across names). Naming an undeclared list fails policy compilation and names the available lists in the error.
+- CIDR list contents are folded into the policy hash after canonical merging. Policies without `lists:` keep their historical hash.
+- Reloaded atomically on `SIGHUP`: a missing, unreadable, oversized or syntactically invalid list file (or a path escaping the policy directory) **refuses the whole policy reload**, keeping the previous policy and its previous CIDR lists serving.
+
 ## 3. Rules
 
 | Field | Required | Notes |
@@ -273,6 +282,10 @@ match:
 - Accepts `1.2.3.4`, `1.2.3.0/24`, `2001:db8::1`, `2001:db8::/32`.
 - IPv4-mapped IPv6 (`::ffff:1.2.3.4`) is normalised to IPv4.
 - If the request address is unknown, the condition does not match.
+
+### `ip_list` — named CIDR lists
+
+Matches when the client address belongs to at least one of the CIDR files named in `ip_list` (declared under top-level `lists:`, §2.7). Bare IPs in a list file become `/32` (or `/128`) prefixes. If `r.IP` is invalid or no listed network contains it, the condition does not match.
 
 ### `path` — path regex
 
@@ -361,6 +374,14 @@ first request fall through to whatever rule sits below it.
 - **Try an ASN without a file.** `blink check -policy policy.yaml -asn 16509 -ip 203.0.113.1` simulates a client from ASN `16509` (`-asn` overrides `-geoip-asn`). `blink check -validate -geoip-asn /path/GeoLite2-ASN.mmdb` also validates the database file and exits non-zero if it cannot be opened.
 - **Offline replay.** `blink replay -geoip-asn <file>` evaluates `match.asn` against the given database and states this in its `notes:` section; without `-geoip-asn`, replay leaves `asn` conditions unmatched and says so in `notes:`.
 
+### `country` — ISO country code from a MaxMind Country database
+
+Matches `country.iso_code` (uppercase 2-letter codes such as `CN`, `US`, `DE`, case-insensitive in YAML) from a MaxMind `.mmdb` country database loaded with `-geoip-country` (e.g. `GeoLite2-Country.mmdb`). Values inside `country` are OR.
+
+- **Never matches unknowns:** when no country database is attached, or the database returns no `country` record for an IP (including private ranges and private/unallocated addresses), the `country` condition does not match. `serve`, `check` and `replay` print a warning when a policy uses `country` without a database.
+- **Validation and reload:** codes must be 2 letters after trimming and uppercasing (`USA`, `*` or `12` fail compilation). The `.mmdb` file is read fully into memory (no mmap), verified to have a database type containing `country` (an ASN `.mmdb` is refused), and reloaded on `SIGHUP` — a bad file refuses the reload and keeps the old policy and old database serving.
+- **Simulate or replay:** `blink check -country CN` simulates a country without an `.mmdb` (works even without `-ip`); `blink check -geoip-country <file>` and `blink replay -geoip-country <file>` use the real database (replay looks up country from each logged client IP at replay time).
+
 ### `method` — HTTP request method
 
 `method: ["POST", "PUT"]` matches the HTTP method case-insensitively (values are uppercased and validated as HTTP tokens of at most 64 characters at compile time).
@@ -392,6 +413,14 @@ first request fall through to whatever rule sits below it.
 - **CSP change when enabled:** with `-css-probe`, `style-src` in the challenge page's CSP additionally allows `'self'` (so the same-origin stylesheet loads); when disabled, `style-src` stays strictly nonce-only, `/challenge/css-probe.css` returns `404`, and `css_load` is always `false` (so a `css_load: false` rule can match visitors without a CSS cookie, while `css_load: true` never matches).
 - **Threat model and replay:** `css_load` is a *signal*, not proof of personhood — a scripted client can fetch the CSS too. Treat it as a weight or combined factor (`css_load: true` with `method`, `path`, etc.), not as your only line of defence. In the decision log it appears as `css_load` (`true` or omitted when false). Its lifetime defaults to the main pass-cookie lifetime (`-challenge-ttl`, overridable in `challenge.Config` via `CSSCookieTTL`) and its name to `blink_css` (`-css-cookie-name` renames it; it must differ from `blink_pass`).
 
+### `honeypot` — honeypot reputation signal
+
+`honeypot: true` matches requests flagged by blink-gate's honeypot reputation table (either this request visited the trap prefix without a pass cookie, or its IPv4 `/24` / IPv6 `/64` prefix visited a trap within `-honeypot-ttl`). `honeypot: false` matches requests that are not currently flagged.
+
+- **Requires `-honeypot` on `blink serve`** to ever be true in production; with `-honeypot` off (the default), the signal is always `false` (so `honeypot: true` never matches while `honeypot: false` matches everyone else).
+- **Pass-cookie exemption is built in:** a request holding a valid challenge pass cookie never matches `honeypot: true`, even on a shared `/24` prefix where another client triggered a trap.
+- **Action is yours to choose:** pair with `weight` + `thresholds` (e.g. `weight: 25`) for graded challenge scoring, or a hard `action: challenge` after a `challenge-pass` rule. Flagged entries carry `"honeypot": true` in the decision log and are replayed by `blink replay` with the flag intact. Full flags and threat model: [`docs/honeypot-and-lists.md`](honeypot-and-lists.md).
+
 ## 5. Actions
 
 | action | Status | Effect |
@@ -422,14 +451,15 @@ These stop the service at startup:
 3. a rule has no `name`, or two rules share one;
 4. a rule has no `match` condition;
 5. a regex or an address does not parse, an `asn` number is outside `1..4294967295`, `method` is not a valid HTTP token, or a header/query key or list is invalid;
+   - also rejected: a `lists:` entry on an in-memory policy (`policy.Parse`), an absolute or escaping/symlink-escaping list path, list files > 4 MiB, non-CIDR lines in a list file, an `ip_list` reference to an undeclared list name, a non-2-letter `country` code, or invalid `-geoip-country` / `-honeypot-*` flag values;
    - also rejected: `action` together with `weight`, `weight` without `thresholds`, invalid `thresholds` (`deny <= challenge` when both > 0, negative values, or both zero), a rule without `action` when `thresholds` is set, a `challenge` block on a non-`challenge` rule or with invalid `method`/`bits`, overlapping or invalid `thresholds.tiers` intervals, an entry with `import` that has other keys or a non-existent/conflicting import, `limits` with `rate_per_min < 1`, `burst < 1`, an unknown `key`/`action`, `max_entries < 256` or `ttl < 1s`;
 6. **an unknown field appears** (for example `defualt` instead of `default`).
 
 Item 6 is on purpose: a failed start is better than a typo that quietly disables a rule.
 
-Warnings only: no `mode` (falls back to shadow), no `default` (falls back to challenge), `enforce_ratio` set while in `shadow` mode. At runtime, `serve` and `check` also warn when a policy uses `asn` without an ASN database loaded.
+Warnings only: no `mode` (falls back to shadow), no `default` (falls back to challenge), `enforce_ratio` set while in `shadow` mode. At runtime, `serve`, `check` and `replay` also warn when a policy uses `asn` without an ASN database loaded or `country` without a country database loaded.
 
-To run only this validation without starting the server, issuing DNS queries or needing `-ip`, use `blink check -validate -policy policy.yaml` (add `-packs-dir`, `-verifiers` and `-geoip-asn` if your deployment uses them; `-geoip-asn` is checked too).
+To run only this validation without starting the server, issuing DNS queries or needing `-ip`, use `blink check -validate -policy policy.yaml` (add `-packs-dir`, `-verifiers`, `-geoip-asn` and `-geoip-country` if your deployment uses them; both database files and all `lists:` files are checked too).
 
 ## 7. A fuller example
 
@@ -498,6 +528,7 @@ One JSON object per request the gate judged.
 | `path`, `path_len` | the path without query string, its first 1024 bytes, and its true length |
 | `http_method` | the request's HTTP method (present on entries logged by v0.6.0+); older logs omit it |
 | `css_load` | `true` when the visitor's CSS-probe cookie verified (omitted when false); requires `-css-probe` |
+| `honeypot` | `true` when the request was flagged by the honeypot table (trap visit or TTL window, with no pass cookie); omitted when false |
 | `score` | the numeric score when a `thresholds` policy scored the request (omitted otherwise) |
 | `verdict`, `rule`, `note` | what was decided, by which rule (or `rate-limit`, `score-deny`, `score-challenge`, `score-default` for those overrides) |
 | `method` | the pass-cookie method (`pow`, `quiz` or `metarefresh`) on cookie-pass entries — not the HTTP method |

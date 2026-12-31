@@ -162,6 +162,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.gate.ServeHTTP(w, r)
 		return
 	}
+	if h.cfg.Gate.Honeypot != nil {
+		if h.cfg.Gate.Honeypot.IsTrapPath(r.URL.Path) || (h.cfg.Gate.Honeypot.Robots() && r.URL.Path == "/robots.txt") {
+			h.gate.ServeHTTP(w, r)
+			return
+		}
+	}
 
 	// Strip nginx auth_request headers that visitors on a direct connection
 	// could otherwise forge to masquerade as /robots.txt or GET.

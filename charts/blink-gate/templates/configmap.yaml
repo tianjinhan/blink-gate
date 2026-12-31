@@ -1,5 +1,5 @@
 {{- include "blink-gate.validate" . -}}
-{{- if or (not .Values.policyConfigMap) (gt (len .Values.packs) 0) }}
+{{- if or (not .Values.policyConfigMap) (gt (len .Values.packs) 0) (gt (len .Values.lists) 0) }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -12,6 +12,10 @@ data:
     {{- .Values.policy | nindent 4 }}
   {{- end }}
   {{- range $name, $content := .Values.packs }}
+  {{ $name }}: |
+    {{- $content | nindent 4 }}
+  {{- end }}
+  {{- range $name, $content := .Values.lists }}
   {{ $name }}: |
     {{- $content | nindent 4 }}
   {{- end }}

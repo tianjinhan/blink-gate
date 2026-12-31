@@ -71,6 +71,24 @@ jobs:
           done
           curl -fsS -A "Mozilla/5.0" http://127.0.0.1:18080/ | grep "blink-gate is working" > /dev/null
           curl -fsS -A "PowHardBot/1.0" http://127.0.0.1:18080/ | grep '"bits":12' > /dev/null
+      - name: Build and start honeypot Compose stack (port 18081)
+        run: |
+          set -euo pipefail
+          BLINK_IMAGE=blink-gate:proxy-e2e docker compose -f examples/honeypot/docker-compose.yml up -d
+          for i in $(seq 1 60); do
+            if curl --max-time 5 -fsS http://127.0.0.1:18081/healthz >/dev/null 2>&1; then
+              echo "honeypot stack is up after ${i}s"
+              break
+            fi
+            if [ "$i" = 60 ]; then
+              echo "honeypot stack did not become healthy in time" >&2
+              BLINK_IMAGE=blink-gate:proxy-e2e docker compose -f examples/honeypot/docker-compose.yml logs --no-color >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          ! curl -fsS -A "Mozilla/5.0" http://127.0.0.1:18081/ | grep -q "/trap/"
+
       - name: Install Playwright and Chromium
         working-directory: e2e
         run: |
@@ -81,6 +99,7 @@ jobs:
         working-directory: e2e
         env:
           BLINK_PROXY_URL: http://127.0.0.1:18080
+          BLINK_HONEYPOT_URL: http://127.0.0.1:18081
         run: npx playwright test
 
       - name: Collect service logs on failure
@@ -88,6 +107,7 @@ jobs:
         run: |
           docker compose -f examples/docker/docker-compose.yml logs --no-color
           docker compose -f examples/proxy/docker-compose.yml logs --no-color
+          BLINK_IMAGE=blink-gate:proxy-e2e docker compose -f examples/honeypot/docker-compose.yml logs --no-color
 
       - uses: actions/upload-artifact@v7
         if: failure()
@@ -101,6 +121,7 @@ jobs:
       - name: Stop Docker Compose stack
         if: always()
         run: |
+          docker compose -f examples/honeypot/docker-compose.yml down -v
           docker compose -f examples/proxy/docker-compose.yml down -v
           docker compose -f examples/docker/docker-compose.yml down -v
 

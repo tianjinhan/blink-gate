@@ -824,7 +824,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Quantiles from blink_decision_duration_seconds buckets (10us–10ms fixed buckets).",
+      "description": "Quantiles from blink_decision_duration_seconds buckets (10us\u201310ms fixed buckets).",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1784,6 +1784,75 @@
         }
       ],
       "id": 29
+    },
+    {
+      "type": "timeseries",
+      "title": "Honeypot trap visits/s",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Trap-path visits per second recorded without a valid pass cookie (blink_honeypot_hits_total). Pass-cookie holders are never counted.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 58
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "fillOpacity": 12,
+            "gradientMode": "none",
+            "spanNulls": true,
+            "axisPlacement": "auto",
+            "showPoints": "never"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum(rate(blink_honeypot_hits_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false,
+          "legendFormat": "trap visits/s"
+        }
+      ],
+      "id": 30
     }
   ]
 }

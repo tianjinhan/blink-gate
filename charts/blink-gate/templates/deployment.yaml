@@ -11,9 +11,9 @@ spec:
       {{- include "blink-gate.selectorLabels" . | nindent 6 }}
   template:
     metadata:
-      {{- if or .Values.podAnnotations (not .Values.policyConfigMap) (gt (len .Values.packs) 0) }}
+      {{- if or .Values.podAnnotations (not .Values.policyConfigMap) (gt (len .Values.packs) 0) (gt (len .Values.lists) 0) }}
       annotations:
-        {{- if or (not .Values.policyConfigMap) (gt (len .Values.packs) 0) }}
+        {{- if or (not .Values.policyConfigMap) (gt (len .Values.packs) 0) (gt (len .Values.lists) 0) }}
         checksum/policy: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
         {{- end }}
         {{- with .Values.podAnnotations }}
@@ -60,6 +60,9 @@ spec:
             {{- with .Values.challenge.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+            {{- with .Values.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.containerPort }}
@@ -88,6 +91,11 @@ spec:
               mountPath: /etc/blink/packs
               readOnly: true
             {{- end }}
+            {{- if gt (len .Values.lists) 0 }}
+            - name: lists
+              mountPath: /etc/blink/lists
+              readOnly: true
+            {{- end }}
             {{- if .Values.verifiers.configMapName }}
             - name: verifiers
               mountPath: /etc/blink/verifiers
@@ -111,6 +119,16 @@ spec:
             name: {{ include "blink-gate.fullname" . }}
             items:
               {{- range $name, $_ := .Values.packs }}
+              - key: {{ $name | quote }}
+                path: {{ $name | quote }}
+              {{- end }}
+        {{- end }}
+        {{- if gt (len .Values.lists) 0 }}
+        - name: lists
+          configMap:
+            name: {{ include "blink-gate.fullname" . }}
+            items:
+              {{- range $name, $_ := .Values.lists }}
               - key: {{ $name | quote }}
                 path: {{ $name | quote }}
               {{- end }}

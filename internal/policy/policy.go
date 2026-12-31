@@ -57,14 +57,15 @@ func (m Mode) Valid() bool { return m == ModeShadow || m == ModeEnforce }
 
 // File is the raw shape of policy.yaml, used only while parsing.
 type File struct {
-	Version      int          `yaml:"version"`
-	Default      Action       `yaml:"default"`
-	Mode         Mode         `yaml:"mode"`
-	EnforceRatio *float64     `yaml:"enforce_ratio"`
-	Thresholds   *Thresholds  `yaml:"thresholds"`
-	Limits       *Limits      `yaml:"limits"`
-	Plugins      []PluginSpec `yaml:"plugins,omitempty"`
-	Rules        []Rule       `yaml:"rules"`
+	Version      int                 `yaml:"version"`
+	Default      Action              `yaml:"default"`
+	Mode         Mode                `yaml:"mode"`
+	EnforceRatio *float64            `yaml:"enforce_ratio"`
+	Thresholds   *Thresholds         `yaml:"thresholds"`
+	Limits       *Limits             `yaml:"limits"`
+	Lists        map[string]ListSpec `yaml:"lists,omitempty"`
+	Plugins      []PluginSpec        `yaml:"plugins,omitempty"`
+	Rules        []Rule              `yaml:"rules"`
 }
 
 type Thresholds struct {
@@ -87,20 +88,23 @@ type Rule struct {
 type Match struct {
 	UA       []string            `yaml:"ua,omitempty"`
 	IP       []string            `yaml:"ip,omitempty"`
+	IPList   []string            `yaml:"ip_list,omitempty"`
 	ASN      []int               `yaml:"asn,omitempty"`
+	Country  []string            `yaml:"country,omitempty"`
 	Path     []string            `yaml:"path,omitempty"`
 	Host     []string            `yaml:"host,omitempty"`
 	Method   []string            `yaml:"method,omitempty"`
 	Headers  map[string][]string `yaml:"headers,omitempty"`
 	Query    map[string][]string `yaml:"query,omitempty"`
 	CSSLoad  *bool               `yaml:"css_load,omitempty"`
+	Honeypot *bool               `yaml:"honeypot,omitempty"`
 	Verified []string            `yaml:"verified,omitempty"`
 }
 
 func matchIsEmpty(m Match) bool {
-	return len(m.UA) == 0 && len(m.IP) == 0 && len(m.ASN) == 0 &&
-		len(m.Path) == 0 && len(m.Host) == 0 && len(m.Method) == 0 &&
-		len(m.Headers) == 0 && len(m.Query) == 0 && m.CSSLoad == nil &&
+	return len(m.UA) == 0 && len(m.IP) == 0 && len(m.IPList) == 0 && len(m.ASN) == 0 &&
+		len(m.Country) == 0 && len(m.Path) == 0 && len(m.Host) == 0 && len(m.Method) == 0 &&
+		len(m.Headers) == 0 && len(m.Query) == 0 && m.CSSLoad == nil && m.Honeypot == nil &&
 		len(m.Verified) == 0
 }
 
@@ -128,7 +132,10 @@ type compiledRule struct {
 	queries   []queryCond
 	cssLoad   *bool
 	ips       []netip.Prefix
+	ipSets    []*cidrSet
 	asns      []int
+	countries []string
+	honeypot  *bool
 	verified  []string
 	plugin    string
 	challenge *ChallengeSpec
@@ -138,10 +145,18 @@ type ASNLookup interface {
 	Lookup(netip.Addr) int
 }
 
+// CountryLookup answers with the ISO 3166-1 alpha-2 country code of an address
+// (or "" when unknown).
+type CountryLookup interface {
+	Country(netip.Addr) string
+}
+
 type Policy struct {
 	verifiers    atomic.Pointer[verify.Set]
 	rdns         RDNSVerifier
 	asn          ASNLookup
+	country      CountryLookup
+	lists        map[string]*cidrSet
 	limiter      *rateLimiter
 	thresholds   *Thresholds
 	tiers        []compiledTier
@@ -208,6 +223,39 @@ func (p *Policy) UseRDNS(v RDNSVerifier) { p.rdns = v }
 func (p *Policy) RDNS() RDNSVerifier     { return p.rdns }
 func (p *Policy) UseASN(l ASNLookup)     { p.asn = l }
 func (p *Policy) ASN() ASNLookup         { return p.asn }
+
+func (p *Policy) UseCountry(c CountryLookup) { p.country = c }
+func (p *Policy) Country() CountryLookup     { return p.country }
+
+// UsesCountry reports whether any rule uses match.country.
+func (p *Policy) UsesCountry() bool {
+	for _, cr := range p.Rules {
+		if len(cr.countries) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// ListNames returns the sorted names of CIDR lists declared in `lists:`.
+func (p *Policy) ListNames() []string {
+	names := make([]string, 0, len(p.lists))
+	for name := range p.lists {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// UsesHoneypot reports whether any rule matches on the honeypot signal.
+func (p *Policy) UsesHoneypot() bool {
+	for _, cr := range p.Rules {
+		if cr.honeypot != nil {
+			return true
+		}
+	}
+	return false
+}
 
 func (p *Policy) UsesASN() bool {
 	for _, cr := range p.Rules {
@@ -426,13 +474,21 @@ func compileFile(f File, hashBytes []byte, verifiers *verify.Set, rootDir string
 		pluginCfg[ps.Name] = ps.Config
 		pluginNames[ps.Name] = true
 	}
+	lists, listHash, err := compileLists(f.Lists, rootDir, allowLocal)
+	if err != nil {
+		return nil, err
+	}
 	hashInput := hashBytes
 	if len(pluginHash) > 0 {
 		hashInput = append(append([]byte(nil), hashBytes...), pluginHash...)
 	}
+	if len(listHash) > 0 {
+		hashInput = append(append([]byte(nil), hashInput...), listHash...)
+	}
 	sum := sha256.Sum256(hashInput)
 	p := &Policy{Version: f.Version, Rules: make([]*compiledRule, 0, len(f.Rules)), hash: hex.EncodeToString(sum[:])}
 	p.verifiers.Store(verifiers)
+	p.lists = lists
 	p.pluginCfg = pluginCfg
 	p.pluginSpecs = resolvedPlugins
 
@@ -549,7 +605,7 @@ func compileFile(f File, hashBytes []byte, verifiers *verify.Set, rootDir string
 			return nil, fmt.Errorf("rule %q has no match condition, so it would catch every request", r.Name)
 		}
 		cr.plugin = rp
-		if err := cr.compileMatch(r.Name, r.Match); err != nil {
+		if err := cr.compileMatch(r.Name, r.Match, lists); err != nil {
 			return nil, err
 		}
 		for _, name := range r.Match.Verified {
@@ -575,7 +631,7 @@ func compileFile(f File, hashBytes []byte, verifiers *verify.Set, rootDir string
 	return p, nil
 }
 
-func (cr *compiledRule) compileMatch(ruleName string, m Match) error {
+func (cr *compiledRule) compileMatch(ruleName string, m Match, lists map[string]*cidrSet) error {
 	for _, expr := range m.UA {
 		re, err := regexp.Compile("(?i)" + expr)
 		if err != nil {
@@ -664,6 +720,36 @@ func (cr *compiledRule) compileMatch(ruleName string, m Match) error {
 		v := *m.CSSLoad
 		cr.cssLoad = &v
 	}
+	if m.Honeypot != nil {
+		v := *m.Honeypot
+		cr.honeypot = &v
+	}
+	seenList := make(map[string]bool, len(m.IPList))
+	for _, ln := range m.IPList {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			return fmt.Errorf("rule %q has an empty ip_list name", ruleName)
+		}
+		set, ok := lists[ln]
+		if !ok {
+			return fmt.Errorf("rule %q references CIDR list %q which is not declared under top-level lists: (available: %s)", ruleName, ln, strings.Join(sortedListNames(lists), ", "))
+		}
+		if !seenList[ln] {
+			seenList[ln] = true
+			cr.ipSets = append(cr.ipSets, set)
+		}
+	}
+	seenCountry := make(map[string]bool, len(m.Country))
+	for _, c := range m.Country {
+		code := strings.ToUpper(strings.TrimSpace(c))
+		if len(code) != 2 || code[0] < 'A' || code[0] > 'Z' || code[1] < 'A' || code[1] > 'Z' {
+			return fmt.Errorf("rule %q has an invalid country code %q (want 2-letter ISO code like CN, US, DE)", ruleName, c)
+		}
+		if !seenCountry[code] {
+			seenCountry[code] = true
+			cr.countries = append(cr.countries, code)
+		}
+	}
 
 	seenASN := make(map[int]bool, len(m.ASN))
 	for _, a := range m.ASN {
@@ -676,6 +762,15 @@ func (cr *compiledRule) compileMatch(ruleName string, m Match) error {
 		}
 	}
 	return nil
+}
+
+func sortedListNames(lists map[string]*cidrSet) []string {
+	names := make([]string, 0, len(lists))
+	for n := range lists {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
 }
 
 func compileListRegex(pats []string) ([]*regexp.Regexp, error) {

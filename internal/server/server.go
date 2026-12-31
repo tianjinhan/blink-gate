@@ -11,6 +11,8 @@
 package server
 
 import (
+	"github.com/tianjinhan/blink-gate/internal/honeypot"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -48,6 +50,10 @@ type Config struct {
 	// path to whatever address they are given, so the gate has to answer on
 	// paths it did not choose.
 	AnyPath bool
+	// Honeypot, when non-nil, records visits to the trap prefix (from clients
+	// without a valid pass cookie) into a bounded TTL reputation table and feeds
+	// the flag into match.honeypot policy rules.
+	Honeypot *honeypot.Tracker
 }
 
 // Handler returns a handler serving /check, /healthz and optionally /metrics.
@@ -69,6 +75,19 @@ func Handler(c Config) http.Handler {
 	// "/" is the catch-all: it covers the exact /check as well as
 	// /check/<path> and, in any-path mode, every other path. The two exact
 	// registrations above still take precedence.
+	if c.Honeypot != nil {
+		mux.Handle(c.Honeypot.Prefix(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ServeHoneypotTrap(c, w, r)
+		}))
+		if c.Honeypot.Robots() {
+			mux.HandleFunc("/robots.txt", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				_, _ = io.WriteString(w, "User-agent: *\nDisallow: "+c.Honeypot.Prefix()+"\nAllow: /\n")
+			})
+		}
+	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if !c.AnyPath && r.URL.Path != "/check" {
 			http.NotFound(w, r)
@@ -131,6 +150,19 @@ func Evaluate(c Config, r *http.Request) CheckResult {
 		}
 	}
 
+	now := time.Now()
+	if c.Honeypot != nil {
+		if passMethod == "" {
+			if c.Honeypot.IsTrapPath(req.Path) && c.Honeypot.Record(client, now) && c.Metrics != nil {
+				c.Metrics.ObserveHoneypot()
+			}
+			req.Honeypot = c.Honeypot.Flagged(client, now)
+		} else {
+			// Valid pass cookie: never flag or penalise on honeypot signals.
+			req.Honeypot = false
+		}
+	}
+
 	v := p.Decide(req)
 
 	// The verdict is always computed; enforcement is a second decision, taken
@@ -171,6 +203,7 @@ func Evaluate(c Config, r *http.Request) CheckResult {
 		}
 		entry.HTTPMethod = req.Method
 		entry.CSSLoad = req.CSSLoad
+		entry.Honeypot = req.Honeypot
 		if v.Scored {
 			score := v.Score
 			entry.Score = &score
@@ -437,4 +470,20 @@ func cut(s string, n int) string {
 func ClientIP(r *http.Request, trusted []netip.Prefix) netip.Addr {
 	client, _ := clientIP(r, trusted)
 	return client
+}
+
+// ServeHoneypotTrap serves a fixed, tiny, non-recursive decoy page for a honeypot
+// path. It runs the normal Evaluate pipeline first (so the visit is recorded in
+// the reputation table, metrics and decision log) and never calls the upstream.
+// The response contains no links, no scripts and no external resources.
+func ServeHoneypotTrap(c Config, w http.ResponseWriter, r *http.Request) {
+	_ = Evaluate(c, r)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Document index</title></head><body><h1>Document index</h1><p>This directory listing is temporarily unavailable.</p></body></html>`)
 }

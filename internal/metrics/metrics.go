@@ -48,6 +48,7 @@ type Registry struct {
 	chalPassHits atomic.Uint64
 	chalQuizHits atomic.Uint64
 	chalMetaHits atomic.Uint64
+	hpHits       atomic.Uint64
 
 	rules atomic.Int64
 	mode  atomic.Value // string
@@ -87,6 +88,13 @@ var latencyBucketLE = [10]string{
 func New() *Registry { return &Registry{} }
 
 // Observe records one decision.
+// ObserveHoneypot counts a trap-path visit that did not present a valid pass cookie.
+func (r *Registry) ObserveHoneypot() {
+	if r != nil {
+		r.hpHits.Add(1)
+	}
+}
+
 func (r *Registry) Observe(verdict, rule string, enforced bool, d time.Duration) {
 	if r == nil {
 		return
@@ -309,6 +317,10 @@ func (r *Registry) Write(w io.Writer) error {
 	if m, ok := r.mode.Load().(string); ok && m != "" {
 		fmt.Fprintf(&b, "blink_policy_mode{mode=\"%s\"} 1\n", label(m))
 	}
+
+	b.WriteString("# HELP blink_honeypot_hits_total Trap-path visits recorded without a valid pass cookie.\n")
+	b.WriteString("# TYPE blink_honeypot_hits_total counter\n")
+	fmt.Fprintf(&b, "blink_honeypot_hits_total %d\n", r.hpHits.Load())
 
 	_, err := io.WriteString(w, b.String())
 	return err
