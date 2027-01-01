@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -90,11 +92,13 @@ const brandCSSTemplate = `/* Appended after the theme stylesheet, in the same <s
 
 func cmdBrand(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: blink brand init <dir> [-force] | blink brand preview <dir> [-listen 127.0.0.1:19140]")
+		return &exitError{code: 2, err: errors.New("usage: blink brand init <dir> [-force] | blink brand lint <dir> [-json] | blink brand preview <dir> [-listen 127.0.0.1:19140]")}
 	}
 	switch args[0] {
 	case "init":
 		return cmdBrandInit(args[1:])
+	case "lint":
+		return cmdBrandLint(args[1:])
 	case "preview":
 		return cmdBrandPreview(args[1:])
 	case "-h", "--help", "help":
@@ -102,6 +106,9 @@ func cmdBrand(args []string) error {
 
   blink brand init <dir>       write a working pack: brand.yaml, override.css and
                                the three built-in illustrations, ready to edit
+  blink brand lint <dir>       validate a pack offline without serving it
+                               (-json prints machine-readable JSON; exit 0 on
+                               pass, 1 on invalid pack, 2 on usage error)
   blink brand preview <dir>    serve the pack on loopback with the three states
                                and a button that runs a real check
 
@@ -109,8 +116,95 @@ Serve a pack with: blink serve -challenge -challenge-brand-dir <dir> ...
 `)
 		return nil
 	default:
-		return fmt.Errorf("brand: unknown subcommand %q (want init or preview)", args[0])
+		return &exitError{code: 2, err: fmt.Errorf("brand: unknown subcommand %q (want init, lint or preview)", args[0])}
 	}
+}
+
+// brandLintReport is the machine-readable result of `blink brand lint -json`.
+type brandLintReport struct {
+	OK               bool           `json:"ok"`
+	Dir              string         `json:"dir"`
+	Theme            string         `json:"theme"` // "" means the server's configured theme
+	Lang             string         `json:"lang"`  // "" means browser language negotiation
+	Images           []string       `json:"images"`
+	OverrideCSSBytes int            `json:"override_css_bytes"`
+	CopyOverrides    map[string]int `json:"copy_overrides"`
+	Error            string         `json:"error,omitempty"`
+}
+
+func cmdBrandLint(args []string) error {
+	fs := flag.NewFlagSet("brand lint", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "print the validation result as JSON to stdout")
+	if err := fs.Parse(permuteArgs(fs, args)); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return &exitError{code: 2, err: err}
+	}
+	if fs.NArg() != 1 || strings.TrimSpace(fs.Arg(0)) == "" {
+		return &exitError{code: 2, err: errors.New("usage: blink brand lint <dir> [-json]")}
+	}
+	dir := fs.Arg(0)
+	b, err := challenge.LoadBrand(dir)
+	if err != nil {
+		if *asJSON {
+			_ = json.NewEncoder(os.Stdout).Encode(brandLintReport{OK: false, Dir: dir, Images: []string{}, CopyOverrides: map[string]int{}, Error: err.Error()})
+		}
+		return err
+	}
+
+	images := make([]string, 0, len(b.Images))
+	for name := range b.Images {
+		images = append(images, name)
+	}
+	sort.Strings(images)
+	overrides := make(map[string]int, len(b.Strings))
+	for lang, m := range b.Strings {
+		overrides[lang] = len(m)
+	}
+	rep := brandLintReport{
+		OK:               true,
+		Dir:              b.Dir,
+		Theme:            b.Theme,
+		Lang:             b.Lang,
+		Images:           images,
+		OverrideCSSBytes: len(b.CSS),
+		CopyOverrides:    overrides,
+	}
+	if *asJSON {
+		return json.NewEncoder(os.Stdout).Encode(rep)
+	}
+
+	theme := rep.Theme
+	if theme == "" {
+		theme = "server default"
+	}
+	lang := rep.Lang
+	if lang == "" {
+		lang = "browser negotiation"
+	}
+	imgLabel := strings.Join(images, ", ")
+	if imgLabel == "" {
+		imgLabel = "none (all built-in)"
+	}
+	langs := make([]string, 0, len(overrides))
+	for l := range overrides {
+		langs = append(langs, l)
+	}
+	sort.Strings(langs)
+	parts := make([]string, 0, len(langs))
+	for _, l := range langs {
+		parts = append(parts, fmt.Sprintf("%s (%d keys)", l, overrides[l]))
+	}
+	copyLabel := strings.Join(parts, ", ")
+	if copyLabel == "" {
+		copyLabel = "none"
+	}
+	fmt.Printf("brand pack OK: %s\n", rep.Dir)
+	fmt.Printf("  theme: %s; lang: %s\n", theme, lang)
+	fmt.Printf("  custom images: %s\n", imgLabel)
+	fmt.Printf("  override.css: %d bytes; copy overrides: %s\n", rep.OverrideCSSBytes, copyLabel)
+	return nil
 }
 
 func cmdBrandInit(args []string) error {

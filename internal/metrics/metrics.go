@@ -50,6 +50,17 @@ type Registry struct {
 	chalMetaHits atomic.Uint64
 	hpHits       atomic.Uint64
 
+	penDeny       atomic.Uint64
+	penChallenge  atomic.Uint64
+	penHoneypot   atomic.Uint64
+	penRateLimit  atomic.Uint64
+	penChallengeF atomic.Uint64
+	escChallenge  atomic.Uint64
+	escDeny       atomic.Uint64
+	banAdd        atomic.Uint64
+	banRemove     atomic.Uint64
+	banReject     atomic.Uint64
+
 	rules atomic.Int64
 	mode  atomic.Value // string
 
@@ -61,6 +72,61 @@ type Registry struct {
 	// VerifiersStats, when set, is called at scrape time to report the range
 	// table snapshot date and provider count currently in force.
 	VerifiersStats func() (generated time.Time, providers int)
+	// BehaviorStats, when set, returns the number of active (non-decayed)
+	// behavior-ledger clients in the currently active policy.
+	BehaviorStats func() int
+	// BanStats, when set, returns the active manual-ban count by action
+	// (deny, challenge) at scrape time.
+	BanStats func() (deny, challenge int)
+}
+
+// ObservePenalty implements policy.RuntimeObserver for behavior penalty
+// sources. Unknown labels are ignored so label cardinality stays bounded.
+func (r *Registry) ObservePenalty(source string) {
+	if r == nil {
+		return
+	}
+	switch source {
+	case "deny":
+		r.penDeny.Add(1)
+	case "challenge":
+		r.penChallenge.Add(1)
+	case "honeypot":
+		r.penHoneypot.Add(1)
+	case "rate_limit":
+		r.penRateLimit.Add(1)
+	case "challenge_fail":
+		r.penChallengeF.Add(1)
+	}
+}
+
+// ObserveEscalation counts behavior threshold escalations by resulting action.
+func (r *Registry) ObserveEscalation(to string) {
+	if r == nil {
+		return
+	}
+	switch to {
+	case "challenge":
+		r.escChallenge.Add(1)
+	case "deny":
+		r.escDeny.Add(1)
+	}
+}
+
+// ObserveBanEvent counts manual-ban administration outcomes. count is the
+// number of bans affected (useful for `unban -all`).
+func (r *Registry) ObserveBanEvent(event string, count uint64) {
+	if r == nil || count == 0 {
+		return
+	}
+	switch event {
+	case "add":
+		r.banAdd.Add(count)
+	case "remove":
+		r.banRemove.Add(count)
+	case "reject":
+		r.banReject.Add(count)
+	}
 }
 
 // Histogram buckets for one decision, chosen around microsecond loopback calls
@@ -321,6 +387,42 @@ func (r *Registry) Write(w io.Writer) error {
 	b.WriteString("# HELP blink_honeypot_hits_total Trap-path visits recorded without a valid pass cookie.\n")
 	b.WriteString("# TYPE blink_honeypot_hits_total counter\n")
 	fmt.Fprintf(&b, "blink_honeypot_hits_total %d\n", r.hpHits.Load())
+
+	b.WriteString("# HELP blink_behavior_entries Active clients currently tracked in the behavior penalty ledger.\n")
+	b.WriteString("# TYPE blink_behavior_entries gauge\n")
+	var behaviorEntries int
+	if r.BehaviorStats != nil {
+		behaviorEntries = r.BehaviorStats()
+	}
+	fmt.Fprintf(&b, "blink_behavior_entries %d\n", behaviorEntries)
+
+	b.WriteString("# HELP blink_behavior_penalties_total Behavior penalty events applied to the ledger, by penalty source.\n")
+	b.WriteString("# TYPE blink_behavior_penalties_total counter\n")
+	fmt.Fprintf(&b, "blink_behavior_penalties_total{source=\"deny\"} %d\n", r.penDeny.Load())
+	fmt.Fprintf(&b, "blink_behavior_penalties_total{source=\"challenge\"} %d\n", r.penChallenge.Load())
+	fmt.Fprintf(&b, "blink_behavior_penalties_total{source=\"honeypot\"} %d\n", r.penHoneypot.Load())
+	fmt.Fprintf(&b, "blink_behavior_penalties_total{source=\"rate_limit\"} %d\n", r.penRateLimit.Load())
+	fmt.Fprintf(&b, "blink_behavior_penalties_total{source=\"challenge_fail\"} %d\n", r.penChallengeF.Load())
+
+	b.WriteString("# HELP blink_behavior_escalations_total Decisions escalated by a behavior threshold, by resulting action.\n")
+	b.WriteString("# TYPE blink_behavior_escalations_total counter\n")
+	fmt.Fprintf(&b, "blink_behavior_escalations_total{to=\"challenge\"} %d\n", r.escChallenge.Load())
+	fmt.Fprintf(&b, "blink_behavior_escalations_total{to=\"deny\"} %d\n", r.escDeny.Load())
+
+	b.WriteString("# HELP blink_manual_bans Active unexpired manual bans at scrape time, by action.\n")
+	b.WriteString("# TYPE blink_manual_bans gauge\n")
+	var banDeny, banChal int
+	if r.BanStats != nil {
+		banDeny, banChal = r.BanStats()
+	}
+	fmt.Fprintf(&b, "blink_manual_bans{action=\"deny\"} %d\n", banDeny)
+	fmt.Fprintf(&b, "blink_manual_bans{action=\"challenge\"} %d\n", banChal)
+
+	b.WriteString("# HELP blink_manual_bans_total Manual ban administration events (adds, removals and rejected targets/parameters).\n")
+	b.WriteString("# TYPE blink_manual_bans_total counter\n")
+	fmt.Fprintf(&b, "blink_manual_bans_total{event=\"add\"} %d\n", r.banAdd.Load())
+	fmt.Fprintf(&b, "blink_manual_bans_total{event=\"remove\"} %d\n", r.banRemove.Load())
+	fmt.Fprintf(&b, "blink_manual_bans_total{event=\"reject\"} %d\n", r.banReject.Load())
 
 	_, err := io.WriteString(w, b.String())
 	return err

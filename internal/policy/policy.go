@@ -172,6 +172,7 @@ type Policy struct {
 	limiter      *rateLimiter
 	behavior     *compiledBehavior
 	bans         *banTable
+	runtimeObs   atomic.Pointer[runtimeObserverBox]
 	thresholds   *Thresholds
 	tiers        []compiledTier
 	scoring      bool

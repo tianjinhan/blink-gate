@@ -52,7 +52,7 @@ import (
 )
 
 // version is injected at build time: -ldflags "-X main.version=v0.1.0"
-var version = "0.10.3"
+var version = "0.10.4"
 
 // defaultVerifiersMaxAge is how old a range-table snapshot may get before
 // `serve` and `verifiers` suggest running `make verifiers`.
@@ -102,10 +102,25 @@ func main() {
 	}
 
 	if err != nil {
+		var ee *exitError
+		if errors.As(err, &ee) {
+			fmt.Fprintf(os.Stderr, "error: %v\n", ee.err)
+			os.Exit(ee.code)
+		}
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
 }
+
+// exitError carries an explicit process exit code for subcommands that
+// distinguish usage mistakes (2) from validation failures (1).
+type exitError struct {
+	code int
+	err  error
+}
+
+func (e *exitError) Error() string { return e.err.Error() }
+func (e *exitError) Unwrap() error { return e.err }
 
 func usage() {
 	fmt.Print(`blink-gate — a policy-based gate in front of nginx
@@ -120,7 +135,7 @@ Subcommands:
   admin     query or operate a running server over its local -admin-socket (status, rules, bans, ban, unban, reset)
   verifiers list providers usable in verified rules (range table and reverse DNS)
   builtins  list built-in rule fragments, or print one by name (blink builtins ai-training-deny)
-  brand     create or preview an appearance pack for the challenge page
+  brand     create, lint or preview an appearance pack for the challenge page
   robots2policy  convert a robots.txt User-agent group's Disallow/Allow rules into a policy YAML
   schema    print the JSON Schema (Draft 2020-12) for policy.yaml (-out <file> to write atomically)
   check -doctor  offline audit of policy + server flags (pass-cookie loop, key perms, trusted-proxies); -doctor-json
@@ -305,6 +320,30 @@ func cmdServe(args []string) error {
 	}
 	store := policy.NewStore(p)
 	reg := metrics.New()
+	p.SetRuntimeObserver(reg)
+	reg.BehaviorStats = func() int {
+		cur := store.Get()
+		if cur == nil {
+			return 0
+		}
+		return cur.BehaviorTracked()
+	}
+	reg.BanStats = func() (int, int) {
+		cur := store.Get()
+		if cur == nil {
+			return 0, 0
+		}
+		var deny, chal int
+		for _, mb := range cur.ManualBans() {
+			switch mb.Action {
+			case policy.ActionDeny:
+				deny++
+			case policy.ActionChallenge:
+				chal++
+			}
+		}
+		return deny, chal
+	}
 	reg.SetPolicy(len(p.Rules), string(p.Mode))
 	reg.LogStats = func() (dropped, writeErrors uint64) {
 		return lg.Dropped(), lg.WriteErrors()

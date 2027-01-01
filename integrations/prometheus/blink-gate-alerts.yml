@@ -85,3 +85,23 @@ groups:
         annotations:
           summary: "blink-gate reverse-DNS lookups are being dropped"
           description: "Reverse-DNS queue or cache is full and dropping lookups; providers without published ranges may fall back or fail verification. Check resolver health."
+  - name: blink-gate.runtime
+    interval: 30s
+    rules:
+      - alert: BlinkGateBehaviorEscalationStorm
+        expr: sum by (job, instance) (rate(blink_behavior_escalations_total[5m])) > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "blink-gate behavior-escalated verdicts above 1/s on {{ $labels.instance }}"
+          description: "Behavior thresholds escalated more than 1 verdict per second for 10 minutes on {{ $labels.instance }}. A client group (or shared prefix under key: ip_prefix) is repeatedly hitting behavior thresholds; inspect top behavior-deny / behavior-challenge rules in the decision log and check thresholds or penalties."
+
+      - alert: BlinkGateManualBanRejected
+        expr: sum by (job, instance) (increase(blink_manual_bans_total{event="reject"}[10m])) > 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "blink-gate rejected repeated manual ban requests on {{ $labels.instance }}"
+          description: "More than 5 manual ban/unban operations were rejected in 10 minutes on {{ $labels.instance }}. Likely causes: a script sending invalid targets or IPv4-mapped prefixes shorter than /96, invalid TTL/action values, or a full manual-ban table (4096 active entries)."

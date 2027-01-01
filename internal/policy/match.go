@@ -90,11 +90,12 @@ func (p *Policy) DecideAt(r Request, now time.Time) Verdict {
 func (p *Policy) applyBehavior(r Request, now time.Time, v Verdict) Verdict {
 	b := p.behavior
 	delta := 0.0
-	var labels []string
+	var labels, sources []string
 	addPart := func(w int, label string) {
 		if w > 0 {
 			delta += float64(w)
 			labels = append(labels, fmt.Sprintf("%s(+%d)", label, w))
+			sources = append(sources, label)
 		}
 	}
 	seenEv := make(map[string]bool, len(r.Events))
@@ -122,7 +123,13 @@ func (p *Policy) applyBehavior(r Request, now time.Time, v Verdict) Verdict {
 	key := b.keyFor(r.IP)
 	s := b.table.decayOnly(key, now, b.halfLifeSec)
 	if delta > 0 {
-		s, _ = b.table.add(key, delta, now, b.halfLifeSec, strings.Join(labels, ","), b.perShard)
+		var ok bool
+		s, ok = b.table.add(key, delta, now, b.halfLifeSec, strings.Join(labels, ","), b.perShard)
+		if ok {
+			for _, src := range sources {
+				p.observePenalty(src)
+			}
+		}
 	}
 	bs := math.Round(s*100) / 100
 	v.BehaviorScore = &bs
@@ -136,9 +143,11 @@ func (p *Policy) applyBehavior(r Request, now time.Time, v Verdict) Verdict {
 			Note:  fmt.Sprintf("behavior score %.1f >= deny threshold %d (%s)", bs, b.denyThresh, why),
 			Score: v.Score, Scored: v.Scored, Simulated: v.Simulated, BehaviorScore: &bs,
 		}
+		p.observeEscalation("deny")
 		return out
 	}
 	if b.chalThresh > 0 && s >= float64(b.chalThresh) && v.Action == ActionAllow {
+		p.observeEscalation("challenge")
 		return Verdict{
 			Action: ActionChallenge, Rule: "behavior-challenge",
 			Note:  fmt.Sprintf("behavior score %.1f >= challenge threshold %d (%s)", bs, b.chalThresh, why),

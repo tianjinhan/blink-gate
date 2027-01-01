@@ -15,6 +15,7 @@ blink serve -challenge -challenge-key-file /etc/blink/challenge.key \
 
 ```bash
 blink brand init /etc/blink/brand     # writes a working pack to edit
+blink brand lint /etc/blink/brand     # validates the pack offline (exit 1 if bad)
 blink brand preview /etc/blink/brand  # three states on http://127.0.0.1:19140
 ```
 
@@ -23,6 +24,27 @@ illustrations, so the pack it produces already renders and can be edited one
 file at a time. `blink brand preview` runs the real handler on loopback with a
 throwaway signing key, adds a Working / Done / Fail switch plus a button that
 performs a genuine proof of work, and prints what it loaded.
+
+## Offline check with `blink brand lint`
+
+`blink brand lint <dir>` runs the exact same loader and validator that `blink serve` and `SIGHUP` run, without starting a server, reading a signing key or binding a socket. Use it in a deploy script or CI step before copying a pack into place and reloading blink:
+
+```bash
+blink brand lint /srv/blink/brand-candidate            # human-readable summary
+blink brand lint /srv/blink/brand-candidate -json      # one JSON object on stdout
+```
+
+It checks `brand.yaml` (known keys, theme, languages, copy keys, URL schemes and control characters), `override.css` (size and sequences that could break out of `<style>`), image files (magic bytes, dimensions and size) and symlink/`..` paths that resolve outside the pack directory. Missing optional files are fine: a directory with only `override.css` still passes.
+
+Exit codes:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | The pack loaded cleanly (`-h` also exits `0`). |
+| `1` | The pack failed validation or the directory could not be read. With `-json`, stdout still holds valid JSON with `ok: false` and an `error` message, while the human-readable error goes to stderr. |
+| `2` | Usage error (missing or extra positional argument, unknown flag, or unknown `blink brand` subcommand). Nothing is written to stdout in JSON mode. |
+
+On a valid pack `-json` prints `ok`, the symlink-resolved `dir`, `theme` (empty string when the pack leaves it to the server), `lang` (empty string for browser language negotiation), the sorted list of custom `images` (`working`, `done`, `fail`), `override_css_bytes` and `copy_overrides` (language to overridden key count).
 
 ## Directory layout
 

@@ -354,6 +354,56 @@ func (t *behaviorTable) reset(target *netip.Prefix) int {
 	return removed
 }
 
+// RuntimeObserver receives bounded-label runtime events from a Policy. It is
+// inherited across SIGHUP reloads so counters do not reset when rules change.
+type RuntimeObserver interface {
+	ObservePenalty(source string)
+	ObserveEscalation(to string)
+	ObserveBanEvent(event string, count uint64)
+}
+
+type runtimeObserverBox struct{ obs RuntimeObserver }
+
+// SetRuntimeObserver attaches the observer used for penalty, escalation and
+// manual-ban events. Safe to call before serving starts or on a live policy.
+func (p *Policy) SetRuntimeObserver(o RuntimeObserver) {
+	if p == nil {
+		return
+	}
+	if o == nil {
+		p.runtimeObs.Store(nil)
+		return
+	}
+	p.runtimeObs.Store(&runtimeObserverBox{obs: o})
+}
+
+func (p *Policy) observePenalty(source string) {
+	if p == nil {
+		return
+	}
+	if b := p.runtimeObs.Load(); b != nil {
+		b.obs.ObservePenalty(source)
+	}
+}
+
+func (p *Policy) observeEscalation(to string) {
+	if p == nil {
+		return
+	}
+	if b := p.runtimeObs.Load(); b != nil {
+		b.obs.ObserveEscalation(to)
+	}
+}
+
+func (p *Policy) observeBanEvent(event string, count uint64) {
+	if p == nil || count == 0 {
+		return
+	}
+	if b := p.runtimeObs.Load(); b != nil {
+		b.obs.ObserveBanEvent(event, count)
+	}
+}
+
 // ManualBan is a runtime temporary block or challenge entry added via the
 // local admin socket (in-memory only; cleared on process restart).
 type ManualBan struct {
@@ -525,6 +575,7 @@ func (p *Policy) InheritRuntimeFrom(prev *Policy) {
 	if p == nil || prev == nil {
 		return
 	}
+	p.runtimeObs.Store(prev.runtimeObs.Load())
 	if p.behavior != nil && prev.behavior != nil {
 		p.behavior.table = prev.behavior.table
 	}
@@ -538,6 +589,7 @@ func (p *Policy) InheritRuntimeFrom(prev *Policy) {
 func (p *Policy) AddManualBan(target string, action Action, reason, ttl string) (ManualBan, error) {
 	pfx, err := ParseBanTarget(target)
 	if err != nil {
+		p.observeBanEvent("reject", 1)
 		return ManualBan{}, err
 	}
 	d, err := time.ParseDuration(strings.TrimSpace(ttl))
@@ -545,31 +597,46 @@ func (p *Policy) AddManualBan(target string, action Action, reason, ttl string) 
 		if strings.TrimSpace(ttl) == "" {
 			d = 30 * time.Minute
 		} else {
+			p.observeBanEvent("reject", 1)
 			return ManualBan{}, fmt.Errorf("invalid ban ttl %q: %w", ttl, err)
 		}
 	}
-	if p.bans == nil {
+	if p == nil || p.bans == nil {
+		p.observeBanEvent("reject", 1)
 		return ManualBan{}, fmt.Errorf("manual ban table unavailable on uncompiled policy")
 	}
-	return p.bans.add(pfx, action, reason, d, time.Now())
+	mb, err := p.bans.add(pfx, action, reason, d, time.Now())
+	if err != nil {
+		p.observeBanEvent("reject", 1)
+		return ManualBan{}, err
+	}
+	p.observeBanEvent("add", 1)
+	return mb, nil
 }
 
 func (p *Policy) RemoveManualBan(target string) (bool, error) {
 	pfx, err := ParseBanTarget(target)
 	if err != nil {
+		p.observeBanEvent("reject", 1)
 		return false, err
 	}
-	if p.bans == nil {
+	if p == nil || p.bans == nil {
 		return false, nil
 	}
-	return p.bans.remove(pfx), nil
+	removed := p.bans.remove(pfx)
+	if removed {
+		p.observeBanEvent("remove", 1)
+	}
+	return removed, nil
 }
 
 func (p *Policy) ClearManualBans() int {
 	if p == nil || p.bans == nil {
 		return 0
 	}
-	return p.bans.clear()
+	n := p.bans.clear()
+	p.observeBanEvent("remove", uint64(n))
+	return n
 }
 
 func (p *Policy) ManualBans() []ManualBan {
@@ -630,6 +697,9 @@ func (p *Policy) RecordExternalEvent(ip netip.Addr, event string, now time.Time)
 		return 0
 	}
 	key := b.keyFor(ip)
-	s, _ := b.table.add(key, float64(weight), now, b.halfLifeSec, event, b.perShard)
+	s, ok := b.table.add(key, float64(weight), now, b.halfLifeSec, event, b.perShard)
+	if ok {
+		p.observePenalty("challenge_fail")
+	}
 	return s
 }

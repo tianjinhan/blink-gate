@@ -3,6 +3,15 @@
 Notable changes to blink-gate are recorded here. Entries follow the release tags on GitHub. Tag-triggered releases read their notes from `docs/releases/<tag>.md` when that file exists, and fall back to GitHub-generated notes otherwise.
 
 
+## [0.10.4] - 2027-01-01
+
+### Added
+- Prometheus metrics for the `behavior:` penalty ledger and manual admin bans (five new metric families, all exported with zero values before first use so PromQL `rate`/`increase` works immediately): `blink_behavior_entries` (gauge of active non-decayed clients in the ledger, `0` when `behavior:` is off), `blink_behavior_penalties_total{source}` (`deny`, `challenge`, `honeypot`, `rate_limit`, `challenge_fail`; counted only when a penalty is written to the ledger, never for pass-cookie holders or `exempt_paths`), `blink_behavior_escalations_total{to}` (`challenge` / `deny`, counted per decision a behavior threshold escalates), `blink_manual_bans{action}` (gauge of unexpired manual bans at scrape time) and `blink_manual_bans_total{event}` (`add`, `remove` counting bans actually removed including `unban -all`, and `reject` for rejected add/unban targets or parameters such as mapped prefixes shorter than `/96`, invalid TTL/action or a full 4096-entry table). Bounded labels only (unknown observer labels are dropped). Counters and the observer hook survive `SIGHUP` policy reloads via `InheritRuntimeFrom` (even when a reload newly enables `behavior:`), and policy hashes/verdicts are unchanged.
+- `blink brand lint <dir>` offline appearance-pack validator: runs the same `challenge.LoadBrand` checks used by `serve` and `SIGHUP` (brand.yaml schema/copy/URL rules, `override.css` size and forbidden sequences, image magic bytes/dimensions/size, and symlink/`..` containment) with no server, signing key or socket. Supports `-json` on either side of the directory for pure-stdout JSON (both pass and fail results), and explicit exit codes `0` (valid), `1` (invalid pack or unreadable directory) and `2` (usage error).
+- Prometheus alerts (`blink-gate.runtime` group in `integrations/prometheus/blink-gate-alerts.yml`): `BlinkGateBehaviorEscalationStorm` (per-instance behavior-escalated verdict rate above 1/s for 10m) and `BlinkGateManualBanRejected` (more than 5 rejected manual ban/unban operations in 10m). Validated with `promtool check rules` (Prometheus v3.17.0, 11 rules).
+- Grafana dashboard row `Behavior penalties and manual bans` in `integrations/grafana/blink-gate-overview.json` with eight panels covering all five new metric families. Existing `observability_test.go` checks confirm every exported family is visualised and every alert references an exported metric and label.
+- Docs: tightened wording across README and the policy docs; no behaviour change.
+
 ## [0.10.3] - 2026-12-31
 
 ### Fixed
@@ -215,6 +224,7 @@ Notable changes to blink-gate are recorded here. Entries follow the release tags
 - `/check` and `/healthz` HTTP endpoints designed for nginx `auth_request`, returning `200`/`401`/`403` in enforce mode.
 - JSONL decision log and single static Go binary with no runtime dependencies.
 
+[0.10.4]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.10.4
 [0.10.3]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.10.3
 [0.10.2]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.10.2
 [0.10.1]: https://github.com/tianjinhan/blink-gate/releases/tag/v0.10.1

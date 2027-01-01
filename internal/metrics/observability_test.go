@@ -41,6 +41,18 @@ func sampleRegistry(t *testing.T) (string, map[string]map[string]bool, []string)
 	reg.VerifiersStats = func() (time.Time, int) {
 		return time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC), 12
 	}
+	reg.BehaviorStats = func() int { return 6 }
+	reg.BanStats = func() (int, int) { return 2, 1 }
+	reg.ObservePenalty("deny")
+	reg.ObservePenalty("challenge")
+	reg.ObservePenalty("honeypot")
+	reg.ObservePenalty("rate_limit")
+	reg.ObservePenalty("challenge_fail")
+	reg.ObserveEscalation("challenge")
+	reg.ObserveEscalation("deny")
+	reg.ObserveBanEvent("add", 3)
+	reg.ObserveBanEvent("remove", 1)
+	reg.ObserveBanEvent("reject", 1)
 	var buf bytes.Buffer
 	if err := reg.Write(&buf); err != nil {
 		t.Fatal(err)
