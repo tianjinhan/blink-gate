@@ -18,13 +18,7 @@ It started as the gate in front of my own site, where it has been running in `sh
 
 nginx sends each page request to `GET /check` through `auth_request`, with the visitor's address, User-Agent and path. blink-gate walks the policy top-down and returns the first rule that matches.
 
-```
-visitor → nginx → /check → 200 allow | 401 challenge | 403 deny
-                       ↓
-           200: proxy to the site
-           401: hand over to your challenge endpoint
-           403: refused here, the page is never read
-```
+<img src="assets/drawings/how-a-request-is-judged.en.png" width="960" alt="Hand-drawn card: a request goes visitor → nginx → /check, and leaves as 200 allow, 401 challenge or 403 deny">
 
 The service is one static binary, about 13 MB stripped, with no runtime dependency and no database.
 
@@ -44,10 +38,7 @@ The challenge page is one card: a mascot, a progress bar, one line of copy, one 
 
 It has three states, and each one swaps the mascot and the accent colour:
 
-| Working | Passed | Failed |
-| --- | --- | --- |
-| <img src="assets/screenshots/challenge-working.png" width="230" alt="Challenge card while the proof of work runs"> | <img src="assets/screenshots/challenge-passed.png" width="230" alt="Challenge card after the visitor passes"> | <img src="assets/screenshots/challenge-failed.png" width="230" alt="Challenge card after the check gives up"> |
-| The puzzle runs in the browser; the bar and the hash rate move while it does. | The answer was accepted and the pass cookie is set; about 0.7 s later the visitor is back on the page they asked for. | After the last retry the page stops and offers a fresh ticket, or the quiz instead. |
+<img src="assets/drawings/three-states.en.png" width="960" alt="Hand-drawn card: the working, passed and failed states of the challenge page, with the retry loop back to working">
 
 <img src="assets/screenshots/challenge-flow.gif" width="430" alt="One check, from solving to passing">
 
@@ -463,6 +454,8 @@ The page and the nginx wiring were run against nginx 1.18: `401` becomes the pag
 ## Built-in challenge page (opt-in)
 
 Turn on `-challenge` and the same binary serves its own challenge pages, verifies what visitors submit, and signs its own cookies — nothing extra to install and no database. It is off by default; without `-challenge` blink-gate behaves exactly as above.
+
+<img src="assets/drawings/pass-cookie.en.png" width="960" alt="Hand-drawn card: 401, POST /challenge/verify, Set-Cookie blink_pass, the next 200, and key rotation">
 
 ```bash
 # 32-byte base64 key, written once by you and readable only by the service user

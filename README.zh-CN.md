@@ -14,9 +14,7 @@
 
 nginx 通过 `auth_request` 把每个页面请求发给 `GET /check`，带上访客地址、UA 和路径。blink-gate 从上往下扫策略，命中第一条规则就返回结论。
 
-```
-访客 → nginx → /check → 200 放行 | 401 去验证 | 403 拒绝
-```
+<img src="assets/drawings/how-a-request-is-judged.zh.png" width="960" alt="手绘卡片：一个请求经过访客、nginx、/check，从 200 放行、401 去验证、403 拒绝三种出口离开">
 
 单个静态二进制（strip 后约 13 MB），没有运行时依赖，也没有数据库。在 Apple Silicon MacBook Air（darwin/arm64，Go 1.22.12）上用一份 8 条规则的混合策略实测：单协程一次判定约 2.7 微秒（多协程并行摊销约 0.51 微秒/次，`0 allocs/op`），`/check` 完整 HTTP 处理函数在进程内平均约 1.5 微秒/次；空闲 RSS 实测约 10 MB。跑 `make bench` 可以在你自己的机器上复现；nginx 回环转发本身的往返耗时要另算在这之上。
 
@@ -28,10 +26,7 @@ nginx 通过 `auth_request` 把每个页面请求发给 `GET /check`，带上访
 
 卡片只有三个状态，每个状态换一次吉祥物和主色：
 
-| 验证中 | 通过 | 失败 |
-| --- | --- | --- |
-| <img src="assets/screenshots/challenge-working.png" width="230" alt="算出结果之前的挑战卡片"> | <img src="assets/screenshots/challenge-passed.png" width="230" alt="通过之后的挑战卡片"> | <img src="assets/screenshots/challenge-failed.png" width="230" alt="重试用完之后的挑战卡片"> |
-| 谜题在浏览器里算，进度条和哈希速率跟着动。 | 答案被接受、通行 cookie 已经写下，约 0.7 秒后把人送回他原本要的那一页。 | 重试到上限就停下，给一个新票据，或者改去答那道题。 |
+<img src="assets/drawings/three-states.zh.png" width="960" alt="手绘卡片：挑战页的验证中、通过、失败三个状态，以及从失败回到验证中的重试回路">
 
 <img src="assets/screenshots/challenge-flow.gif" width="430" alt="一次完整的验证，从开始算到通过">
 
@@ -415,6 +410,8 @@ gate 回一个 401 就把这次请求忘了。后面发生什么归入口那一�
 ## 内置挑战页（Anubis 式体验，默认关闭，`-challenge` 开启）
 
 加一个 `-challenge` 参数，同一个二进制就会自己托管验证页、验答案、签 cookie，不需要额外装服务，也不需要数据库。不加 `-challenge` 时，它的行为和上面完全一样。
+
+<img src="assets/drawings/pass-cookie.zh.png" width="960" alt="手绘卡片：401 到 POST /challenge/verify、下发 blink_pass cookie、下一次 200，以及密钥轮换">
 
 ```bash
 # 生成一把 32 字节随机密钥，放进只有 blink 用户可读的文件
