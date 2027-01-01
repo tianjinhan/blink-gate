@@ -38,6 +38,28 @@ Run `make bench` to reproduce those numbers on your own hardware. They leave out
 
 In `shadow` mode every verdict comes back as `200`, so nothing is blocked. The real decision rides along in the response headers and the log. Start there.
 
+## What a visitor sees
+
+The challenge page is one card: a mascot, a progress bar, one line of copy, one line of footer credit. The service renders it from bytes inside the binary, or from a brand pack you own. No web font from a CDN, no analytics, no third-party script.
+
+It has three states, and each one swaps the mascot and the accent colour:
+
+| Working | Passed | Failed |
+| --- | --- | --- |
+| <img src="assets/screenshots/challenge-working.png" width="230" alt="Challenge card while the proof of work runs"> | <img src="assets/screenshots/challenge-passed.png" width="230" alt="Challenge card after the visitor passes"> | <img src="assets/screenshots/challenge-failed.png" width="230" alt="Challenge card after the check gives up"> |
+| The puzzle runs in the browser; the bar and the hash rate move while it does. | The answer was accepted and the pass cookie is set; about 0.7 s later the visitor is back on the page they asked for. | After the last retry the page stops and offers a fresh ticket, or the quiz instead. |
+
+<img src="assets/screenshots/challenge-flow.gif" width="430" alt="One check, from solving to passing">
+
+Two fallbacks use the same card:
+
+| No JavaScript | Phone |
+| --- | --- |
+| <img src="assets/screenshots/challenge-nojs.png" width="230" alt="Quiz fallback with JavaScript disabled"> | <img src="assets/screenshots/challenge-mobile.png" width="150" alt="Challenge card on a phone"> |
+| With JS off the puzzle is skipped and one arithmetic question takes its place; a correct answer sets the same kind of pass cookie. | The same card in one column. Difficulty is lower on phones by default (`-challenge-bits-mobile`). |
+
+The shots come from the example pack in [`examples/brand/wink-sakura`](examples/brand/wink-sakura): a capybara mascot in three poses, a sakura palette, one line of footer credit. `blink brand preview <dir>` serves the same card locally with state buttons, so a pack can be looked at before it goes in front of anything.
+
 ## Install
 
 Prebuilt static binaries for Linux (`amd64`, `arm64`) are attached to each [GitHub Release](https://github.com/tianjinhan/blink-gate/releases) with `SHA256SUMS` (`v0.6.0` and later also ship `darwin/arm64` binaries and per-binary SPDX SBOMs):

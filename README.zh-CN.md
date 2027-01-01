@@ -22,6 +22,28 @@ nginx 通过 `auth_request` 把每个页面请求发给 `GET /check`，带上访
 
 `shadow` 模式下三种结论都返回 200，什么都不拦，真实判定放在响应头和日志里。新部署都从这个模式开始。
 
+## 访客看到什么
+
+挑战页就一张卡片：一只小吉祥物、一根进度条、一句话、一行页脚署名。页面由服务自己渲染，素材来自二进制里的字节，或者你自己的品牌包——不引 CDN 字体，不挂统计，不加载第三方脚本。
+
+卡片只有三个状态，每个状态换一次吉祥物和主色：
+
+| 验证中 | 通过 | 失败 |
+| --- | --- | --- |
+| <img src="assets/screenshots/challenge-working.png" width="230" alt="算出结果之前的挑战卡片"> | <img src="assets/screenshots/challenge-passed.png" width="230" alt="通过之后的挑战卡片"> | <img src="assets/screenshots/challenge-failed.png" width="230" alt="重试用完之后的挑战卡片"> |
+| 谜题在浏览器里算，进度条和哈希速率跟着动。 | 答案被接受、通行 cookie 已经写下，约 0.7 秒后把人送回他原本要的那一页。 | 重试到上限就停下，给一个新票据，或者改去答那道题。 |
+
+<img src="assets/screenshots/challenge-flow.gif" width="430" alt="一次完整的验证，从开始算到通过">
+
+两种兜底用的是同一张卡片：
+
+| 没有 JavaScript | 手机 |
+| --- | --- |
+| <img src="assets/screenshots/challenge-nojs.png" width="230" alt="关掉 JavaScript 后的答题兜底"> | <img src="assets/screenshots/challenge-mobile.png" width="150" alt="手机上的挑战卡片"> |
+| 关掉 JS 就跳过谜题，改用一道算术题，答对了照旧发同一种通行 cookie。 | 一样的内容压成一列。手机上默认难度低一些（`-challenge-bits-mobile`）。 |
+
+上面的截图取自 [`examples/brand/wink-sakura`](examples/brand/wink-sakura) 这个示例包：水豚吉祥物的三个姿态、樱花配色、一行页脚署名。`blink brand preview <目录>` 能在本机把同一张卡片起出来，带状态按钮，包还没上前线就能先看。
+
 ## 安装
 
 不想编译可以直接下编译好的静态二进制：每个 [GitHub Release](https://github.com/tianjinhan/blink-gate/releases) 都挂了 Linux 的 amd64 和 arm64 产物与 `SHA256SUMS`（`v0.6.0` 及之后的 tag 会附带 `darwin/arm64` 二进制和逐二进制的 SPDX SBOM）：

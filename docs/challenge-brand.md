@@ -25,6 +25,16 @@ file at a time. `blink brand preview` runs the real handler on loopback with a
 throwaway signing key, adds a Working / Done / Fail switch plus a button that
 performs a genuine proof of work, and prints what it loaded.
 
+## What the three states look like
+
+The states below come from the example pack in [`examples/brand/wink-sakura`](../examples/brand/wink-sakura): a capybara in three poses, a sakura palette, one line of footer credit.
+
+| Working | Passed | Failed |
+| --- | --- | --- |
+| <img src="../assets/screenshots/challenge-working.png" width="200" alt="Working state"> | <img src="../assets/screenshots/challenge-passed.png" width="200" alt="Passed state"> | <img src="../assets/screenshots/challenge-failed.png" width="200" alt="Failed state"> |
+
+The illustration is swapped on one `<img>` and the accent colour follows `body[data-phase]`, so a pack that overrides only the custom properties re-colours all three states without touching layout.
+
 ## Offline check with `blink brand lint`
 
 `blink brand lint <dir>` runs the exact same loader and validator that `blink serve` and `SIGHUP` run, without starting a server, reading a signing key or binding a socket. Use it in a deploy script or CI step before copying a pack into place and reloading blink:
