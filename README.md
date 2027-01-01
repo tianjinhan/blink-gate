@@ -1,6 +1,6 @@
 <img src="assets/brand/readme-header.png?v=2" alt="blink-gate — allow · challenge · refuse, once per request">
 
-Reads a policy, and for every request decides one of three things before the request reaches your site: let it in, send it to a challenge, or turn it away.
+Reads a policy and answers one question for every request before it reaches your site: let it in, send it to a challenge, or turn it away.
 
 [![CI](https://github.com/tianjinhan/blink-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/tianjinhan/blink-gate/actions/workflows/ci.yml)
 [![Go](https://img.shields.io/badge/go-1.22-00ADD8?logo=go)](go.mod)
@@ -26,9 +26,17 @@ visitor → nginx → /check → 200 allow | 401 challenge | 403 deny
            403: refused here, the page is never read
 ```
 
-The service is a single static binary (about 13 MB stripped) with no runtime dependency and no database. Measured on an Apple Silicon MacBook Air (darwin/arm64, Go 1.22.12) against an 8-rule policy that mixes verified crawlers, AI-bot rules, host rules and a challenge default: `Policy.Decide` takes about 2.7 µs per call on one goroutine (~0.51 µs amortized per call across parallel goroutines, 0 allocs/op), and the `/check` HTTP handler takes about 1.5 µs per request in-process. Idle RSS measured about 10 MB. Run `make bench` to reproduce the numbers on your own hardware; nginx's loopback round trip adds to the figures above.
+The service is one static binary, about 13 MB stripped, with no runtime dependency and no database.
 
-In `shadow` mode all three verdicts are returned as `200`, so nothing is blocked; the real decision is carried in the response headers and the log. That is the mode to start in.
+Measured on an Apple Silicon MacBook Air (darwin/arm64, Go 1.22.12) against an 8-rule policy that mixes verified crawlers, AI-bot rules, host rules and a challenge default:
+
+- `Policy.Decide`: about 2.7 µs per call on one goroutine, about 0.51 µs amortized per call across parallel goroutines, 0 allocs/op;
+- the `/check` HTTP handler: about 1.5 µs per request in process;
+- idle RSS: about 10 MB.
+
+Run `make bench` to reproduce those numbers on your own hardware. They leave out nginx's loopback round trip.
+
+In `shadow` mode every verdict comes back as `200`, so nothing is blocked. The real decision rides along in the response headers and the log. Start there.
 
 ## Install
 
@@ -77,7 +85,9 @@ sudo install -d -m 0750 -o root -g blink /etc/blink
 sudo install -d -m 0750 -o blink -g blink /var/log/blink
 ```
 
-`blink serve` takes four flags worth knowing: `-policy`, `-listen` (loopback by default), `-log`, and `-trusted-proxies` (defaults to loopback; `none` believes no forwarding header at all). A fifth, `-any-path`, is only for proxies that append the original path to the auth address — Envoy, and anything else that cannot be told to call `/check` — and is covered under [wire it into nginx](#wire-it-into-nginx).
+`blink serve` needs four flags: `-policy`, `-listen` (loopback by default), `-log`, and `-trusted-proxies` (defaults to loopback; `none` believes no forwarding header at all).
+
+A fifth, `-any-path`, is for proxies that append the original path to the auth address, Envoy chief among them. It is covered under [wire it into nginx](#wire-it-into-nginx).
 
 The policy file is read once at startup and again on `SIGHUP` (`systemctl reload blink`). A reload that fails to parse is refused and the policy in force stays in place, so a bad edit cannot take the gate down.
 
@@ -132,7 +142,7 @@ blink check -doctor -policy policy.yaml
 blink schema -out schema/policy-v1.schema.json
 ```
 
-Test policies offline with declarative YAML suites — each case asserts an action (and optionally the exact rule name), and the runner prints per-policy rule coverage (`--fail-on-uncovered` or `-fail-on-uncovered` makes uncovered rules fail CI):
+Test policies offline with declarative YAML suites. Each case asserts an action, and optionally the exact rule name. The runner also prints per-policy rule coverage; `-fail-on-uncovered` turns uncovered rules into a CI failure:
 
 ```bash
 # Run every *.test.yaml under tests/ (file paths or directories also accepted):
@@ -142,7 +152,11 @@ blink test tests/
 blink test -json -fail-on-uncovered tests/
 ```
 
-Test files set `policy:` (resolved relative to the test file), optional `packs_dir:`/`verifiers:`/`geoip_asn:`/`geoip_country:`, and `cases:` with `request:` (`ip`, `ua`, `path` with optional `?query`, `method`, `host`, `headers`, `query`, `pass: pow|quiz|metarefresh`, `country`, `asn`, `honeypot`, `css_load`) and `expect: { action: allow|challenge|deny, rule: optional-rule-name }`. `blink test` never queries DNS; WASM plugins are not executed. All 6 `builtins` packs and `examples/policy.min.yaml` ship tested suites under `tests/`, enforced by `go test ./...` on every commit.
+A test file sets `policy:`, resolved relative to the file itself, and may add `packs_dir:`, `verifiers:`, `geoip_asn:` and `geoip_country:`.
+
+`cases:` holds `request:` (`ip`, `ua`, `path` with optional `?query`, `method`, `host`, `headers`, `query`, `pass: pow|quiz|metarefresh`, `country`, `asn`, `honeypot`, `css_load`) and `expect: { action: allow|challenge|deny, rule: optional-rule-name }`.
+
+`blink test` never queries DNS, and it does not run WASM plugins. All six `builtins` packs and `examples/policy.min.yaml` ship tested suites under `tests/`, which `go test ./...` runs on every commit.
 
 Policy schema v1 and its golden-hash compatibility contract are documented in [`docs/v1-compatibility.md`](docs/v1-compatibility.md); see [`docs/migration-to-v1.md`](docs/migration-to-v1.md) for upgrading to v0.10.0 and preparing for v1.0.0.
 
@@ -153,7 +167,9 @@ How `-packs-dir` merges ([`examples/rule-packs/`](examples/rule-packs/) has read
 - A rule `name` repeated with an identical definition is deduplicated; the same `name` with a different definition fails to load and names both source files, rather than silently picking one.
 - `SIGHUP` reloads the base file, the pack directory and the `-verifiers` range table together, in that order (`default`/`mode` in packs never flip a live process out of `shadow` by accident).
 
-Rules are matched top-down and the first match wins (unless `thresholds:` scoring is configured — see below), so the order is the priority. Inside one rule, several fields all have to match; inside one field, any value is enough. Alongside `ua`, `ip`, `path`, `host` and `verified`, `match` also supports:
+Rules are matched top-down and the first match wins, so order is priority. The exception is `thresholds:` scoring, described below. Inside one rule every field has to match; inside one field one value is enough.
+
+Besides `ua`, `ip`, `path`, `host` and `verified`, `match` supports:
 
 - `match.method`: HTTP methods such as `["POST", "PUT"]` (case-insensitive). Make sure your proxy passes the real method — nginx `auth_request` subrequests are `GET`s, so the nginx examples set `X-Original-Method` from `$blink_method` captured in `location /`. The OpenResty connector passes it natively.
 - `match.headers` and `match.query`: regexes on request header values and URL query parameters (`headers: { X-Client: ["^partner$"] }`, `query: { preview: ["^1$"] }`). Header values and query strings are **never** written to the decision log. If a header or query key is missing from the request, the condition never matches — not even for `^$`.
@@ -175,7 +191,9 @@ rules:
   - import: rules/my-local-overrides.yaml   # relative to the base policy file's directory
 ```
 
-Built-ins also work inside `-packs-dir` fragments and in-memory strings. Local relative imports are allowed **only in the base policy file on disk**: absolute paths, `..` escaping the policy directory, symlinks pointing outside it, non-`.yaml`/`.yml` files, non-fragment keys (`mode`, `default`, etc.) and cycles are all rejected. Policies using `import:` are hashed over their fully expanded YAML, so editing an imported file changes the reported policy hash.
+Built-ins also work inside `-packs-dir` fragments and in-memory strings. A local relative import is accepted **only in the base policy file on disk**. Everything else is refused: absolute paths, `..` that escapes the policy directory, symlinks pointing outside it, files that are not `.yaml`/`.yml`, fragment keys such as `mode` or `default`, and cycles.
+
+A policy that uses `import:` is hashed over its fully expanded YAML, so editing an imported file changes the reported policy hash.
 
 **Score mode (`thresholds` + `weight`) and rate limits (`limits`).** Set `thresholds:` to combine weak signals into a score while keeping explicit `action:` rules as hard, first-match verdicts:
 
@@ -192,7 +210,9 @@ limits:                              # bounded leaky bucket per client key
   action: challenge                  # or deny; rule name reported as "rate-limit"
 ```
 
-When no hard `action` rule matches, weights add up and produce `score-deny` / `score-challenge` / `score-default` (exposed in `X-Blink-Score` and the `score` log field). `limits` uses a fixed-shard, entry-capped leaky bucket (`max_entries` default 65536, `key: ip` or `ip_prefix`), skips paths in `exempt_paths` and **never rate-limits visitors who already hold a valid pass cookie**, so rate limiting cannot cause a challenge loop.
+When no hard `action` rule matches, the weights add up and produce `score-deny`, `score-challenge` or `score-default`, exposed in `X-Blink-Score` and the `score` log field.
+
+`limits` is a leaky bucket with fixed shards and a capped number of entries (`max_entries` defaults to 65536; `key` is `ip` or `ip_prefix`). It skips paths in `exempt_paths`, and it **never rate-limits a visitor who already holds a valid pass cookie**, so rate limiting cannot start a challenge loop.
 
 Unknown fields are a startup error, not a warning: a typo like `defualt` stops the service instead of quietly disabling a rule.
 
@@ -238,7 +258,11 @@ Use these names in a rule: match: { verified: ["googlebot"] } or verified: ["bai
 Refresh a range table file with `blink verifiers -update -o verifiers.json`, or rebuild the bundled snapshot with `make verifiers`.
 ```
 
-The table is a snapshot compiled into the binary — a decision never waits on a DNS or HTTP call, and the binary still runs on a machine with no outbound network. `make verifiers` rebuilds it from the providers' own URLs, and a weekly workflow runs the same fetch and reports whether anything moved — it does not commit, because a snapshot only ships inside a release and a bot pushing it would leave a bot in the repository's contributor list. A provider that stops answering fails that run rather than quietly dropping out of the table. `-verifiers <file>` swaps in a table you maintain yourself.
+The table is a snapshot compiled into the binary. A decision never waits on a DNS or HTTP call, and the binary runs on a machine with no outbound network. `make verifiers` rebuilds the snapshot from the providers' own URLs.
+
+A weekly workflow runs the same fetch and reports whether anything moved. It does not commit: a snapshot only ships inside a release, and a bot pushing one would leave a bot in the repository's contributor list. A provider that stops answering fails that run rather than quietly dropping out of the table.
+
+`-verifiers <file>` swaps in a table you maintain yourself.
 
 #### Matching ASNs with `match.asn`
 
@@ -250,13 +274,19 @@ blink serve -policy policy.yaml -geoip-asn /usr/share/GeoIP/GeoLite2-ASN.mmdb
 blink check -policy policy.yaml -asn 16509 -ip 203.0.113.1
 ```
 
-An `asn` condition **never silently drops out**. If no database is attached, the client address is unknown, or the database has no ASN entry for it (lookup returns `0`), rules with `asn` conditions do not match and traffic falls through to later rules and `default` — pair with `default: allow` or `challenge` when rolling out, not blind `deny` on partial data. Valid ASNs are `1..4294967295`; `0` or out-of-range numbers fail policy validation. `serve` reads the `.mmdb` into memory (not mmap) and reloads it on `SIGHUP` along with the policy; a missing or corrupt `.mmdb` on reload keeps the previous policy and database serving. Full rules and offline replay notes are in [`docs/policy-schema.md`](docs/policy-schema.md).
+An `asn` condition **never silently drops out**. Three cases leave the rule unmatched, and traffic falls through to later rules and `default`: no database attached, an unknown client address, or no ASN entry for that address (lookups return `0`). While rolling out on partial data, pair `asn` rules with `default: allow` or `challenge` rather than a blind `deny`.
+
+Valid ASNs are `1..4294967295`; `0` and out-of-range numbers fail policy validation.
+
+`serve` reads the `.mmdb` into memory rather than mapping it, and reloads it on `SIGHUP` together with the policy. A missing or corrupt file on reload keeps the previous policy and database serving. Full rules and offline replay notes: [`docs/policy-schema.md`](docs/policy-schema.md).
 
 #### Country matching, local CIDR lists and the honeypot (v0.10.0)
 
 - **Country matching:** with `-geoip-country /path/GeoLite2-Country.mmdb`, rules can match `match: { country: [CN, US] }` (`country.iso_code`); missing database or unknown addresses never match. `blink check -country CN` simulates a country without a file.
-- **Local CIDR lists:** declare top-level `lists:` (`file:` relative to the policy directory, ≤ 4 MiB, symlinks and `..` escapes refused) and match with `match: { ip_list: [name] }` via binary search. `SIGHUP` reloads them atomically — a bad list file refuses the reload and keeps the old policy and old lists serving.
-- **Opt-in honeypot:** `-honeypot` puts a CSS-hidden decoy link **only on blink's challenge page** (never on upstream `200` pages) and serves a fixed, link-free ~195-byte static decoy page at `/trap/...` without touching your upstream. Visits flag the client IPv4 `/24` or IPv6 `/64` for `-honeypot-ttl` (default 30m) in a bounded table; feed `match.honeypot` into `thresholds` weights or rules. Pass-cookie holders are always exempt, and no recursive link/text farms are generated.
+- **Local CIDR lists:** declare top-level `lists:` with a `file:` relative to the policy directory, at most 4 MiB; symlinks and `..` escapes are refused. Match with `match: { ip_list: [name] }`, which binary-searches the merged list.
+  `SIGHUP` reloads them atomically. A bad list file refuses the reload, and the old policy and old lists keep serving.
+- **Opt-in honeypot:** `-honeypot` puts a CSS-hidden decoy link **only on blink's challenge page**, never on an upstream `200`. It also serves a fixed, link-free ~195-byte decoy page at `/trap/...` without touching your upstream.
+  A visit flags the client's IPv4 `/24` or IPv6 `/64` in a bounded table for `-honeypot-ttl` (default 30m). Feed `match.honeypot` into `thresholds` weights or rules. Pass-cookie holders are exempt, and nothing generates recursive link or text farms.
 - **`blink robots2policy`:** converts a `robots.txt` user-agent group into a policy (`-out`) or `-fragment` for `import:`, with exact `*`/`$` translation and `Allow`-before-`Disallow` ordering.
 
 Full flags, security boundaries and examples: [`docs/honeypot-and-lists.md`](docs/honeypot-and-lists.md) and [`examples/honeypot/`](examples/honeypot/). Also reloaded on `SIGHUP` now: the `-geoip-country` database and all CIDR `lists:` files.
@@ -272,7 +302,9 @@ blink verifiers -update -o /etc/blink/verifiers.json          # atomic file repl
 blink verifiers -update -o - > verifiers.json                 # JSON to stdout; progress lines go to stderr
 ```
 
-By default **all** providers must answer; if even one fails after retries, nothing is written and your existing file is left byte-for-byte intact. `-allow-missing` writes the providers that answered, and `serve` still refuses to swap in a table missing a provider referenced by a policy `verified` rule. Output is validated by `verify.Parse` before being written.
+By default **every** provider has to answer. If one fails after retries, nothing is written and your existing file stays byte-for-byte intact. `-allow-missing` writes whatever answered instead.
+
+Either way, `serve` refuses to swap in a table that is missing a provider some policy `verified` rule references, and `verify.Parse` checks the output before anything is written.
 
 Example `/etc/cron.d/blink-verifiers` entry refreshing hourly, picked up by `serve -verifiers ... -verifiers-poll 5m` on its next poll:
 
@@ -280,9 +312,10 @@ Example `/etc/cron.d/blink-verifiers` entry refreshing hourly, picked up by `ser
 17 * * * * root /usr/local/bin/blink verifiers -update -o /etc/blink/verifiers.json >/dev/null 2>&1
 ```
 
-- **Hot reload.** `-verifiers-poll` (default `1m`, `0` disables polling) checks the file for content changes and swaps the table with one atomic pointer store. Requests already in flight finish on the table they started with; the policy itself is not recompiled, and no network call happens on the request path. `SIGHUP` (`systemctl reload blink`) also reloads the range table first and then `policy.yaml`.
-- **Safe swaps only.** A candidate table replaces the live one only when it parses and still contains every range-table provider referenced by a policy `verified` rule. If a rule needs `gptbot` and the new file drops `gptbot`, the swap is **refused** and the old table stays in force — otherwise the rule would keep compiling in memory yet silently stop matching. Reverse-DNS providers and `challenge` are not range-table entries and never trigger a refusal. Unreadable or malformed JSON files are recorded as `failed` once per distinct content and keep the old table in force; fix the file to trigger a new attempt, or run `systemctl reload blink` to force a re-check.
-- **Staleness warnings.** At startup, after a successful swap, and once a day after that, `blink` warns in the log when the snapshot's `generated` date is older than `-verifiers-max-age` (default `2160h`, 90 days; `0` disables). `blink verifiers` also prints the snapshot age and appends the same warning past 90 days.
+- **Hot reload.** `-verifiers-poll` (default `1m`, `0` disables polling) watches the file for content changes and swaps the table with one atomic pointer store. Requests already in flight finish on the table they started with, the policy is not recompiled, and no network call happens on the request path. `SIGHUP` (`systemctl reload blink`) reloads the range table first, then `policy.yaml`.
+- **Safe swaps only.** A candidate table replaces the live one only if it parses and still contains every range-table provider that a policy `verified` rule references. Drop `gptbot` from the file while a rule needs it, and the swap is **refused**, old table still in force. The alternative is worse: the rule compiles, then quietly stops matching.
+  Reverse-DNS providers and `challenge` are not range-table entries, so they never cause a refusal. A file that cannot be read or parsed is recorded as `failed` once per distinct content, and the old table stays; fix the file to trigger a new attempt, or run `systemctl reload blink` to force a re-check.
+- **Staleness warnings.** `blink` warns in the log when the snapshot's `generated` date is older than `-verifiers-max-age` (default `2160h`, 90 days; `0` disables). It checks at startup, after a successful swap, and once a day after that. `blink verifiers` prints the snapshot age and appends the same warning past 90 days.
 - **Metrics.** `/metrics` exposes `blink_verifiers_snapshot_timestamp_seconds` (alert with `time() - blink_verifiers_snapshot_timestamp_seconds > 90 * 86400`), `blink_verifiers_providers`, and `blink_verifiers_reloads_total{result="ok|refused|failed"}`.
 
 Example systemd override for a self-maintained table, kept under `/etc` so the unit's `ProtectSystem=strict` and `ProtectHome=yes` do not block reads:
@@ -293,7 +326,7 @@ ExecStart=
 ExecStart=/usr/local/bin/blink serve -policy /etc/blink/policy.yaml -listen 127.0.0.1:9100 -log /var/log/blink/decisions.jsonl -verifiers /etc/blink/verifiers.json -verifiers-poll 1m
 
 
-What it proves is narrow, and worth stating plainly: the connection came from an address the provider says is theirs. It does not prove intent.
+It proves one narrow thing: the connection came from an address the provider says is theirs. It says nothing about intent.
 
 ### Providers without a range file: reverse DNS
 
@@ -350,7 +383,7 @@ location @blink_down { proxy_pass http://127.0.0.1:8081; }   # same body, no aut
 
 Caddy does the same job in a dozen lines with `forward_auth`: [`examples/forward-auth/Caddyfile`](examples/forward-auth/Caddyfile).
 
-Traefik and Envoy are wired differently, and the difference is worth knowing before copying anything:
+Traefik and Envoy are wired differently, and copying the wrong row costs an afternoon:
 
 | Proxy | What the gate receives | What it needs |
 |---|---|---|
@@ -441,22 +474,46 @@ rules:
 
 Ready-to-copy files: [`examples/policy-builtin-challenge.yaml`](examples/policy-builtin-challenge.yaml) and [`examples/nginx-builtin-challenge.conf`](examples/nginx-builtin-challenge.conf). The policy and handler chain (page → ticket → PoW/quiz/metarefresh → cookie → `/check` allow) are covered by Go integration tests (`go test -race ./...`), and the full `examples/docker` nginx + challenge stack is exercised in a real Chromium browser by Playwright in CI (`.github/workflows/e2e.yml`).
 
-The defaults and knobs worth knowing:
+Defaults and knobs:
 
-- **PoW difficulty is 19 bits on desktop and 16 on mobile.** 19 bits averages ~524k hashes — a fraction of a second on a laptop (measured at ~0.2s in our JS solver under Node) and roughly a couple of seconds on a phone, which is why phones get `-challenge-bits-mobile` (16 bits by default; set it to `0` to use 19 bits everywhere, or pass `-challenge-bits` to change desktop). Tickets carry the bits they were issued with, so a client cannot lower its own difficulty.
-- **No-JavaScript visitors actually get through, not a "turn JS on" wall.** Every page embeds a second form: a server-generated arithmetic or word puzzle derived from the ticket seed. `<noscript>` hides the PoW card and shows the quiz automatically; if JS is enabled but something goes wrong (or the visitor just prefers the question), a visible "JavaScript off? Answer a quick question instead" button switches to the same form. Quiz submissions must be at least 2 seconds old, are rate-limited per address, and earn a shorter-lived cookie (2h by default via `-challenge-quiz-ttl`, versus 24h for PoW) because integer answers are cheaper to guess than PoW.
-- **Cookie binding is `ip` by default.** Cookies bind to an address prefix — `/24` for IPv4 and `/48` for IPv6 — so mobile networks that reshuffle the bottom bits mid-session do not kick a reader out. `-cookie-bind ip+ua` also binds the exact User-Agent; `-cookie-bind none` binds nothing. Binding never happens by accepting headers from untrusted peers: `-trusted-proxies` applies to the challenge endpoints just like `/check`.
-- **Keys fail closed, and rotate cleanly.** Without `-challenge-key-file`, `-challenge-key` or `BLINK_CHALLENGE_KEY` of at least 32 bytes, `-challenge` refuses to start — it never falls back to an embedded shared key. Key files list one key per line (bare value or `name=value`, base64 or hex, `#` comments allowed). The **first** key signs new tickets and cookies; **every** key in the file verifies old ones. To rotate, prepend the new key, run `sudo systemctl restart blink` (challenge keys are read at process start; `SIGHUP` reloads `policy.yaml`, `-packs-dir`, the `-verifiers` file, the `-geoip-asn` and `-geoip-country` databases, local CIDR `lists:` files and the challenge appearance pack), and remove the old line after one cookie lifetime — nobody gets logged out mid-day. Prefer `-challenge-key-file` over `-challenge-key` on a shared host so the key does not show up in `ps`.
+- **PoW difficulty: 19 bits on desktop, 16 on mobile.** 19 bits averages around 524k hashes. That is a fraction of a second on a laptop (about 0.2 s in the JS solver under Node) and a couple of seconds on a phone, which is why phones get `-challenge-bits-mobile`. Set that to `0` to use 19 bits everywhere, and `-challenge-bits` to move the desktop figure. Tickets carry the bits they were issued with, so a client cannot lower its own difficulty.
+- **No-JavaScript visitors get through.** Every page embeds a second form: an arithmetic or word puzzle generated on the server from the ticket seed. `<noscript>` hides the PoW card and shows the quiz. If JS runs but something goes wrong, or the visitor simply prefers the question, a visible "JavaScript off? Answer a quick question instead" button switches to the same form.
+
+  Quiz answers have to be at least 2 seconds old, are rate-limited per address, and earn a shorter cookie: 2h by default via `-challenge-quiz-ttl`, against 24h for PoW. Integer answers are cheaper to guess.
+- **Cookie binding defaults to `ip`.** Cookies bind to an address prefix (`/24` for IPv4, `/48` for IPv6), so a mobile network that reshuffles the low bits mid-session does not throw the reader out. `-cookie-bind ip+ua` also binds the exact User-Agent; `-cookie-bind none` binds nothing. Binding never comes from a header sent by an untrusted peer: `-trusted-proxies` covers the challenge endpoints exactly as it covers `/check`.
+- **Keys fail closed and rotate cleanly.** `-challenge` refuses to start without a key of at least 32 bytes from `-challenge-key-file`, `-challenge-key` or `BLINK_CHALLENGE_KEY`. There is no embedded fallback key.
+
+  A key file holds one key per line, as a bare value or `name=value`, base64 or hex, `#` comments allowed. The **first** key signs new tickets and cookies; **every** key in the file verifies old ones.
+
+  To rotate: prepend the new key, `sudo systemctl restart blink`, then drop the old line after one cookie lifetime. Nobody gets logged out mid-day. Challenge keys are read at process start only; `SIGHUP` reloads `policy.yaml`, `-packs-dir`, the `-verifiers` file, the `-geoip-asn` and `-geoip-country` databases, local CIDR `lists:` files and the challenge appearance pack.
+
+  On a shared host prefer `-challenge-key-file`, so the key stays out of `ps`.
 - **Three states, one card.** The illustration, the accent colour and the status line follow the check: a full-body capybara working out the puzzle (with a live `19 bits · 412 kH/s` meter), the same capybara with a check mark once the visitor is through, and a slightly resigned one when it gives up — at which point a retry button appears, and automatic retries stop after three attempts with exponential backoff instead of looping forever. Art is served from `/challenge/art/<state>.webp?v=<content hash>` rather than inlined, so the page stays small and repeat visits cost nothing. `-challenge-theme capybara` (default, warm cream) or `-challenge-theme clean` (no illustration, light/dark system colors).
-- **Appearance packs (`-challenge-brand-dir`).** A directory holding `brand.yaml` (theme, site name, footer, `https:`/`mailto:` contact link, per-language copy), `override.css` (layered over the theme) and any of `working.webp` / `done.webp` / `fail.webp` (PNG also accepted). `lang:` pins the page language for the pack, `footer_text` + `footer_by` + `footer_by_url` give the two-line footer with a plain credit or an `https:` link, and everything is optional. Everything is validated: magic bytes, 16–1024 px per side, 512 KiB per image, paths that resolve outside the pack refused, `</style>` in the CSS refused. `SIGHUP` swaps the whole pack atomically and keeps the old one if the new one does not load. `blink brand init <dir>` writes a pack that already works, `blink brand preview <dir>` serves it on loopback with the three states and a real-run button. Full reference: [`docs/challenge-brand.md`](docs/challenge-brand.md); a worked example: [`examples/brand/wink-sakura/`](examples/brand/wink-sakura/).
+- **Appearance packs (`-challenge-brand-dir`).** Point it at a directory holding `brand.yaml` (theme, site name, footer, an `https:` or `mailto:` contact link, per-language copy), `override.css` layered over the theme, and any of `working.webp`, `done.webp` and `fail.webp`. PNG works too, and every key is optional.
+
+  `lang:` pins the pack's page language. `footer_text`, `footer_by` and `footer_by_url` build the two-line footer, with either a plain credit or an `https:` link.
+
+  All of it is validated: image magic bytes, 16–1024 px per side, 512 KiB per image, paths that resolve outside the pack, `</style>` hidden in the CSS. `SIGHUP` swaps the whole pack atomically and keeps the old one if the new one fails to load.
+
+  `blink brand init <dir>` writes a pack that already works. `blink brand lint <dir>` runs the same validator offline before you deploy, with `-json` output and exit codes `0` (pass), `1` (invalid pack) and `2` (usage error). `blink brand preview <dir>` serves it on loopback with the three states and a real-run button. Reference: [`docs/challenge-brand.md`](docs/challenge-brand.md). Worked example: [`examples/brand/wink-sakura/`](examples/brand/wink-sakura/).
 - **Language.** Copy and quiz text switch to Simplified Chinese when the browser asks for it and stay English otherwise, honouring `Accept-Language` q values (`en;q=0.9, zh-CN;q=0.8` gets English; `zh;q=0` is a refusal). `-challenge-lang zh-CN|en|auto` forces one language, and a brand pack can override any line in either. `-challenge-site-name` overrides the site label in the header.
-- **Per-rule and per-score-band difficulty (`challenge:` and `thresholds.tiers`).** A `action: challenge` rule can carry `challenge: {method: pow|quiz|metarefresh, bits: 4..30}` and `thresholds.tiers` maps integer score bands to their own method/bits. `/check` passes this spec to `/challenge` as an HMAC-signed, IP-prefix-bound `X-Blink-Challenge-Hint` (60s TTL) — wire `auth_request_set $blink_hint $upstream_http_x_blink_challenge_hint;` and `error_page 401 = /challenge?next=$uri&hint=$blink_hint;` into `location /` (already in `examples/`). Tickets and refresh tickets sign the hint's bits, forged hints fall back to global default difficulty and ignore `?method=`, and `thresholds.deny` always beats `tiers`. Full guide: [`docs/tiered-challenge-and-proxy.md`](docs/tiered-challenge-and-proxy.md) and [`docs/policy-schema.md`](docs/policy-schema.md).
+- **Per-rule and per-band difficulty (`challenge:` and `thresholds.tiers`).** An `action: challenge` rule can carry `challenge: {method: pow|quiz|metarefresh, bits: 4..30}`, and `thresholds.tiers` maps integer score bands to their own method and bits.
+
+  `/check` hands that spec to `/challenge` as an HMAC-signed, IP-prefix-bound `X-Blink-Challenge-Hint` with a 60 s TTL. Wire `auth_request_set $blink_hint $upstream_http_x_blink_challenge_hint;` and `error_page 401 = /challenge?next=$uri&hint=$blink_hint;` into `location /`; the `examples/` configs already carry both lines.
+
+  Tickets and refresh tickets sign the hint's bits. A forged hint falls back to the global default difficulty and ignores `?method=`, and `thresholds.deny` always beats `tiers`. Full guide: [`docs/tiered-challenge-and-proxy.md`](docs/tiered-challenge-and-proxy.md) and [`docs/policy-schema.md`](docs/policy-schema.md).
 - **Cookies turned off? Fails fast, never loops.** Before starting PoW the page writes and removes a tiny test cookie. If the browser refuses cookies, it switches straight to `fail` with a dedicated explanation (customisable as `cookie_blocked` in brand packs) and a reload button — without running the solver or calling `/challenge/verify`, instead of trapping the visitor in an endless re-challenge loop.
 - **Browser security headers and safe redirects.** Pages carry a per-response `Content-Security-Policy` using nonces for its inline script and styles (`default-src 'none'`, `img-src 'self' data:`, `connect-src 'self'`, `form-action 'self'`, no `unsafe-inline`), `Cache-Control: no-store` and `X-Robots-Tag: noindex, nofollow`. `next` accepts only same-origin relative paths starting with `/` (rejecting `//host`, `/\\host`, `/challenge` itself and absolute URLs), which blocks open-redirect phishing off your domain. Ticket issue and verify endpoints each have their own per-IP token-bucket rate limits; hitting them returns `429` with `Retry-After`.
 - **Already-passed visitors skip the page.** Visiting `/challenge` with a still-valid pass cookie redirects straight to `next` instead of making a reader solve twice (`?force=1` overrides this if you ever want to re-test).
 - **Trade-off versus the static reference page.** A pass cookie in built-in mode is checked by blink-gate on every request, so an `enforce` rule change takes effect immediately and `deny` rules above `challenge-pass` keep applying. In exchange, nginx sends `/check` subrequests even for returning cookie holders — the built-in page never replaces a rule, it feeds one.
-- **Meta-refresh challenge (no JS, no arithmetic).** Set `-challenge-default-method metarefresh` to make `/challenge` redirect visitors straight to a plain `<meta http-equiv="refresh">` page, or let them pick it via `/challenge?method=metarefresh&next=/...`. The page contains no scripts and no quiz: the browser refreshes to `/challenge/metarefresh?ticket=...` after `-challenge-meta-min-dwell` (default `4s`), and only the server verifies that `MetaMinDwell` has actually elapsed before setting a pass cookie (default lifetime `-challenge-meta-ttl`, `1h`, and adding `metarefresh` to `blink report` and `blink_challenge_cookie_passes_total`). A bot script that fetches the page and immediately requests the refresh URL gets another countdown and never a cookie; dwell is measured against the ticket's issue timestamp on the server. This is a low-friction filter for naive non-browser clients, not a proof of work — pair it with `limits` and keep hard `deny` rules above `challenge-pass`.
-- **Optional CSS probe (`-css-probe`).** With `-css-probe` on, the challenge page links `/challenge/css-probe.css` (CSP `style-src` adds `'self'` alongside the nonce; when off, `style-src` stays nonce-only and the CSS endpoint returns `404`). Serving the CSS sets a separate `HttpOnly` cookie `blink_css` (`-css-cookie-name` renames it) that refreshes on every fetch (`Cache-Control: no-store`). `match.css_load: true/false` reads it, while `blink_css` never satisfies `VerifyCookie` and a real pass cookie never satisfies `VerifyCSSCookie`. `blink_css` is a weak signal (scripts can fetch CSS too), so combine it with other conditions rather than treating it as proof.
+- **Meta-refresh challenge (no JS, no arithmetic).** `-challenge-default-method metarefresh` sends visitors straight to a plain `<meta http-equiv="refresh">` page; `/challenge?method=metarefresh&next=/...` picks it per request. The page holds no script and no quiz. After `-challenge-meta-min-dwell` (default `4s`) the browser refreshes to `/challenge/metarefresh?ticket=...`, and the server sets a pass cookie only once `MetaMinDwell` has really elapsed. That cookie lives `-challenge-meta-ttl` (default `1h`), and `blink report` with `blink_challenge_cookie_passes_total` counts `metarefresh` passes like any other method.
+
+  A script that fetches the page and immediately calls the refresh URL gets another countdown and never a cookie; dwell is measured against the ticket's issue timestamp on the server. This filters naive non-browser clients. It is not a proof of work, so pair it with `limits` and keep hard `deny` rules above `challenge-pass`.
+- **Optional CSS probe (`-css-probe`).** The challenge page then links `/challenge/css-probe.css`, and CSP `style-src` gains `'self'` next to the nonce. With the flag off, `style-src` stays nonce-only and that endpoint answers `404`.
+
+  Serving the CSS sets a separate `HttpOnly` cookie, `blink_css` (`-css-cookie-name` renames it), refreshed on every fetch with `Cache-Control: no-store`. `match.css_load: true|false` reads it. The two cookies stay independent: `blink_css` never satisfies `VerifyCookie`, and a pass cookie never satisfies `VerifyCSSCookie`.
+
+  Treat `blink_css` as a weak signal. Scripts can fetch CSS too, so combine it with other conditions.
 - **Watching it work.** `blink report` prints a `challenge` table (tickets issued, verified, failed and pass rate by `pow`/`quiz`/`metarefresh`, plus how many `/check` requests carried a pass cookie) that is kept out of rule and verdict totals. To trace one visitor's experience: `blink report -explain 203.0.113.5 decisions.jsonl` lists their challenge stages and decisions in time order (`-explain-limit` caps rows, newest kept). Prometheus metrics add `blink_challenge_events_total{stage="issued|verified|failed"}` and `blink_challenge_cookie_passes_total{method="pow|quiz|metarefresh"}`.
 
 ## One-click reverse-proxy mode (no nginx, `-proxy-upstream`)
@@ -638,7 +695,9 @@ blink_policy_mode{mode="enforce"} 1
 
 `/metrics` is Prometheus text on the same listener as `/check`. Request decision latency is exported as `blink_decision_duration_seconds` — a histogram with fixed buckets from `0.00001` (10µs) to `0.01` (10ms) so you can compute `histogram_quantile()` SLOs. (`v0.5.0` changed it from a summary with quantiles to a histogram; `_sum` and `_count` are unchanged. If you alert on summary quantiles, switch to `histogram_quantile()`.) Keep the location internal in nginx, or scrape it from localhost: it reports what the gate decided, and that is reconnaissance for whoever is being decided about.
 
-A ready-to-import Grafana dashboard (`integrations/grafana/blink-gate-overview.json`) and Prometheus alert rules (`integrations/prometheus/blink-gate-alerts.yml`) cover all of these metrics, including challenge funnel, reload failures, range-table staleness and log drops. Import and setup steps are in [`docs/observability.md`](docs/observability.md).
+The penalty ledger and manual bans also have their own metrics: `blink_behavior_entries`, `blink_behavior_penalties_total{source}`, `blink_behavior_escalations_total{to}`, `blink_manual_bans{action}` and `blink_manual_bans_total{event}`. They are exported with zero values even when `behavior:` or `-admin-socket` is off, and the counters survive `SIGHUP` reloads.
+
+A ready-to-import Grafana dashboard (`integrations/grafana/blink-gate-overview.json`) and Prometheus alert rules (`integrations/prometheus/blink-gate-alerts.yml`) cover all of these metrics, including challenge funnel, behavior penalties and manual bans, reload failures, range-table staleness and log drops. Import and setup steps are in [`docs/observability.md`](docs/observability.md).
 
 Before enforcing anything, one last check that the challenge endpoint is real: a `401` that lands on a 404 is a wall with a hole in it. The reference page is there to be that endpoint, and [the section above](#a-challenge-page-that-ends-the-loop) is what it costs.
 
