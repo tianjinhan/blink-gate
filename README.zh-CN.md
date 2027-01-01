@@ -326,6 +326,8 @@ ExecStart=/usr/local/bin/blink serve -policy /etc/blink/policy.yaml -listen 127.
 
 ## 接进 nginx
 
+<img src="assets/drawings/where-it-sits.zh.png" width="960" alt="手绘卡片：两条接入路线，前面有 nginx 就走 auth_request，没有就用 -proxy-upstream">
+
 ```nginx
 location = /_blink {
     internal;
@@ -595,6 +597,8 @@ blink replay -policy candidate.yaml -log-format-string '$remote_addr $request_me
 访问日志回放会给出候选动作比例表、nginx `$status` 与候选动作交叉表（一眼看出正常 `200` 页面里有多少会被误挑战）以及导致 challenge / deny 最多的规则排行。和 `decisions.jsonl` 回放相比，访问日志自带的 **URI query 串会参与 `match.query`**，自定义格式或 `nginx-json` 里的 `http_*` 变量也会参与 `match.headers`。解析不了的坏行只计入跳过数，绝不会中断运行；gzip 文件靠文件头自动识别。边界同样明确：原始访问日志里没有 blink pass cookie、`css_load`、蜜罐标记和 blink 当时的判定结果，这些字段一律按未携带处理，rDNS 核验规则仍然不查 DNS；`-xff` 可在日志 `remote_addr` 是代理地址时取 `X-Forwarded-For` 第一个 IP 当客户端（仅限边缘层会覆写 XFF 的环境，防伪造）。
 
 ## 慢慢开闸
+
+<img src="assets/drawings/turn-it-on-gradually.zh.png" width="960" alt="手绘卡片：shadow、按比例、enforce 三级台阶，每一级该看什么">
 
 转 enforce 的那一刻，日志里不会有任何变化。所以第一件正经事是：先只对一小部分人生效。
 

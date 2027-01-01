@@ -368,6 +368,8 @@ The cache holds at most 65,536 entries; when full and nothing has expired, new e
 
 ## Wire it into nginx
 
+<img src="assets/drawings/where-it-sits.en.png" width="960" alt="Hand-drawn card: two ways in, auth_request behind an existing nginx, or -proxy-upstream with no nginx">
+
 ```nginx
 location = /_blink {
     internal;
@@ -688,6 +690,8 @@ ignore:
 ```
 
 ## Turn it on gradually
+
+<img src="assets/drawings/turn-it-on-gradually.en.png" width="960" alt="Hand-drawn card: shadow, then enforce_ratio, then enforce, with what to watch at each rung">
 
 Nothing in the log changes when you move to enforce, so the first honest answer is: start with a small share.
 
