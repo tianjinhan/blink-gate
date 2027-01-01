@@ -186,6 +186,8 @@ How `-packs-dir` merges ([`examples/rule-packs/`](examples/rule-packs/) has read
 - A rule `name` repeated with an identical definition is deduplicated; the same `name` with a different definition fails to load and names both source files, rather than silently picking one.
 - `SIGHUP` reloads the base file, the pack directory and the `-verifiers` range table together, in that order (`default`/`mode` in packs never flip a live process out of `shadow` by accident).
 
+<img src="assets/drawings/packs-merge.en.png" width="960" alt="Hand-drawn card: a base policy and a directory of pack files merge into one rule list and one policy hash">
+
 Rules are matched top-down and the first match wins, so order is priority. The exception is `thresholds:` scoring, described below. Inside one rule every field has to match; inside one field one value is enough.
 
 Besides `ua`, `ip`, `path`, `host` and `verified`, `match` supports:
@@ -647,6 +649,8 @@ blink replay -policy candidate.yaml -packs-dir /etc/blink/packs \
 ssh web1 tail -n 200000 /var/log/blink/decisions.jsonl | blink replay -policy candidate.yaml -log -
 ```
 
+<img src="assets/drawings/replay-a-policy.en.png" width="960" alt="Hand-drawn card: a decision log replayed through a candidate policy into a verdict matrix of recorded versus candidate verdicts">
+
 It prints a verdict matrix (`allow` / `challenge` / `deny` rows against candidate verdicts), counts of changed verdicts — split into newly restricted (`allow -> challenge/deny`) and now allowed — and the top rule transitions that changed. Challenge lifecycle events (`stage` set on issue/verify/fail records) and malformed lines are counted separately and never treated as page requests. Requests that carried a valid pass cookie (`method` is `pow` or `quiz` in the log) are replayed with `verified: [challenge]` satisfied, so the `challenge-pass` rule sees what it saw in production.
 
 What replay deliberately does not do:
@@ -788,6 +792,8 @@ rules:
 
 Each plugin returns `skip`, `match` (use the rule's `action` or `weight`), or a direct `allow`/`challenge`/`deny` verdict. Modules are compiled once, every call runs on a fresh isolated instance with a 16 MiB memory ceiling and a timeout budget, and `SIGHUP` hot-reload refuses broken plugins without interrupting the running policy. Policies without `plugins:` keep their exact policy hash.
 
+<img src="assets/drawings/plugin-sandbox.en.png" width="960" alt="Hand-drawn card: a Wasm plugin inside a box — what it receives, the memory and time ceiling it runs under, and the three answers it may return">
+
 SDKs and example plugins for C (`sdks/c`), Rust (`sdks/rust`) and TinyGo (`sdks/tinygo`) live under `examples/plugins/`; build them with `bash scripts/build-wasm-plugins.sh`. Full ABI and usage reference: [docs/wasm-plugins.md](docs/wasm-plugins.md).
 
 ## Limits
@@ -800,6 +806,8 @@ SDKs and example plugins for C (`sdks/c`), Rust (`sdks/rust`) and TinyGo (`sdks/
 - `behavior` scores and manual admin bans also live in bounded per-process memory (not shared between replicas, cleared on process restart, preserved across `SIGHUP` reloads). Behaviour thresholds only escalate verdicts for non-exempt clients; pass-cookie holders are exempt.
 
 <img src="assets/drawings/what-survives-a-restart.en.png" width="960" alt="Hand-drawn card: two columns — state kept in process memory that dies on restart, and files on disk that do not">
+
+<img src="assets/drawings/three-replicas.en.png" width="960" alt="Hand-drawn card: three replicas behind nginx, each with its own buckets and ledger, and the settings that still agree everywhere">
 - Most verdicts still rest on what the request claims. Two exceptions: the connecting address is checked against `-trusted-proxies`, and `verified` checks the claim against the provider's published ranges. A crawler that sends a browser User-Agent is still treated as a browser; network checks cover the nine range-table providers (including `applebot` and `duckduckbot`) plus reverse DNS for `baiduspider` and `yandexbot`.
 
 ## Roadmap
