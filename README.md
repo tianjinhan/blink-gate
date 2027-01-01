@@ -110,6 +110,8 @@ The policy file is read once at startup and again on `SIGHUP` (`systemctl reload
 
 ## <img src="assets/drawings/icons/policy.svg" width="32" alt=""> Write a policy
 
+<img src="assets/drawings/rule-anatomy.en.png" width="960" alt="Hand-drawn card: one rule split into name, match, action and note, with the mini policy above it">
+
 ```yaml
 version: 1
 default: allow          # pages nobody wrote a rule for just load
@@ -234,6 +236,8 @@ When no hard `action` rule matches, the weights add up and produce `score-deny`,
 Unknown fields are a startup error, not a warning: a typo like `defualt` stops the service instead of quietly disabling a rule.
 
 ## <img src="assets/drawings/icons/verify.svg" width="32" alt=""> Verify the claim
+
+<img src="assets/drawings/evidence-ladder.en.png" width="960" alt="Hand-drawn card: three steps of proof — what a client says, where it comes from, who owns the address — and what none of them proves">
 
 A User-Agent is a claim, and any client can type any claim. `verified` checks it against what the provider publishes about itself — official IP range files where they exist, forward-confirmed reverse DNS where they do not — so the allow-list stops being a suggestion:
 
@@ -740,6 +744,8 @@ rules:
     match: { ua: ["(?i)scrapy"] }
     exclude: { verified: [googlebot, bingbot], path: ["^/public/"] }
 ```
+
+<img src="assets/drawings/score-decay.en.png" width="960" alt="Hand-drawn card: a penalty score climbing past the challenge and deny thresholds, then halving every ten minutes once the hits stop">
 
 **`behavior:` — active decaying penalties.** Optional per-client score that adds points for `honeypot` (default 10, counted once per fresh trap visit), `challenge_fail` (default 10, fed from the built-in challenge server with `-challenge`), `rate_limit` (default 5) and policy `deny` (default 5; `challenge` default 0). Every `half_life` (default `10m`) the score halves. Above `thresholds.challenge` non-deny verdicts escalate to `challenge` (rule `behavior-challenge`); above `thresholds.deny` they escalate to `deny` (rule `behavior-deny`). Existing `deny` verdicts are never downgraded, score gains are computed *before* escalation (no self-reinforcing feedback loop on behavior-banned clients), pass-cookie holders and `exempt_paths` are never scored, and the 32-shard table never evicts live entries to make room for random-IP floods. Penalties and scores survive `SIGHUP` reloads, and live in memory (cleared on process restart). Scores are visible in `X-Blink-Behavior-Score` and `behavior_score` in JSONL logs, and `blink check -event honeypot -event challenge_fail ...` simulates external events offline.
 
