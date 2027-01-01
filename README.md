@@ -51,7 +51,11 @@ Two fallbacks use the same card:
 
 The shots come from the example pack in [`examples/brand/wink-sakura`](examples/brand/wink-sakura): a capybara mascot in three poses, a sakura palette, one line of footer credit. `blink brand preview <dir>` serves the same card locally with state buttons, so a pack can be looked at before it goes in front of anything.
 
-## Install
+## How to read this README
+
+<img src="assets/drawings/how-to-read-this-readme.en.png" width="960" alt="Hand-drawn card: six doors — Install, Write a policy, Verify the claim, Read the log, Wasm plugins, Development">
+
+## <img src="assets/drawings/icons/install.svg" width="32" alt=""> Install
 
 Prebuilt static binaries for Linux (`amd64`, `arm64`) are attached to each [GitHub Release](https://github.com/tianjinhan/blink-gate/releases) with `SHA256SUMS` (`v0.6.0` and later also ship `darwin/arm64` binaries and per-binary SPDX SBOMs):
 
@@ -104,7 +108,7 @@ A fifth, `-any-path`, is for proxies that append the original path to the auth a
 
 The policy file is read once at startup and again on `SIGHUP` (`systemctl reload blink`). A reload that fails to parse is refused and the policy in force stays in place, so a bad edit cannot take the gate down.
 
-## Write a policy
+## <img src="assets/drawings/icons/policy.svg" width="32" alt=""> Write a policy
 
 ```yaml
 version: 1
@@ -229,7 +233,7 @@ When no hard `action` rule matches, the weights add up and produce `score-deny`,
 
 Unknown fields are a startup error, not a warning: a typo like `defualt` stops the service instead of quietly disabling a rule.
 
-## Verify the claim
+## <img src="assets/drawings/icons/verify.svg" width="32" alt=""> Verify the claim
 
 A User-Agent is a claim, and any client can type any claim. `verified` checks it against what the provider publishes about itself — official IP range files where they exist, forward-confirmed reverse DNS where they do not — so the allow-list stops being a suggestion:
 
@@ -581,7 +585,7 @@ Four things about that line:
 
 Writes happen on a background goroutine, so `/check` never waits for the disk. If the writer falls behind, entries are dropped and counted rather than delaying page loads, and the service prints a line when the drop counter moves. The field-by-field list is in [`docs/policy-schema.md`](docs/policy-schema.md#9-what-lands-in-the-decision-log).
 
-## Read the log
+## <img src="assets/drawings/icons/log.svg" width="32" alt=""> Read the log
 
 `blink report` summarises a decision log without a database or a dashboard:
 
@@ -757,7 +761,7 @@ blink admin -socket /run/blink/admin.sock reset 198.51.100.23    # clear behavio
 
 Security and semantics notes: `admin-ban` verdicts (`action: deny` or `challenge`) are evaluated before all policy rules (so a manual ban also applies to pass-cookie holders), but on-wire blocking still obeys server `mode` and `enforce_ratio` (in `shadow` mode a ban is logged, not enforced). Manual bans are temporary (default `30m`, max `720h`, at most 4,096 active entries) and both bans and behavior scores survive `SIGHUP` reloads and reset on restart. Overlapping bans resolve **most-specific-first** (a `198.51.100.23/32` inside `198.51.100.0/24` wins, so one host can be narrowed to `deny` inside a wider `challenge` ban), and an IPv4-mapped IPv6 target shorter than `/96` is rejected instead of being stored as a ban that can never match. Starting a second `blink serve` on the same `-admin-socket` is refused while the first is listening, instead of taking over the path. Unix socket peer permissions (`chmod` / group ownership on `/run/blink` via systemd `RuntimeDirectory` and `Group=`) are the access control — only local processes allowed to open that socket can administer the gate.
 
-## WebAssembly plugins (Rust, C, TinyGo)
+## <img src="assets/drawings/icons/plugins.svg" width="32" alt=""> WebAssembly plugins (Rust, C, TinyGo)
 
 When regex rules are not expressive enough, compile a plugin to `.wasm` in Rust, C or TinyGo and attach it to a rule. Plugins run in-process on an embedded wazero runtime (pure Go, no cgo — the static binary and distroless image stay self-contained).
 
@@ -802,7 +806,7 @@ SDKs and example plugins for C (`sdks/c`), Rust (`sdks/rust`) and TinyGo (`sdks/
 - `v0.9` — tiered challenge difficulty/method (rule `challenge:` and integer `thresholds.tiers` bands with HMAC-signed `X-Blink-Challenge-Hint` anti-downgrade), one-click reverse-proxy mode (`-proxy-upstream`, fixed upstream, `-deny-status 200|403` on deny only, optional `-preserve-referrer`), cookie-disabled pre-check, `examples/proxy/` no-nginx example and two-stack Playwright E2E
 - `v0.10` — lightweight honeypot signal (challenge-page-only nonce-CSS decoy link, link-free non-recursive static decoy page, TTL-bounded `/24` & `/64` reputation table, `match.honeypot`, pass-cookie exemption, Grafana/report/metrics); `blink robots2policy` with exact `*`/`$` conversion and `-fragment` output; `lists:` local CIDR lists with `SIGHUP` atomic reload (`match.ip_list`); `match.country` with `-geoip-country`; policy schema v1 freeze with `schema/policy-v1.schema.json`, `blink schema` and golden-hash compatibility tests; `blink check -doctor` offline deployment/policy audit; migration guide and `examples/README.md` matrix; Helm `0.6.0` (`lists:`, `extraArgs`)
 
-## Development
+## <img src="assets/drawings/icons/dev.svg" width="32" alt=""> Development
 
 ```bash
 make build      # ./blink with version stamped from git describe
