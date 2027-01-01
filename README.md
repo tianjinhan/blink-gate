@@ -580,6 +580,8 @@ One JSON object per line, so `jq`, `tail -f` or a report generator can read it:
 {"ts":"2026-12-29T21:32:13+08:00","mode":"enforce","host":"example.com","ip":"20.171.1.2","peer":"127.0.0.1","ua":"GPTBot/1.2","ua_len":10,"path":"/writing/x","path_len":10,"verdict":"deny","enforced":true,"rule":"ai-training-crawlers","note":"training crawlers","policy":"3f9a1c0b7d24","latency_us":150}
 ```
 
+<img src="assets/drawings/one-line-four-questions.en.png" width="960" alt="Hand-drawn card: one decision-log line broken into four questions — when and who, what was decided and was it done, which rule and which policy, what it cost">
+
 Four things about that line:
 
 - `ip` is the address that was judged, `peer` the one that connected; they differ only when a forwarded header was trusted. A report that sees them diverge is looking at a misconfigured proxy or a forgery.
@@ -796,6 +798,8 @@ SDKs and example plugins for C (`sdks/c`), Rust (`sdks/rust`) and TinyGo (`sdks/
 - Image and asset requests are normally left out of the check on purpose: a page pulls dozens of them and each one would cost a subrequest. Protect pages, not pixels.
 - `limits` state and `css_load` cookies are per-process memory (like the rest of the gate): multiple replicas sharing a policy each keep their own bucket counters, and a client hitting two replicas gets the bucket allowance twice. `blink_css` is a coarse browser signal, not an authentication factor.
 - `behavior` scores and manual admin bans also live in bounded per-process memory (not shared between replicas, cleared on process restart, preserved across `SIGHUP` reloads). Behaviour thresholds only escalate verdicts for non-exempt clients; pass-cookie holders are exempt.
+
+<img src="assets/drawings/what-survives-a-restart.en.png" width="960" alt="Hand-drawn card: two columns — state kept in process memory that dies on restart, and files on disk that do not">
 - Most verdicts still rest on what the request claims. Two exceptions: the connecting address is checked against `-trusted-proxies`, and `verified` checks the claim against the provider's published ranges. A crawler that sends a browser User-Agent is still treated as a browser; network checks cover the nine range-table providers (including `applebot` and `duckduckbot`) plus reverse DNS for `baiduspider` and `yandexbot`.
 
 ## Roadmap
